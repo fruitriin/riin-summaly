@@ -26,6 +26,7 @@ import { PLAYER_ALLOW_OEMBED } from '@/utils/player-allow.js';
 import { sanitizeUrl } from '@/utils/sanitize-url.js';
 import { detectEncoding, toUtf8 } from '@/utils/encoding.js';
 import { destroyDefaultAgents } from '@/utils/agent.js';
+import { resetHedgeSuppressCache } from '@/utils/hedge-suppress.js';
 import * as iconv from 'iconv-lite';
 import Encoding from 'encoding-japanese';
 
@@ -59,6 +60,9 @@ function skippableTest(name: string, fn: () => void) {
 /* tests below */
 afterEach(async () => {
 	process.env.SUMMALY_ALLOW_PRIVATE_IP = 'false';
+	// hedge 抑制キャッシュ (phase20.3) はモジュールシングルトンのため、全経路失敗するテストが
+	// 'localhost' を抑制登録すると後続テストの challenger fan-out 期待が崩れる。毎テスト後にリセット
+	resetHedgeSuppressCache();
 	if (app != null) {
 		await app.close();
 		app = null;

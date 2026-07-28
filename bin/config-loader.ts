@@ -247,7 +247,7 @@ function parseScrapingSection(rawScraping: Toml, out: SummalyOptions): void {
 	parseStrategyCacheSection(rawScraping['strategy_cache'], out);
 }
 
-const SCRAPING_FALLBACK_KEYS = ['enabled', 'userAgent', 'hedgedThresholdMs'] as const;
+const SCRAPING_FALLBACK_KEYS = ['enabled', 'userAgent', 'hedgedThresholdMs', 'hedgeSuppressTtlMs'] as const;
 function parseScrapingFallbackSection(fallback: Toml, out: SummalyOptions): void {
 	if (fallback === undefined) return;
 	if (!isObject(fallback)) {
@@ -263,6 +263,17 @@ function parseScrapingFallbackSection(fallback: Toml, out: SummalyOptions): void
 			throw new RangeError('config: `scraping.fallback.hedgedThresholdMs` must be a non-negative number');
 		}
 		out.hedgedThresholdMs = ms;
+	}
+
+	// phase20.3: `hedgeSuppressTtlMs` (default 3,600,000 = 1h) — hedge 負の学習の抑制 TTL。
+	// hedgedThresholdMs と同じく `enabled` とは独立して機能 (常時有効)
+	if (fallback.hedgeSuppressTtlMs !== undefined) {
+		expectType(fallback.hedgeSuppressTtlMs, 'number', 'scraping.fallback.hedgeSuppressTtlMs');
+		const ttl = fallback.hedgeSuppressTtlMs as number;
+		if (!Number.isFinite(ttl) || ttl < 0) {
+			throw new RangeError('config: `scraping.fallback.hedgeSuppressTtlMs` must be a non-negative number');
+		}
+		out.hedgeSuppressTtlMs = ttl;
 	}
 
 	let enabled = true;

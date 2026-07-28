@@ -73,4 +73,21 @@
 
 ## タスク
 
-（現在タスクなし）
+### phase20.2 — hedge 負の学習 + blocked ログ cap 通知 (docs/plans/phase20.2-hedge-negative-cache.md)
+
+- [x] Step 1: 勝者なし抑制キャッシュ (src/utils/hedge-suppress.ts 新設 + got.ts 統合)
+- [x] Step 2: 429 の扱い (通常 TTL + all_429 観測フィールド)
+- [x] Step 3: 観測性 (pino ログ + JsonlAppender cap 警告)
+- [x] TOML キー [scraping.fallback].hedgeSuppressTtlMs (config-loader + opts 伝搬 2 箇所)
+- [x] テスト (TTL / LRU evict / champion 成功解除 / cap 警告)
+- [x] ドキュメント (config example ×2 / SETUP.md / Library.md / CHANGELOG)
+- [x] Stage 1 (build/eslint/typecheck/test) → Step 4.6 自己レビュー → Stage 2 レビュー → コミット
+
+### phase20.3 — 経路学習キャッシュの host レベル昇格 (docs/plans/phase20.3-strategy-cache-host-promotion.md)
+
+- [ ] Step 1: host レベルエントリ + 2 段 lookup (domain-strategy-cache.ts)
+- [ ] Step 2: 昇格ロジック (異 pathKey × N 勝カウンタ)
+- [ ] Step 3: 相互作用確認 (20.2 抑制 / bootstrap / skipRedirectResolution)
+- [ ] テスト (昇格条件 / 非昇格 / invalidate 連動 / lookup 優先順位)
+- [ ] ドキュメント (SETUP.md / Library.md / CHANGELOG)
+- [ ] Stage 1 → Step 4.6 → Stage 2 レビュー → コミット

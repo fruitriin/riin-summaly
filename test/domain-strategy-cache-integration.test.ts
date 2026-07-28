@@ -17,6 +17,7 @@ import {
 	getActiveCache,
 	setActiveCache,
 } from '@/utils/domain-strategy-cache.js';
+import { resetHedgeSuppressCache } from '@/utils/hedge-suppress.js';
 
 const port = 3061; // phase4.1 / phase11.x の `3060` と被らないよう別ポート
 const host = `http://localhost:${port}`;
@@ -30,6 +31,8 @@ beforeEach(() => {
 afterEach(async () => {
 	process.env.SUMMALY_ALLOW_PRIVATE_IP = 'false';
 	setActiveCache(undefined);
+	// hedge 抑制キャッシュ (phase20.3) のテスト間汚染防止 ('localhost' 抑制が fan-out 期待を崩す)
+	resetHedgeSuppressCache();
 	if (app != null) {
 		await app.close();
 		app = null;

@@ -230,6 +230,12 @@ export type GeneralScrapingOptions = {
 	hedgedThresholdMs?: number;
 
 	/**
+	 * hedge 負の学習 (phase20.3) の抑制 TTL (ms)。全経路失敗した host はこの期間
+	 * challenger fan-out を抑制し champion のみ発火する。デフォルト 3,600,000 (1 時間)。
+	 */
+	hedgeSuppressTtlMs?: number;
+
+	/**
 	 * @internal
 	 * 経路学習キャッシュの記録 context を伝達する mutable side-channel。
 	 * `summaly()` が `{}` を渡し、`scpaping()` が読み書きする。`summaly()` が Summary 確定後に

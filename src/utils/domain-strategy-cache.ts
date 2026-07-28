@@ -530,4 +530,8 @@ export type CacheRecordingState = {
 	 * 例: `{ curl_cffi: 'curl_cffi spawn failed (uv が未インストール...)', proxy: '403 Forbidden' }`
 	 */
 	hedgeErrors?: Partial<Record<DomainStrategy, string>>;
+	/** phase20.3: このリクエストの全経路失敗で抑制エントリを新規登録した (pino ログ用) */
+	hedgeSuppressRegistered?: boolean;
+	/** phase20.3: 抑制登録時、全経路の失敗が 429 だった (rate limit 観測用) */
+	hedgeSuppressAll429?: boolean;
 };

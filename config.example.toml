@@ -104,6 +104,11 @@ enabled = true
 # 0 にすると即時並列発火 (debug / explore 用)。enabled とは独立して機能する (常時有効)。
 # hedgedThresholdMs = 5000
 
+# phase20.3 hedge 負の学習: 全経路失敗した host はこのミリ秒の間 challenger 並列発火を抑制し、
+# champion 1 経路のみ発火する (rate limit サイトへの多重リクエスト防止 + 無駄弾削減)。
+# champion 成功で即解除。enabled とは独立して機能する (常時有効)。
+# hedgeSuppressTtlMs = 3600000
+
 [plugins]
 # 利用許可するプラグイン名の配列。
 #   - 配列が無い / 省略  → 全プラグイン有効 (互換挙動)
