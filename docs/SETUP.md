@@ -204,6 +204,10 @@ cascade fallback は初回発火コストが大きい (例: yodobashi に defaul
 - 次回以降のリクエストは cache hit fast path で **学習済み経路を直接呼び出し**、cascade をスキップ
 - リポ同梱の **bootstrap JSONL** (`data/domain-strategy-bootstrap.jsonl`、yodobashi → curl_cffi、sqex → proxy 等) で初回コストもゼロ
 - N 連続失敗で entry 破棄 + bootstrap 値打ち消しマーカー JSONL append (サイト側仕様変更耐性)
+- **host レベル昇格 (phase20.4)**: pathKey がリンクごとに変わるサイト (redd.it 等の短縮 URL 型) では
+  pathPrefix 単位の学習が効かないため、**異なる pathKey で同じ非 default 経路が 3 回成功した時点で
+  host 全体のエントリに自動一般化**する。昇格閾値 (3) はコード側固定で TOML からは変更不可。
+  昇格エントリも通常エントリと同じ N 連続失敗 invalidate に乗る
 
 **経路選択の責務はすべて経路学習キャッシュ側に集約** されており、プラグインは extraction (例: `yodobashi` で `skipRedirectResolution = true` / `kakuyomu` で `__NEXT_DATA__` parse) の自在性専用に整理されています。旧 `forceCurlCffiFallback` / `forceProxyFallback` プラグインフラグからの移行は [DEPRECATED.md](../DEPRECATED.md#forcecurlcffifallback--forceproxyfallback-プラグインフラグ-phase14-step-4-で廃止) を参照。
 

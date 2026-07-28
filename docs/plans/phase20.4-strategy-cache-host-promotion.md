@@ -36,34 +36,34 @@ cache hit fast path (champion = 学習済み経路の単発) に乗せる。redd
 
 ### Step 1: host レベルエントリと 2 段 lookup (M)
 
-- [ ] `src/utils/domain-strategy-cache.ts` の lookup を「pathKey 完全一致 → miss なら host のみ key」の
+- [x] `src/utils/domain-strategy-cache.ts` の lookup を「pathKey 完全一致 → miss なら host のみ key」の
   2 段に拡張。host エントリの key 形式は既存 JSONL と衝突しない形 (例: `"redd.it"` — パスセグメント
   なしの素の host。既存 `groupKeyOf` は最低 `host/` 形式を返すか確認し、衝突しない表現を選ぶ)
-- [ ] 永続化 (JSONL append)・invalidate (N 連続失敗) は既存エントリと同じ機構に乗せる
+- [x] 永続化 (JSONL append)・invalidate (N 連続失敗) は既存エントリと同じ機構に乗せる
 
 ### Step 2: 昇格ロジック (M)
 
-- [ ] host ごとに「直近の勝者 strategy と、**異なる pathKey での**連続勝利回数」を追跡
+- [x] host ごとに「直近の勝者 strategy と、**異なる pathKey での**連続勝利回数」を追跡
   (in-memory カウンタで十分。同一 pathKey の再勝利はカウントしない — 昇格は「パスが違っても
   同じ経路が勝つ」ことの証拠に基づく)
-- [ ] 同一 strategy が異なる pathKey で N 回 (default: 3) 勝ったら host レベルエントリを書き込む
-- [ ] 昇格後は cache hit fast path で champion = 学習済み strategy の単発リクエストになる
+- [x] 同一 strategy が異なる pathKey で N 回 (default: 3) 勝ったら host レベルエントリを書き込む
+- [x] 昇格後は cache hit fast path で champion = 学習済み strategy の単発リクエストになる
   (hedge は champion 失敗 / 閾値超過時のみ = 既存挙動)
-- [ ] host エントリが N 連続失敗で invalidate されたら昇格カウンタもリセット
+- [x] host エントリが N 連続失敗で invalidate されたら昇格カウンタもリセット
 
 ### Step 3: 相互作用の確認 (S)
 
-- [ ] phase20.3 (勝者なし抑制キャッシュ) と併存させたときの評価順序を明確化:
+- [x] phase20.3 (勝者なし抑制キャッシュ) と併存させたときの評価順序を明確化:
   抑制中でも host エントリの champion は発火する (抑制は challenger fan-out のみに効く) こと
-- [ ] プラグイン側で strategy を直接指定するケース (yodobashi 等 bootstrap 由来) と衝突しないこと
-- [ ] `skipRedirectResolution` 系プラグインの URL が host レベル学習に混入しても害がないこと
+- [x] プラグイン側で strategy を直接指定するケース (yodobashi 等 bootstrap 由来) と衝突しないこと
+- [x] `skipRedirectResolution` 系プラグインの URL が host レベル学習に混入しても害がないこと
 
 ### Step 4: テスト + ドキュメント + 品質ゲート (S〜M)
 
-- [ ] 昇格条件 (異 pathKey × N 勝) / 非昇格 (同一 pathKey 反復では昇格しない) / invalidate 連動 /
+- [x] 昇格条件 (異 pathKey × N 勝) / 非昇格 (同一 pathKey 反復では昇格しない) / invalidate 連動 /
   2 段 lookup の優先順位の unit test
-- [ ] docs/SETUP.md の経路学習キャッシュ説明 + docs/Library.md + CHANGELOG
-- [ ] `pnpm build` / `pnpm eslint` / `pnpm typecheck` / `pnpm test` + レビュー agent
+- [x] docs/SETUP.md の経路学習キャッシュ説明 + docs/Library.md + CHANGELOG
+- [x] `pnpm build` / `pnpm eslint` / `pnpm typecheck` / `pnpm test` + レビュー agent
 
 ## 検証 (本番デプロイ後、運用者範囲)
 
@@ -74,3 +74,18 @@ cache hit fast path (champion = 学習済み経路の単発) に乗せる。redd
 ## サイズ見積もり
 
 M (AI 実装で 1 セッション内。Step 2 の「異なる pathKey での勝利」追跡が設計の中心)
+
+## 実装結果メモ (2026-07-29)
+
+- **方針からの変更 (Step 1 が不要と判明)**: lookup は既に specific → general の 2 段
+  (`pathKeysOf` が host を末尾に含み、`lookup()` が順に走査する) だった。学習が効かなかった真因は
+  **記録側が常に specific key (1-seg pathKey) にしか書かない**こと。実装は記録側の昇格フック
+  (`maybePromoteHost`、`recordSuccess` 末尾から同期呼び出し) のみで、lookup 変更ゼロ
+- 昇格閾値 `HOST_PROMOTION_THRESHOLD = 3` はコード側固定 (TOML キー追加なし)。レビュー S-1 で
+  「`DomainStrategyCacheConfig` から設定可能にする拡張」が将来負債として提案された (必要になったら対応)
+- default 勝利は昇格させない + tracker リセット (「default が時々通る host」は昇格の証拠を積ませない)
+- 既存 host エントリ (bootstrap 由来等) は `map.has(host)` ガードで上書きしない
+- `www.redd.it` と `redd.it` は別 host 扱い (pathKeysOf の既存粒度を踏襲)。実トラフィックが分散する場合は
+  bootstrap 側でのエイリアス対応が将来の検討事項 (レビュー S-4)
+- レビュー対応: W-1 (SETUP.md 未更新) → host 昇格の段落追記。S-2 (bare host 直接成功時の部分票掃除) /
+  S-3 (pathKey 形式前提の JSDoc 明示) → 適用済
