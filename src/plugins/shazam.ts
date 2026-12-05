@@ -1,6 +1,7 @@
 import type Summary from '@/summary.js';
 import { parseGeneral, type GeneralScrapingOptions } from '@/general.js';
-import { scpapingAsSnsBot } from '@/utils/got.js';
+import { scpaping } from '@/utils/got.js';
+import { FACEBOOK_BOT_UA } from '@/utils/user-agents.js';
 
 export const name = 'shazam';
 
@@ -34,6 +35,6 @@ export function buildTrackUrl(url: URL, lang?: string | null): string {
 }
 
 export async function summarize(url: URL, opts?: GeneralScrapingOptions): Promise<Summary | null> {
-	const res = await scpapingAsSnsBot(buildTrackUrl(url, opts?.lang), opts);
+	const res = await scpaping(buildTrackUrl(url, opts?.lang), { ...opts, userAgent: FACEBOOK_BOT_UA });
 	return await parseGeneral(url, res);
 }

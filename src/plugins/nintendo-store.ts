@@ -1,6 +1,7 @@
 import type Summary from '@/summary.js';
 import { parseGeneral, type GeneralScrapingOptions } from '@/general.js';
-import { scpapingAsSnsBot } from '@/utils/got.js';
+import { scpaping } from '@/utils/got.js';
+import { FACEBOOK_BOT_UA } from '@/utils/user-agents.js';
 
 export const name = 'nintendo-store';
 
@@ -25,6 +26,6 @@ export function test(url: URL): boolean {
 }
 
 export async function summarize(url: URL, opts?: GeneralScrapingOptions): Promise<Summary | null> {
-	const res = await scpapingAsSnsBot(url.href, opts);
+	const res = await scpaping(url.href, { ...opts, userAgent: FACEBOOK_BOT_UA });
 	return await parseGeneral(url, res);
 }

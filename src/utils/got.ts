@@ -4,6 +4,7 @@ import ipaddr from 'ipaddr.js';
 import type { IPv4, IPv6 } from 'ipaddr.js';
 import type { GeneralScrapingOptions } from '@/general.js';
 import { StatusError } from '@/utils/status-error.js';
+import { FACEBOOK_BOT_UA } from '@/utils/user-agents.js';
 import { detectEncoding, toUtf8 } from '@/utils/encoding.js';
 import { defaultHttpAgent, defaultHttpsAgent } from '@/utils/agent.js';
 import { categorizeError, type SummalyErrorCategory } from '@/utils/parse-failure-log.js';
@@ -136,7 +137,7 @@ export const DEFAULT_BOT_UA = `Mozilla/5.0 (compatible; SummalyBot/${_VERSION_};
 // `bot_blocked` カテゴリに該当する場合に使う。`facebookexternalhit` を採用しているのは
 // share link を発行している多くのサイトが OGP 取得用途として明示的に許可しているため。
 // 倫理的に気になる場合は config で差し替え可能。
-export const DEFAULT_FALLBACK_UA = 'facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)';
+export const DEFAULT_FALLBACK_UA = FACEBOOK_BOT_UA;
 
 export function getGotOptions(url: string, opts?: GeneralScrapingOptions): Omit<GotOptions, 'method'> {
 	const maxSize = opts?.contentLengthLimit ?? DEFAULT_MAX_RESPONSE_SIZE;
@@ -364,20 +365,6 @@ async function fetchResponse(
 		}
 		throw err;
 	}
-}
-
-/**
- * SNS bot UA (`facebookexternalhit`) を allowlist しているサイト向けの `scpaping`。
- * UA を固定し、fallback UA リトライで別 UA に上書きされないよう fallback を無効化する
- * (skill `/url-preview-check` fail mode G)。UA 文字列は fallback UA の既定値と同じものを使う。
- */
-export function scpapingAsSnsBot(url: string, opts?: GeneralScrapingOptions): Promise<ScpapingResult> {
-	return scpaping(url, {
-		...opts,
-		userAgent: DEFAULT_FALLBACK_UA,
-		fallbackUserAgent: undefined,
-		fallbackRetryCategories: undefined,
-	});
 }
 
 export async function scpaping(

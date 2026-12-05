@@ -16,11 +16,17 @@
 
 - `src/plugins/shazam.ts`: `/(<locale>/)?track/<id>` にマッチ。`buildTrackUrl` でクエリを落としてロケール接頭辞を付け、FB UA 固定で取得
 - 曲名表記は `Accept-Language` では変わらず、パス接頭辞 (`/ja-jp/`) で変わるため `lang` を接頭辞に変換
-- DRY: `nintendo-store` / `dmm` で重複していた「FB UA 固定 + fallback 無効化の scpaping」を `scpapingAsSnsBot()` (`src/utils/got.ts`) に集約し、3 プラグインで共有。UA 文字列は既存の `DEFAULT_FALLBACK_UA` を再利用
+- UA は `scpaping(url, { ...opts, userAgent: FACEBOOK_BOT_UA })` で差し替えるだけ。`FACEBOOK_BOT_UA` を `src/utils/user-agents.ts` に置き、`nintendo-store` / `dmm` と共有する。`DEFAULT_FALLBACK_UA` もこれを参照する
+- 方針からの変更: 一度 `scpapingAsSnsBot()` (UA 固定 + fallback 無効化のラッパー) に共通化したが、取りやめた。理由:
+  - fallback の無効化は phase18 以降ほぼ効果がない (`fallbackRetryCategories` は hedged race で未参照、`fallback_ua` 経路は先頭が失敗 / 5 秒超過のときだけ走り、既定 UA も同じ Facebook UA)
+  - 呼ぶ側が `scpaping` の内部事情を知って外から潰す形で、アダプターのように見えた
+  - 「経路選択は経路学習キャッシュ専用」の原則に対して、プラグイン側の経路制御を正式な道具にする方向 (廃止済みの `forceX` と同じ方向) だった
+  - UA を `fallback` の既定値から借りていたため、「Facebook bot の UA」と「fallback の既定値」の区別が消えていた
+- 原則に完全に沿う形 (bootstrap による経路固定を、学習が無効でも効かせる) は phase19.3 に回す
 
 ## 完了状況
 
 - [x] テスト先行 (test() マッチ / buildTrackUrl / fastify mock で UA 分岐 + 307 追従)
-- [x] プラグイン実装 + 共通ヘルパー抽出 + 既存 2 プラグインの置き換え
+- [x] プラグイン実装 + `FACEBOOK_BOT_UA` の共有 (nintendo-store / dmm も UA 差し替えだけに統一)
 - [x] README / Plugins.md / 両 config example / dev sample / CHANGELOG
 - [x] E2E: 2 URL × lang 有無で正しい曲名 (2026-12-05)
