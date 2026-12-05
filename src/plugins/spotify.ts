@@ -3,14 +3,9 @@ import type Summary from '@/summary.js';
 import type { GeneralScrapingOptions } from '@/general.js';
 import { getJson, scpaping } from '@/utils/got.js';
 import { PLAYER_ALLOW_OEMBED } from '@/utils/player-allow.js';
+import { FACEBOOK_BOT_UA } from '@/utils/user-agents.js';
 
 export const name = 'spotify';
-
-/**
- * `facebookexternalhit` UA で叩くとフル OGP (music:musician_description 含む) が返る
- * (nintendo-store プラグインと同型の SNS bot UA allowlist パターン)。
- */
-const FB_BOT_UA = 'facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)';
 
 // og:description の先頭セグメント（"Artist · ..."）がアーティスト名になるのは楽曲・アルバムページのみ。
 // music.playlist は "Playlist · ..."、profile はアーティスト自身のページなので対象外。
@@ -112,7 +107,9 @@ async function fetchArtist(url: URL, opts?: GeneralScrapingOptions): Promise<str
 	try {
 		const { $ } = await scpaping(url.href, {
 			...opts,
-			userAgent: FB_BOT_UA,
+			// `facebookexternalhit` UA で叩くとフル OGP (music:musician_description 含む) が返る
+			// (nintendo-store プラグインと同型の SNS bot UA allowlist パターン)
+			userAgent: FACEBOOK_BOT_UA,
 			responseTimeout: 5000,
 			operationTimeout: 10000,
 			fallbackUserAgent: undefined,

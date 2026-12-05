@@ -111,6 +111,9 @@ phase18 の hedged race では意味がほぼなくなっている。
   fallback UA の既定値も同じ Facebook UA なので、走っても結果は同じ
 - 例外: 運用者が `[scraping.fallback].userAgent` を別の UA に変えていて、かつ先頭が 5 秒を超えたときだけ、違う UA で取ったページが採用されうる (既定の設定では起きない)
 
+ただし「UA を守るため」ではなく、**別の理由で経路をまとめて止める** のは正当。例: `spotify` の `fetchArtist` は「あれば嬉しい」補助取得なので、
+`fallbackUserAgent` / `proxyFallback` / `curlCffiFallback` / `_cacheRecording` をまとめて無効化し、外部経路の quota 消費やキャッシュ汚染を防いでいる。
+
 潰す処理を共通ヘルパー (`scpapingAsSnsBot()`) にまとめかけたこともあったが、取りやめた。
 呼ぶ側が `scpaping` の内部事情を知って外から潰す形になるうえ、「経路選択は経路学習キャッシュ専用」の原則に対して、
 プラグイン側の経路制御を正式な道具にする方向 (廃止済みの `forceX` と同じ方向) だったため。原則に沿う形は phase20.3 (Plan 起票済み) で扱う。
