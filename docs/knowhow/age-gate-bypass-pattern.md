@@ -99,6 +99,22 @@ async function fetchNovelFromHtml(url: URL, opts?) {
 
 bot allowlist は `curl -A '<UA>' -I '<URL>'` で事前検証する (302 → 200 に変わるか確認)。
 
+Facebook bot の UA は `src/utils/user-agents.ts` の `FACEBOOK_BOT_UA` を使う (`nintendo-store` / `dmm` / `shazam` / `google-drive`)。
+
+**UA は差し替えるだけでよい。fallback の設定は潰さない** (2026-12-06、phase19.2 で確認):
+古いプラグイン (`nintendo-store` / `dmm`) は `fallbackUserAgent: undefined, fallbackRetryCategories: undefined` も渡して
+「fallback UA に上書きされないように」していた。これは phase11.9 の古いカスケード (失敗カテゴリに当たったら fallback UA で取り直す) の前提で、
+phase18 の hedged race では意味がほぼなくなっている。
+
+- `fallbackRetryCategories` は hedged race で参照されない (`buildFallbackConfig()` が組み立てるだけ)。潰しても何も起きない
+- `fallbackUserAgent` を潰すと `fallback_ua` 経路が止まるが、この経路が走るのは先頭 (指定した UA の経路) が失敗するか 5 秒を超えたときだけ。
+  fallback UA の既定値も同じ Facebook UA なので、走っても結果は同じ
+- 例外: 運用者が `[scraping.fallback].userAgent` を別の UA に変えていて、かつ先頭が 5 秒を超えたときだけ、違う UA で取ったページが採用されうる (既定の設定では起きない)
+
+潰す処理を共通ヘルパー (`scpapingAsSnsBot()`) にまとめかけたこともあったが、取りやめた。
+呼ぶ側が `scpaping` の内部事情を知って外から潰す形になるうえ、「経路選択は経路学習キャッシュ専用」の原則に対して、
+プラグイン側の経路制御を正式な道具にする方向 (廃止済みの `forceX` と同じ方向) だったため。原則に沿う形は phase19.3 (Plan 起票済み) で扱う。
+
 ### 採用判断マトリクス
 
 | 状況 | 対策 1 (skipRedirectResolution) | 対策 2 (unwrap) | 対策 3 (bot UA) |
