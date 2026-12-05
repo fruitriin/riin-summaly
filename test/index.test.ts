@@ -294,6 +294,46 @@ describe('local tests', () => {
 		});
 	});
 
+	describe('壊れた URL 属性値の graceful degradation (phase19.2)', () => {
+		// 本番 256h ログで `og:image` 等に不正 URL を入れているサイトが実在し、
+		// 無防備な `new URL()` が TypeError → 500 になっていた (jumpsq.shueisha.co.jp 等)。
+		test('og:image が不正 URL でも 500 にならず thumbnail は null', async () => {
+			app = fastify();
+			app.get('/', (_req, reply) => {
+				const html = '<html><head><title>Broken OG Image</title>'
+					+ '<meta property="og:image" content="https://">'
+					+ '</head><body>x</body></html>';
+				reply.header('content-type', 'text/html');
+				reply.header('content-length', html.length);
+				return reply.send(html);
+			});
+			app.get('/favicon.ico', (_req, reply) => reply.status(404).send());
+			await app.listen({ port });
+
+			const summary = await summaly(host);
+			expect(summary.title).toBe('Broken OG Image');
+			expect(summary.thumbnail).toBeNull();
+		});
+
+		test('favicon href が不正 URL でも 500 にならず icon は null', async () => {
+			app = fastify();
+			app.get('/', (_req, reply) => {
+				const html = '<html><head><title>Broken Favicon</title>'
+					+ '<link rel="icon" href="https://">'
+					+ '</head><body>x</body></html>';
+				reply.header('content-type', 'text/html');
+				reply.header('content-length', html.length);
+				return reply.send(html);
+			});
+			await app.listen({ port });
+
+			const summary = await summaly(host);
+			expect(summary.title).toBe('Broken Favicon');
+			expect(summary.icon).toBeNull();
+			expect(summary.thumbnail).toBeNull();
+		});
+	});
+
 	test('titleがcleanupされる', async () => {
 		app = fastify();
 		app.get('/', (request, reply) => {
@@ -1865,6 +1905,66 @@ describe('local tests', () => {
 					const { buildSummaryFromOEmbed } = await import('@/plugins/spotify.js');
 					expect(buildSummaryFromOEmbed({})).toBeNull();
 					expect(buildSummaryFromOEmbed({ html: '' })).toBeNull();
+				});
+			});
+
+			describe('spotify extractArtist (アーティスト情報抽出)', () => {
+				test('music.song は music:musician_description を優先して使う', async () => {
+					const cheerio = await import('cheerio');
+					const { extractArtist } = await import('@/plugins/spotify.js');
+					const $ = cheerio.load(`
+						<meta property="og:type" content="music.song">
+						<meta property="og:description" content="Ed Sheeran · ÷ (Deluxe) · Song · 2017">
+						<meta name="music:musician_description" content="Ed Sheeran">
+					`);
+					expect(extractArtist($)).toBe('Ed Sheeran');
+				});
+
+				test('music.album は music:musician_description が無いので og:description の先頭セグメントにフォールバックする', async () => {
+					const cheerio = await import('cheerio');
+					const { extractArtist } = await import('@/plugins/spotify.js');
+					const $ = cheerio.load(`
+						<meta property="og:type" content="music.album">
+						<meta property="og:description" content="Ed Sheeran · album · 2017 · 16 songs">
+					`);
+					expect(extractArtist($)).toBe('Ed Sheeran');
+				});
+
+				test('music.playlist / profile はアーティスト情報の対象外 (null)', async () => {
+					const cheerio = await import('cheerio');
+					const { extractArtist } = await import('@/plugins/spotify.js');
+					const playlist = cheerio.load(`
+						<meta property="og:type" content="music.playlist">
+						<meta property="og:description" content="Playlist · Spotify · 50 items · 34.2M saves">
+					`);
+					expect(extractArtist(playlist)).toBeNull();
+
+					const profile = cheerio.load(`
+						<meta property="og:type" content="profile">
+						<meta property="og:description" content="Artist · 83.7M monthly listeners.">
+					`);
+					expect(extractArtist(profile)).toBeNull();
+				});
+
+				test('og:type / og:description が無ければ null', async () => {
+					const cheerio = await import('cheerio');
+					const { extractArtist } = await import('@/plugins/spotify.js');
+					expect(extractArtist(cheerio.load('<html></html>'))).toBeNull();
+					expect(extractArtist(cheerio.load('<meta property="og:type" content="music.song">'))).toBeNull();
+				});
+
+				test('isArtistBearingPath は track / album パスのみ true (locale プレフィックス対応)', async () => {
+					const { isArtistBearingPath } = await import('@/plugins/spotify.js');
+					expect(isArtistBearingPath('/track/7qiZfU4dY1lWllzX7mPBI3')).toBe(true);
+					expect(isArtistBearingPath('/album/3T4tUhGYeRNVUGevb0wThu')).toBe(true);
+					expect(isArtistBearingPath('/intl-ja/track/7qiZfU4dY1lWllzX7mPBI3')).toBe(true);
+					expect(isArtistBearingPath('/intl-pt-br/album/3T4tUhGYeRNVUGevb0wThu')).toBe(true);
+					// アーティスト名を持たないページ種別は補助 fetch 自体を省く
+					expect(isArtistBearingPath('/playlist/37i9dQZF1DXcBWIGoYBM5M')).toBe(false);
+					expect(isArtistBearingPath('/artist/6eUKZXaKkcviH0Ku9w2n3V')).toBe(false);
+					expect(isArtistBearingPath('/show/4rOoJ6Egrf8K2IrywzwOMk')).toBe(false);
+					expect(isArtistBearingPath('/episode/512ojhOuo1ktJprKbVcKyQ')).toBe(false);
+					expect(isArtistBearingPath('/')).toBe(false);
 				});
 			});
 
