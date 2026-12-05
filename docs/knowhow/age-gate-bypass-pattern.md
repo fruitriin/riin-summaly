@@ -101,7 +101,7 @@ bot allowlist は `curl -A '<UA>' -I '<URL>'` で事前検証する (302 → 200
 
 Facebook bot の UA は `src/utils/user-agents.ts` の `FACEBOOK_BOT_UA` を使う (`nintendo-store` / `dmm` / `shazam` / `google-drive`)。
 
-**UA は差し替えるだけでよい。fallback の設定は潰さない** (2026-12-06、phase19.2 で確認):
+**UA は差し替えるだけでよい。fallback の設定は潰さない** (2026-12-06、phase20.2 で確認):
 古いプラグイン (`nintendo-store` / `dmm`) は `fallbackUserAgent: undefined, fallbackRetryCategories: undefined` も渡して
 「fallback UA に上書きされないように」していた。これは phase11.9 の古いカスケード (失敗カテゴリに当たったら fallback UA で取り直す) の前提で、
 phase18 の hedged race では意味がほぼなくなっている。
@@ -113,7 +113,7 @@ phase18 の hedged race では意味がほぼなくなっている。
 
 潰す処理を共通ヘルパー (`scpapingAsSnsBot()`) にまとめかけたこともあったが、取りやめた。
 呼ぶ側が `scpaping` の内部事情を知って外から潰す形になるうえ、「経路選択は経路学習キャッシュ専用」の原則に対して、
-プラグイン側の経路制御を正式な道具にする方向 (廃止済みの `forceX` と同じ方向) だったため。原則に沿う形は phase19.3 (Plan 起票済み) で扱う。
+プラグイン側の経路制御を正式な道具にする方向 (廃止済みの `forceX` と同じ方向) だったため。原則に沿う形は phase20.3 (Plan 起票済み) で扱う。
 
 ### 採用判断マトリクス
 

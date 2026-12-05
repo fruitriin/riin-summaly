@@ -1256,7 +1256,7 @@ describe('local tests', () => {
 				expect(t('https://store-jp.nintendo.com.evil.example/')).toBe(false);
 			});
 
-			test('shazam プラグインが /track/<id> にだけマッチする (phase19.2)', () => {
+			test('shazam プラグインが /track/<id> にだけマッチする (phase20.2)', () => {
 				const sz = builtinPlugins.find(p => p.name === 'shazam');
 				expect(sz).toBeDefined();
 				const t = (s: string) => sz!.test(new URL(s));
@@ -1271,7 +1271,7 @@ describe('local tests', () => {
 				expect(t('https://www.shazam.com.evil.example/track/1')).toBe(false);
 			});
 
-			test('shazam buildTrackUrl は lang をロケール接頭辞にし、クエリを落とす (phase19.2)', async () => {
+			test('shazam buildTrackUrl は lang をロケール接頭辞にし、クエリを落とす (phase20.2)', async () => {
 				const { buildTrackUrl } = await import('@/plugins/shazam.js');
 				const u = (s: string) => new URL(s);
 
@@ -1285,7 +1285,7 @@ describe('local tests', () => {
 				expect(buildTrackUrl(u('https://www.shazam.com/track/1'), 'ja,en;q=0.9')).toBe('https://www.shazam.com/track/1');
 			});
 
-			test('shazam プラグインの summarize() は facebookexternalhit UA で /track/ のリダイレクトを追う (phase19.2)', async () => {
+			test('shazam プラグインの summarize() は facebookexternalhit UA で /track/ のリダイレクトを追う (phase20.2)', async () => {
 				app = fastify();
 				// Shazam 本番の再現: SNS bot UA にだけ /song/ への 307 を返し、それ以外の UA には ID と無関係な固定ページを返す
 				app.get('/ja-jp/track/844360542', (req, reply) => {
