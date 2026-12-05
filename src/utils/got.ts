@@ -4,7 +4,6 @@ import ipaddr from 'ipaddr.js';
 import type { IPv4, IPv6 } from 'ipaddr.js';
 import type { GeneralScrapingOptions } from '@/general.js';
 import { StatusError } from '@/utils/status-error.js';
-import { FACEBOOK_BOT_UA } from '@/utils/user-agents.js';
 import { detectEncoding, toUtf8 } from '@/utils/encoding.js';
 import { defaultHttpAgent, defaultHttpsAgent } from '@/utils/agent.js';
 import { categorizeError, type SummalyErrorCategory } from '@/utils/parse-failure-log.js';
@@ -133,11 +132,6 @@ export const DEFAULT_MAX_RESPONSE_SIZE = 10 * 1024 * 1024;
 // このデフォルトはそれと併用する想定。自己同定 (`SummalyBot/<ver>` + URL) は維持。
 // URL は riin-summaly fork のリポジトリを指す（運用者が問い合わせ可能な場所）。
 export const DEFAULT_BOT_UA = `Mozilla/5.0 (compatible; SummalyBot/${_VERSION_}; +https://github.com/fruitriin/riin-summaly)`;
-// SummalyBot 文字列を含まないフォールバック UA。bot block で 1 回目が `connection_dropped` /
-// `bot_blocked` カテゴリに該当する場合に使う。`facebookexternalhit` を採用しているのは
-// share link を発行している多くのサイトが OGP 取得用途として明示的に許可しているため。
-// 倫理的に気になる場合は config で差し替え可能。
-export const DEFAULT_FALLBACK_UA = FACEBOOK_BOT_UA;
 
 export function getGotOptions(url: string, opts?: GeneralScrapingOptions): Omit<GotOptions, 'method'> {
 	const maxSize = opts?.contentLengthLimit ?? DEFAULT_MAX_RESPONSE_SIZE;

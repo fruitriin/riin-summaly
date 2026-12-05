@@ -10,7 +10,7 @@
 import { readFileSync } from 'node:fs';
 import { parse as parseToml } from 'smol-toml';
 import type { SummalyOptions } from '../src/index.js';
-import { DEFAULT_FALLBACK_UA } from '../src/utils/got.js';
+import { FACEBOOK_BOT_UA } from '../src/utils/user-agents.js';
 
 export interface ServerOptions {
 	host?: string;
@@ -271,8 +271,9 @@ function parseScrapingFallbackSection(fallback: Toml, out: SummalyOptions): void
 		enabled = fallback.enabled as boolean;
 	}
 	if (!enabled) return;
-	// `userAgent` 省略時は `DEFAULT_FALLBACK_UA` (`facebookexternalhit/1.1`) を採用。
-	// phase18 hedge race では fallback_ua も並列発火対象の経路として機能する。
+	// `userAgent` 省略時は Facebook bot の UA を採用する。SummalyBot 文字列を含まず、OGP 共有用に
+	// 多くのサイトが明示的に許可しているため。fallback_ua 経路は hedge race で、先頭が失敗するか
+	// 閾値 (default 5 秒) を超えたときに並列で走る。運用者は `userAgent` で差し替えられる。
 	if (fallback.userAgent !== undefined) {
 		expectType(fallback.userAgent, 'string', 'scraping.fallback.userAgent');
 		const ua = (fallback.userAgent as string).trim();
@@ -281,7 +282,7 @@ function parseScrapingFallbackSection(fallback: Toml, out: SummalyOptions): void
 		}
 		out.fallbackUserAgent = ua;
 	} else {
-		out.fallbackUserAgent = DEFAULT_FALLBACK_UA;
+		out.fallbackUserAgent = FACEBOOK_BOT_UA;
 	}
 	// `categories` は TOML キーを持たずコード側 default 固定。
 	// phase18: hedge race ではすべての retryable error で並列発火するため、`fallbackRetryCategories` の

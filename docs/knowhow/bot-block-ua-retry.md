@@ -136,5 +136,5 @@ bot block 多発するサイトでは worst case 2 倍。LRU キャッシュと 
 - [plugin-infrastructure-patterns.md](plugin-infrastructure-patterns.md) — Cloudflare 配下サイトの公式 JSON API 直叩きパターン（npmjs プラグインで採用、こちらは UA 切り替えと別レイヤの救援策）
 - [observability-parse-failure-log.md](observability-parse-failure-log.md) — パース失敗ログ集約パターン（救援できなかった残り 1/3 を発見する基盤）
 - [docs/plans/phase11.9-bot-block-ua-retry.md](../plans/phase11.9-bot-block-ua-retry.md)
-- [src/utils/got.ts](../../src/utils/got.ts) `getResponseWithFallback` / `DEFAULT_BOT_UA` / `DEFAULT_FALLBACK_UA`
+- [src/utils/got.ts](../../src/utils/got.ts) `getResponseWithFallback` / `DEFAULT_BOT_UA`、[bin/config-loader.ts](../../bin/config-loader.ts) (fallback UA の既定値 = `FACEBOOK_BOT_UA`、[src/utils/user-agents.ts](../../src/utils/user-agents.ts))
 - [src/utils/parse-failure-log.ts](../../src/utils/parse-failure-log.ts) `connection_dropped` カテゴリ

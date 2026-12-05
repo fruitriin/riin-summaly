@@ -26,7 +26,8 @@
 import type Summary from '@/summary.js';
 import type { GeneralScrapingOptions } from '@/general.js';
 import type { EmbedRenderResult } from '@/iplugin.js';
-import { getResponse, DEFAULT_FALLBACK_UA } from '@/utils/got.js';
+import { getResponse } from '@/utils/got.js';
+import { FACEBOOK_BOT_UA } from '@/utils/user-agents.js';
 import { getImageDimensions } from '@/utils/image-dimensions.js';
 import { PLAYER_ALLOW_OEMBED } from '@/utils/player-allow.js';
 import { renderScaledIframeEmbed } from '@/utils/scaled-iframe-embed.js';
@@ -145,7 +146,7 @@ async function fetchThumbnailDimensions(id: string, opts?: GeneralScrapingOption
 			method: 'GET',
 			headers: {
 				'accept': 'image/*,*/*',
-				'user-agent': opts?.userAgent ?? DEFAULT_FALLBACK_UA,
+				'user-agent': opts?.userAgent ?? FACEBOOK_BOT_UA,
 				// 画像寸法はヘッダ先頭数十 byte で判る。Range で先頭のみ要求 (Drive/googleusercontent は Range 対応)。
 				// Range 非対応で 200 全体が返っても contentLengthLimit が二重に cap する。
 				'range': `bytes=0-${HEADER_FETCH_BYTES - 1}`,
@@ -179,7 +180,7 @@ async function fetchTitle(id: string, opts?: GeneralScrapingOptions): Promise<st
 			method: 'GET',
 			headers: {
 				'accept': 'text/html,*/*',
-				'user-agent': opts?.userAgent ?? DEFAULT_FALLBACK_UA,
+				'user-agent': opts?.userAgent ?? FACEBOOK_BOT_UA,
 				'range': `bytes=0-${HEADER_FETCH_BYTES - 1}`,
 			},
 			typeFilter: /^text\/html/,

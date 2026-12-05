@@ -16,7 +16,7 @@
 
 - `src/plugins/shazam.ts`: `/(<locale>/)?track/<id>` にマッチ。`buildTrackUrl` でクエリを落としてロケール接頭辞を付け、FB UA 固定で取得
 - 曲名表記は `Accept-Language` では変わらず、パス接頭辞 (`/ja-jp/`) で変わるため `lang` を接頭辞に変換
-- UA は `scpaping(url, { ...opts, userAgent: FACEBOOK_BOT_UA })` で差し替えるだけ。`FACEBOOK_BOT_UA` を `src/utils/user-agents.ts` に置き、`nintendo-store` / `dmm` と共有する。`DEFAULT_FALLBACK_UA` もこれを参照する
+- UA は `scpaping(url, { ...opts, userAgent: FACEBOOK_BOT_UA })` で差し替えるだけ。`FACEBOOK_BOT_UA` を `src/utils/user-agents.ts` に置き、`nintendo-store` / `dmm` / `google-drive` と共有する。fallback UA の既定値 (`bin/config-loader.ts`) もこれを直接入れ、`DEFAULT_FALLBACK_UA` は廃止 (「fallback であること」は代入先 `fallbackUserAgent` が表す。fallback の既定値を変えても Facebook UA を固定しているプラグインは巻き込まれない)
 - 方針からの変更: 一度 `scpapingAsSnsBot()` (UA 固定 + fallback 無効化のラッパー) に共通化したが、取りやめた。理由:
   - fallback の無効化は phase18 以降ほぼ効果がない (`fallbackRetryCategories` は hedged race で未参照、`fallback_ua` 経路は先頭が失敗 / 5 秒超過のときだけ走り、既定 UA も同じ Facebook UA)
   - 呼ぶ側が `scpaping` の内部事情を知って外から潰す形で、アダプターのように見えた
