@@ -366,6 +366,20 @@ async function fetchResponse(
 	}
 }
 
+/**
+ * SNS bot UA (`facebookexternalhit`) を allowlist しているサイト向けの `scpaping`。
+ * UA を固定し、fallback UA リトライで別 UA に上書きされないよう fallback を無効化する
+ * (skill `/url-preview-check` fail mode G)。UA 文字列は fallback UA の既定値と同じものを使う。
+ */
+export function scpapingAsSnsBot(url: string, opts?: GeneralScrapingOptions): Promise<ScpapingResult> {
+	return scpaping(url, {
+		...opts,
+		userAgent: DEFAULT_FALLBACK_UA,
+		fallbackUserAgent: undefined,
+		fallbackRetryCategories: undefined,
+	});
+}
+
 export async function scpaping(
 	url: string,
 	opts?: GeneralScrapingOptions,
