@@ -85,6 +85,20 @@ const DEFAULT_FAILURE_THRESHOLD = 3;
 const DEFAULT_COMPACTION_THRESHOLD = 1000;
 
 /**
+ * host レベル昇格 (phase20.4): 同一 host で**異なる pathKey** が同じ非 default strategy で
+ * この回数成功したら、host レベルエントリを作成する。
+ *
+ * 背景: pathKey が個別 ID を含む短縮 URL / per-item ドメイン (redd.it / shindanmaker.com 等) では
+ * リンクごとに cache miss → 毎回 hedge race になり学習が効かない (本番実測: redd.it は proxy 勝利を
+ * 224 回繰り返してもキャッシュには個別 ID 込みエントリが 1 件だけだった)。
+ * 「パスが違っても同じ経路が勝つ」証拠が揃った時点で host 全体に一般化する。
+ */
+export const HOST_PROMOTION_THRESHOLD = 3;
+
+/** host 昇格カウンタの in-memory 上限 (LRU 風 evict)。1 tracker ≒ 数百 byte なので十分小さい */
+const HOST_PROMOTION_MAX_TRACKERS = 500;
+
+/**
  * URL から lookup 用 pathKey を specific → general 順に生成する。
  *
  * - `https://amazon.co.jp/dp/B0XXXXXX/?ref=...` → `['amazon.co.jp/dp/B0XXXXXX', 'amazon.co.jp/dp', 'amazon.co.jp']`
@@ -151,6 +165,12 @@ export class DomainStrategyCache {
 	private compactErrorLogged = false;
 	private compactingScheduled = false;
 	private runtimeLineCount = 0;
+	/**
+	 * host レベル昇格カウンタ (phase20.4、in-memory only)。
+	 * host → 「直近の勝者 strategy と、その strategy で成功した異なる pathKey の集合」。
+	 * 異 pathKey × `HOST_PROMOTION_THRESHOLD` 勝で host エントリに昇格し、tracker は削除する。
+	 */
+	private readonly hostPromotion = new Map<string, { strategy: DomainStrategy; distinctKeys: Set<string> }>();
 
 	constructor(config: DomainStrategyCacheConfig = {}) {
 		this.maxEntries = config.maxEntries ?? DEFAULT_MAX_ENTRIES;
@@ -220,6 +240,60 @@ export class DomainStrategyCache {
 			};
 		this.upsert(entry);
 		this.appendRuntime(entry);
+		this.maybePromoteHost(pathKey, strategy, now);
+	}
+
+	/**
+	 * host レベル昇格の判定 (phase20.4)。`recordSuccess` から呼ばれる。
+	 *
+	 * - `pathKey === host` (既に host レベル) は追跡不要 — 部分票も無意味になるので破棄する
+	 * - `default` は昇格しない (cache miss 時の champion がそもそも default なので host エントリの価値がない)
+	 * - 同一 pathKey の再勝利はカウントしない (「パスが違っても同じ経路が勝つ」証拠のみ数える)
+	 * - strategy が変わったら tracker をリセット (直近の勝ち筋だけを信じる)
+	 *
+	 * **前提**: `pathKey` は `pathKeysOf` が返す形式 (`host` / `host/seg1` / `host/seg1/seg2`) であること。
+	 * 別形式の文字列を直接渡すと `split('/')[0]` の host 導出が意図とずれる。
+	 */
+	private maybePromoteHost(pathKey: string, strategy: DomainStrategy, now: number): void {
+		const host = pathKey.split('/')[0];
+		if (host === '' || host === pathKey) {
+			// bare host URL の直接成功等。host エントリ自体が記録された以上、部分票は不要
+			this.hostPromotion.delete(host);
+			return;
+		}
+		if (strategy === 'default') {
+			this.hostPromotion.delete(host);
+			return;
+		}
+		if (this.map.has(host)) return; // 既に host エントリがある (bootstrap 由来等) なら追跡不要
+
+		let tracker = this.hostPromotion.get(host);
+		if (tracker == null || tracker.strategy !== strategy) {
+			tracker = { strategy, distinctKeys: new Set() };
+		}
+		tracker.distinctKeys.add(pathKey);
+		// delete → set で挿入順を最新化 (LRU 風 evict の対象になりにくくする)
+		this.hostPromotion.delete(host);
+		this.hostPromotion.set(host, tracker);
+		while (this.hostPromotion.size > HOST_PROMOTION_MAX_TRACKERS) {
+			const oldest = this.hostPromotion.keys().next().value;
+			if (oldest == null) break;
+			this.hostPromotion.delete(oldest);
+		}
+
+		if (tracker.distinctKeys.size >= HOST_PROMOTION_THRESHOLD) {
+			const entry: DomainStrategyEntry = {
+				pathKey: host,
+				strategy,
+				successCount: 1,
+				consecutiveFailures: 0,
+				lastSuccessAt: now,
+				lastAttemptAt: now,
+			};
+			this.upsert(entry);
+			this.appendRuntime(entry); // 既存の JSONL 永続化・invalidate 機構にそのまま乗る
+			this.hostPromotion.delete(host);
+		}
 	}
 
 	/**
@@ -530,4 +604,8 @@ export type CacheRecordingState = {
 	 * 例: `{ curl_cffi: 'curl_cffi spawn failed (uv が未インストール...)', proxy: '403 Forbidden' }`
 	 */
 	hedgeErrors?: Partial<Record<DomainStrategy, string>>;
+	/** phase20.3: このリクエストの全経路失敗で抑制エントリを新規登録した (pino ログ用) */
+	hedgeSuppressRegistered?: boolean;
+	/** phase20.3: 抑制登録時、全経路の失敗が 429 だった (rate limit 観測用) */
+	hedgeSuppressAll429?: boolean;
 };

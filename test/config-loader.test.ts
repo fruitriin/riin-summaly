@@ -233,6 +233,29 @@ describe('parseTomlConfigString — [scraping.fallback]', () => {
 		expect(cfg.summaly.hedgedThresholdMs).toBeUndefined();
 	});
 
+	test('phase20.3: hedgeSuppressTtlMs を SummalyOptions に伝搬', () => {
+		const cfg = parseTomlConfigString(`
+			[scraping.fallback]
+			hedgeSuppressTtlMs = 600000
+		`);
+		expect(cfg.summaly.hedgeSuppressTtlMs).toBe(600000);
+	});
+
+	test('phase20.3: hedgeSuppressTtlMs 省略時は undefined (default 1h はコード側で適用)', () => {
+		const cfg = parseTomlConfigString(`
+			[scraping.fallback]
+			enabled = true
+		`);
+		expect(cfg.summaly.hedgeSuppressTtlMs).toBeUndefined();
+	});
+
+	test('phase20.3: hedgeSuppressTtlMs が負数なら起動失敗', () => {
+		expect(() => parseTomlConfigString(`
+			[scraping.fallback]
+			hedgeSuppressTtlMs = -1
+		`)).toThrow(/hedgeSuppressTtlMs/);
+	});
+
 	test('phase18: hedgedThresholdMs = 0 (即時並列発火、debug 用) も valid', () => {
 		const cfg = parseTomlConfigString(`
 			[scraping.fallback]

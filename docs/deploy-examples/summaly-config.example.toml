@@ -46,6 +46,7 @@ enabled = false
 # 省略時 UA は `facebookexternalhit/1.1`。
 enabled = true
 # hedgedThresholdMs = 5000  # champion 単独猶予期間。経過したら challenger 並列発火 (default 5000ms)
+# hedgeSuppressTtlMs = 3600000  # 全経路失敗 host の challenger 抑制 TTL (phase20.3、default 1h)
 
 [plugins]
 allowed = [

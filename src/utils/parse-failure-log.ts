@@ -332,6 +332,7 @@ class JsonlAppender {
 	readonly label: string;
 	private bytes: number;
 	private writeErrorLogged = false;
+	private capWarned = false;
 
 	constructor(path: string | undefined, maxBytes: number, label: string, maxBytesFieldName: string) {
 		this.path = path;
@@ -353,11 +354,15 @@ class JsonlAppender {
 
 	append(line: string): void {
 		if (this.path == null) return;
-		if (this.bytes >= this.maxBytes) return; // 既に cap 越え
+		if (this.bytes >= this.maxBytes) {
+			this.warnCapOnce();
+			return; // 既に cap 越え
+		}
 		const lineBytes = Buffer.byteLength(line, 'utf8');
 		// この append で cap を越える場合も書き込まない（cap を厳守し、不揃いな半分書き込みを避ける）
 		if (this.bytes + lineBytes > this.maxBytes) {
 			this.bytes = this.maxBytes; // 以降スキップさせる
+			this.warnCapOnce();
 			return;
 		}
 		try {
@@ -371,6 +376,19 @@ class JsonlAppender {
 				process.stderr.write(`[summaly][${this.label}] JSONL write failed (subsequent errors suppressed): ${msg}\n`);
 			}
 		}
+	}
+
+	/**
+	 * cap 到達を 1 回だけ警告する (phase20.3)。本番で blocked JSONL が cap 到達後 3 週間
+	 * silent skip されていた事故を受けて追加。起動時に既に cap 越えだったケースも
+	 * 最初の append 試行時にここを通るため検知できる。
+	 */
+	private warnCapOnce(): void {
+		if (this.capWarned) return;
+		this.capWarned = true;
+		process.stderr.write(
+			`[summaly][${this.label}] JSONL cap reached (${this.path ?? '?'}, ${this.maxBytes} bytes) — 以降の記録は skip されます。ローテーション + 再起動で再開してください\n`,
+		);
 	}
 }
 

@@ -416,3 +416,25 @@ setActiveCache(new DomainStrategyCache({
 - [docs/knowhow/observability-parse-failure-log.md](observability-parse-failure-log.md) — JSONL 永続化 + LRU パターンの先行事例
 - [docs/knowhow/curl-cffi-tls-impersonation.md](curl-cffi-tls-impersonation.md) — yodobashi の bootstrap 値の根拠
 - [docs/knowhow/cf-workers-outbound-proxy.md](cf-workers-outbound-proxy.md) — sqex の bootstrap 値の根拠
+
+## host レベル昇格 (phase20.4)
+
+pathKey が個別 ID を含むサイト (redd.it / shindanmaker / ko-fi 等の短縮 URL / per-item 型) では
+リンクごとに cache miss になり学習が構造的に効かない (本番実測: redd.it が proxy 勝利を 224 回
+繰り返してもキャッシュには個別 ID 込みエントリ 1 件だけ)。対処として **記録側の昇格フック**を追加した:
+
+- **lookup は変更していない**。`pathKeysOf` が host を末尾に含み specific → general 順に走査する
+  既存 2 段 lookup で host エントリは自然に拾われる。効かなかった真因は「記録が常に specific key
+  (got.ts の 1-seg pathKey) にしか書かれない」ことだった。**「lookup が悪い」と見えて実は記録側**、
+  という切り分けは同種の学習キャッシュ改修で再利用できる
+- `maybePromoteHost` (recordSuccess 末尾、同期): 異なる pathKey × `HOST_PROMOTION_THRESHOLD` (3) 勝
+  で host エントリを upsert + appendRuntime (既存の永続化・invalidate に相乗り)
+- **1-seg pathKey が昇格の証拠粒度を規定する**: got.ts の recordKey は `keys[len-2]` (= host/seg1
+  形式) なので、`host/a`・`host/b`・`host/c` の 3 種で昇格が発火する。多セグメント prefix を共有する
+  サイト (例: `host/item/xxx` は recordKey `host/item`) では distinct pathKey が 1 つしかできず
+  昇格しないが、それは「`host/item` prefix で既に学習が効いている」ので問題ない
+- default 勝利は昇格させない + tracker リセット。bootstrap 由来の既存 host エントリは上書きしない。
+  bare host URL (`https://redd.it/`) の直接成功は `recordSuccess(host)` で host エントリを即作成する
+  既存経路があり、その場合は部分票 tracker を破棄する
+- 将来検討: 昇格閾値の config 化 / `www.` エイリアスの正規化 (現状は別 host 扱い、pathKeysOf の
+  既存粒度を踏襲)

@@ -52,6 +52,8 @@ enabled = false
 # 経路学習キャッシュ (phase14)。host + path prefix 単位で「成功した取得経路」(default / fallback_ua /
 # proxy / curl_cffi) を学習し、JSONL で永続化する。bootstrap (`data/domain-strategy-bootstrap.jsonl`、
 # yodobashi → curl_cffi、sqex → proxy 等) を npm 同梱しているので、新規環境でも初日から最適経路で動く。
+# phase20.4: リンクごとにパスが変わるサイト (redd.it 等の短縮 URL 型) は、異なるパスで同じ経路が
+# 3 回勝った時点で host 全体に自動一般化される (host レベル昇格)。
 #
 # **経路依存 fail-fast (phase16.3)**: bootstrap に proxy / curl_cffi 経路 entry がある状態で対応する
 # 経路 (`[scraping.proxy]` / `[scraping.curl_cffi]`) が `enabled = false` だと **起動失敗** する。
@@ -103,6 +105,11 @@ enabled = true
 # このミリ秒以内に valid response を返さなければ、challenger (残り全 strategy) を並列発火する。
 # 0 にすると即時並列発火 (debug / explore 用)。enabled とは独立して機能する (常時有効)。
 # hedgedThresholdMs = 5000
+
+# phase20.3 hedge 負の学習: 全経路失敗した host はこのミリ秒の間 challenger 並列発火を抑制し、
+# champion 1 経路のみ発火する (rate limit サイトへの多重リクエスト防止 + 無駄弾削減)。
+# champion 成功で即解除。enabled とは独立して機能する (常時有効)。
+# hedgeSuppressTtlMs = 3600000
 
 [plugins]
 # 利用許可するプラグイン名の配列。
