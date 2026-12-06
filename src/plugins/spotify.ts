@@ -108,12 +108,11 @@ async function fetchArtist(url: URL, opts?: GeneralScrapingOptions): Promise<str
 		const { $ } = await scpaping(url.href, {
 			...opts,
 			// `facebookexternalhit` UA で叩くとフル OGP (music:musician_description 含む) が返る
-			// (nintendo-store プラグインと同型の SNS bot UA allowlist パターン)
-			userAgent: FACEBOOK_BOT_UA,
+			// (nintendo-store プラグインと同型の SNS bot UA allowlist パターン)。
+			// pinnedUserAgent なので fallback_ua 経路はゲートで外れる
+			pinnedUserAgent: FACEBOOK_BOT_UA,
 			responseTimeout: 5000,
 			operationTimeout: 10000,
-			fallbackUserAgent: undefined,
-			fallbackRetryCategories: undefined,
 			proxyFallback: undefined,
 			curlCffiFallback: undefined,
 			_cacheRecording: undefined,

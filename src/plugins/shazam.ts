@@ -35,6 +35,6 @@ export function buildTrackUrl(url: URL, lang?: string | null): string {
 }
 
 export async function summarize(url: URL, opts?: GeneralScrapingOptions): Promise<Summary | null> {
-	const res = await scpaping(buildTrackUrl(url, opts?.lang), { ...opts, userAgent: FACEBOOK_BOT_UA });
+	const res = await scpaping(buildTrackUrl(url, opts?.lang), { ...opts, pinnedUserAgent: FACEBOOK_BOT_UA });
 	return await parseGeneral(url, res);
 }

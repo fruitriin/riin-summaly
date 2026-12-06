@@ -92,7 +92,7 @@ export async function summarize(url: URL, opts?) {
 ```typescript
 async function fetchNovelFromHtml(url: URL, opts?) {
   // なろう側は Twitterbot/1.0 を allowlist しているため、age-gate が発動しない + PV カウント除外
-  const res = await scpaping(url.href, { ...opts, userAgent: 'Twitterbot/1.0' });
+  const res = await scpaping(url.href, { ...opts, pinnedUserAgent: 'Twitterbot/1.0' });
   return extractNovelDataFromHtml(res.$);
 }
 ```
@@ -101,22 +101,29 @@ bot allowlist は `curl -A '<UA>' -I '<URL>'` で事前検証する (302 → 200
 
 Facebook bot の UA は `src/utils/user-agents.ts` の `FACEBOOK_BOT_UA` を使う (`nintendo-store` / `dmm` / `shazam` / `google-drive`)。
 
-**UA は差し替えるだけでよい。fallback の設定は潰さない** (2026-12-06、phase20.2 で確認):
-古いプラグイン (`nintendo-store` / `dmm`) は `fallbackUserAgent: undefined, fallbackRetryCategories: undefined` も渡して
-「fallback UA に上書きされないように」していた。これは phase11.9 の古いカスケード (失敗カテゴリに当たったら fallback UA で取り直す) の前提で、
-phase18 の hedged race では意味がほぼなくなっている。
+**UA は `userAgent` ではなく `pinnedUserAgent` で固定する** (2026-12-06、phase20.5):
+`userAgent` と `pinnedUserAgent` は意味が違う。
 
-- `fallbackRetryCategories` は hedged race で参照されない (`buildFallbackConfig()` が組み立てるだけ)。潰しても何も起きない
-- `fallbackUserAgent` を潰すと `fallback_ua` 経路が止まるが、この経路が走るのは先頭 (指定した UA の経路) が失敗するか 5 秒を超えたときだけ。
-  fallback UA の既定値も同じ Facebook UA なので、走っても結果は同じ
-- 例外: 運用者が `[scraping.fallback].userAgent` を別の UA に変えていて、かつ先頭が 5 秒を超えたときだけ、違う UA で取ったページが採用されうる (既定の設定では起きない)
+| オプション | 意味 | `fallback_ua` 経路 |
+|---|---|---|
+| `userAgent` | 運用者の名乗り。bot block を避けるために差し替えてよい | 運用者の `fallbackUserAgent` に差し替えて発火する |
+| `pinnedUserAgent` | サイトの都合で、どの経路でも必ず送る UA | UA を差し替える意味がないので発火しない (ゲート不通過) |
+
+`default` / `proxy` / `curl_cffi` の各経路は、どちらを指定してもその UA を送る (`curl_cffi` は `user-agent` を上書き許可ヘッダに含めている)。
+UA を差し替えるのは `fallback_ua` 経路だけなので、`pinnedUserAgent` はこの 1 経路をゲートで外すだけで足りる。
+
+`userAgent` で上書きしていた頃 (phase20.2 まで) は、運用者が `[scraping.fallback].userAgent` を別の UA に変えていると、
+先頭の経路が失敗するか 5 秒を超えたときに `fallback_ua` 経路がその UA で取りに行き、**200 で返る間違ったページ** (年齢ゲート / 無関係な曲) が
+hedged race に勝ちえた。hedged race は HTTP 層で成否を判定するので、200 の間違ったページを失敗として扱えない。
+対照テスト (`test/index.test.ts` の phase20.5) でこの挙動を再現している。
+
+`fallbackUserAgent: undefined` / `fallbackRetryCategories: undefined` を呼ぶ側で潰す書き方は使わない。
+`fallbackRetryCategories` は hedged race で参照されず、`fallbackUserAgent` を潰すのは呼ぶ側が `scpaping` の内部事情を知って外から経路を止める形になるため。
+共通ヘルパー (`scpapingAsSnsBot()`) にまとめる案もあったが、プラグイン側の経路制御を正式な道具にする方向 (廃止済みの `forceX` と同じ方向) なので取りやめた。
+`pinnedUserAgent` はプラグインが「この UA が必要だ」という条件を宣言するだけで、経路の選択は引き続き経路学習キャッシュと hedged race が行う。
 
 ただし「UA を守るため」ではなく、**別の理由で経路をまとめて止める** のは正当。例: `spotify` の `fetchArtist` は「あれば嬉しい」補助取得なので、
-`fallbackUserAgent` / `proxyFallback` / `curlCffiFallback` / `_cacheRecording` をまとめて無効化し、外部経路の quota 消費やキャッシュ汚染を防いでいる。
-
-潰す処理を共通ヘルパー (`scpapingAsSnsBot()`) にまとめかけたこともあったが、取りやめた。
-呼ぶ側が `scpaping` の内部事情を知って外から潰す形になるうえ、「経路選択は経路学習キャッシュ専用」の原則に対して、
-プラグイン側の経路制御を正式な道具にする方向 (廃止済みの `forceX` と同じ方向) だったため。
+`proxyFallback` / `curlCffiFallback` / `_cacheRecording` をまとめて無効化し、外部経路の quota 消費やキャッシュ汚染を防いでいる。
 
 ### 採用判断マトリクス
 

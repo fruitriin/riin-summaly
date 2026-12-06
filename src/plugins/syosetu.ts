@@ -401,7 +401,7 @@ export function extractNovelDataFromHtml($: CheerioAPI): SyosetuNovelData | null
  * - 取れなかった (削除済 / 構造変更で壊れた) → null
  */
 async function fetchNovelFromHtml(url: URL, opts?: GeneralScrapingOptions): Promise<SyosetuNovelData | null> {
-	const res = await scpaping(url.href, { ...opts, userAgent: 'Twitterbot/1.0' });
+	const res = await scpaping(url.href, { ...opts, pinnedUserAgent: 'Twitterbot/1.0' });
 	return extractNovelDataFromHtml(res.$);
 }
 
@@ -461,7 +461,7 @@ export async function fetchChapterData(
 	url: URL,
 	opts?: GeneralScrapingOptions,
 ): Promise<{ title: string | null; body: string | null } | null> {
-	const res = await scpaping(url.href, { ...opts, userAgent: 'Twitterbot/1.0' });
+	const res = await scpaping(url.href, { ...opts, pinnedUserAgent: 'Twitterbot/1.0' });
 	const title = extractChapterTitle(res.$);
 	const body = extractEpisodeBody(res.$);
 	if (title === null && body === null) return null;
@@ -509,7 +509,7 @@ export async function summarize(url: URL, opts?: GeneralScrapingOptions): Promis
 		if (fromHtml !== null) {
 			summary = buildSummaryFromApi(fromHtml, resolvedUrl, extracted.isR18, embedBaseUrl);
 		} else {
-			return general(resolvedUrl, { ...opts, userAgent: 'Twitterbot/1.0' });
+			return general(resolvedUrl, { ...opts, pinnedUserAgent: 'Twitterbot/1.0' });
 		}
 	}
 

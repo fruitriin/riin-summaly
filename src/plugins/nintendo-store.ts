@@ -26,6 +26,6 @@ export function test(url: URL): boolean {
 }
 
 export async function summarize(url: URL, opts?: GeneralScrapingOptions): Promise<Summary | null> {
-	const res = await scpaping(url.href, { ...opts, userAgent: FACEBOOK_BOT_UA });
+	const res = await scpaping(url.href, { ...opts, pinnedUserAgent: FACEBOOK_BOT_UA });
 	return await parseGeneral(url, res);
 }

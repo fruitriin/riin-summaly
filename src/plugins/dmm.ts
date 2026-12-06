@@ -45,7 +45,7 @@ export function test(url: URL): boolean {
  * `summarize` (card 抑制版) と `renderEmbed` (フル表示版) から共有される。
  */
 async function summarizeRaw(url: URL, opts?: GeneralScrapingOptions): Promise<Summary | null> {
-	const res = await scpaping(url.href, { ...opts, userAgent: FACEBOOK_BOT_UA });
+	const res = await scpaping(url.href, { ...opts, pinnedUserAgent: FACEBOOK_BOT_UA });
 	const summary = await parseGeneral(url, res);
 	if (!summary) return null;
 	// DMM/FANZA 全サブドメインが age_check 経由のため強制 true (= applyNsfwCardSuppression の対象に乗る)

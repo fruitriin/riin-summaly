@@ -5,7 +5,7 @@
 
 phase 番号は **着手順**（数値が小さいほど先）。同じ大番号内（例: 2.1 と 2.2）は並列着手可能。
 
-## 現在のフェーズ: phase20.4 完了 (2026-07-29)。auto-run 可能タスクは phase16.5 / 16.6 (低優先) のみ残
+## 現在のフェーズ: phase20.5 完了 (2026-12-06)。auto-run 可能タスクは phase16.5 / 16.6 (低優先) のみ残
 
 > **次サイクル候補消化状況** (`docs/knowhow/addf-dev-operation-patterns.md` 「auto-run 可能タスクが尽きたときの運用」参照):
 > 1. **Plan の半自動 Step を切り分けて API 部分だけ実装** — 候補なし (phase14 Step 5 API は実装済)
@@ -51,6 +51,7 @@ phase 番号は **着手順**（数値が小さいほど先）。同じ大番号
 | — | 20.2 | [docs/plans/phase20.2-plugin-shazam.md](docs/plans/phase20.2-plugin-shazam.md) — Shazam プラグイン。`/track/<id>` が SNS bot UA 以外では ID と無関係な CDN キャッシュページ (別の曲) を 200 で返す問題を、FB UA 固定で `/song/...` への 307 を追って解決。`lang` → ロケール接頭辞。Facebook bot UA を `FACEBOOK_BOT_UA` として nintendo-store / dmm と共有 | S | 完了 (2026-12-05、本番デプロイは運用者側) |
 | — | 20.3 | [docs/plans/phase20.3-hedge-negative-cache.md](docs/plans/phase20.3-hedge-negative-cache.md) — hedge 負の学習 (勝者なし抑制キャッシュ) + blocked ログ cap 通知。本番 256h ログ分析で hedge fire 13,049 件の 79% (10,367 件) が全経路失敗 = 約 3〜4 万件の無駄アウトバウンド (playing-games.com 3,448 / skeb.jp 785 は全経路 429 で hedge が rate limit を自ら悪化)。勝者なし host を in-memory 短 TTL で記憶し challenger fan-out を抑制 (champion は常時発火 = 復活検知)。付帯: `JsonlAppender` cap 到達の 1 回警告 (blocked JSONL が 2026-07-07 から silent skip 中だった) | M | 完了 (2026-07-29、749 件 pass。SETUP.md 記載は phase16.5 に合流。本番デプロイ + 1 週間後の hedge 勝者なし率再集計は運用者側) |
 | — | 20.4 | [docs/plans/phase20.4-strategy-cache-host-promotion.md](docs/plans/phase20.4-strategy-cache-host-promotion.md) — 経路学習キャッシュの host レベル昇格。pathKey が個別 ID を含む短縮 URL / per-item ドメイン (redd.it は 224 回 proxy 勝利を繰り返すのにキャッシュには `redd.it/1t75r8m` が 1 件だけ) で学習が構造的に効かない問題。異なる pathKey で同一 strategy が N 回勝ったら host レベルエントリに昇格 (lookup は既存の specific → general 2 段で対応済と実装時判明、記録側フックのみで実現) | M | 完了 (2026-07-29、756 件 pass。本番デプロイ + redd.it 系 hedge 減少の確認は運用者側) |
+| — | 20.5 | [docs/plans/phase20.5-pinned-user-agent.md](docs/plans/phase20.5-pinned-user-agent.md) — UA の固定を `pinnedUserAgent` として fallback UA から分ける。プラグインが `userAgent` で bot UA に上書きしても、hedged race の `fallback_ua` 経路が運用者の fallback UA に差し替え、200 で返る間違ったページ (年齢ゲート / 無関係な曲) が勝ちえた。`pinnedUserAgent` はどの経路でも同じ UA を送り、`fallback_ua` 経路をゲートで外す。dmm / nintendo-store / shazam / syosetu / kakuyomu / spotify を移行し、google-drive の `/view` は Facebook bot の UA に固定 | S | 完了 (2026-12-06、763 件 pass。本番デプロイは運用者側) |
 
 ### 将来検討メモ (Plan は未起票)
 

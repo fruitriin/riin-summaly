@@ -180,7 +180,7 @@ async function fetchTitle(id: string, opts?: GeneralScrapingOptions): Promise<st
 			method: 'GET',
 			headers: {
 				'accept': 'text/html,*/*',
-				'user-agent': opts?.userAgent ?? FACEBOOK_BOT_UA,
+				'user-agent': FACEBOOK_BOT_UA, // /view の OGP は Facebook bot の UA にだけ返る。運用者の userAgent では上書きしない (phase20.5)
 				'range': `bytes=0-${HEADER_FETCH_BYTES - 1}`,
 			},
 			typeFilter: /^text\/html/,

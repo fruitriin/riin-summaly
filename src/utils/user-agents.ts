@@ -11,7 +11,7 @@ export const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit
 /**
  * Facebook のリンクプレビュー bot の UA。
  * SNS 共有用にこの UA を allowlist しているサイト (年齢ゲート / bot challenge / ID 解決が UA で分かれる等) で、
- * プラグイン側が `scpaping(url, { ...opts, userAgent: FACEBOOK_BOT_UA })` のように上書きする
+ * プラグイン側が `scpaping(url, { ...opts, pinnedUserAgent: FACEBOOK_BOT_UA })` のように固定する
  * (`docs/knowhow/age-gate-bypass-pattern.md` 対策 3)。
  */
 export const FACEBOOK_BOT_UA = 'facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)';

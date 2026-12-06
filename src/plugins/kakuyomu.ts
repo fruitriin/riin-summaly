@@ -462,7 +462,7 @@ async function fetchEpisodeData(
 	opts: GeneralScrapingOptions | undefined,
 ): Promise<{ title: string | null; body: string | null } | null> {
 	try {
-		const res = await scpaping(episodeUrl.href, { ...opts, userAgent: 'Twitterbot/1.0' });
+		const res = await scpaping(episodeUrl.href, { ...opts, pinnedUserAgent: 'Twitterbot/1.0' });
 		const ogTitle = res.$('meta[property="og:title"]').attr('content')?.trim() ?? '';
 		const title = extractEpisodeTitleFromOg(ogTitle);
 		const body = extractEpisodeBody(res.$);
@@ -483,7 +483,7 @@ async function fetchEpisodeData(
  * 場合は本ファイルの UA を差し替えて対処する前提。
  */
 async function fetchWorkData(workUrl: URL, opts: GeneralScrapingOptions | undefined): Promise<{ work: KakuyomuWork; authorName: string | null } | null> {
-	const res = await scpaping(workUrl.href, { ...opts, userAgent: 'Twitterbot/1.0' });
+	const res = await scpaping(workUrl.href, { ...opts, pinnedUserAgent: 'Twitterbot/1.0' });
 	const state = extractApolloState(res.$);
 	if (state == null) return null;
 	const extracted = extractWorkAndEpisode(workUrl);

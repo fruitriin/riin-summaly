@@ -3562,6 +3562,78 @@ describe('local tests', () => {
 		// 旧テスト「fallbackRetryCategories で発火カテゴリを限定できる」は本フェーズで削除。
 	});
 
+	describe('pinnedUserAgent: サイトの都合で UA を固定する (phase20.5)', () => {
+		const PINNED = 'facebookexternalhit/1.1';
+		const OPERATOR_FALLBACK = 'Mozilla/5.0 (operator fallback)';
+
+		/**
+		 * SNS bot UA にだけ正しいページを返し、それ以外の UA には別のページを即座に 200 で返すサイト
+		 * (shazam / dmm / なろう R-18 の再現)。正しいページは遅らせ、間違ったページが先に返る状況を作る。
+		 */
+		async function listenUaGatedSite(seenUas: string[]): Promise<void> {
+			app = fastify();
+			app.get('/page', async (req, reply) => {
+				const ua = String(req.headers['user-agent']);
+				seenUas.push(ua);
+				reply.type('text/html');
+				if (ua.startsWith('facebookexternalhit/')) {
+					await new Promise(r => setTimeout(r, 300));
+					return reply.send('<html><head><title>Correct</title></head></html>');
+				}
+				return reply.send('<html><head><title>Wrong</title></head></html>');
+			});
+			await app.listen({ port });
+			process.env.SUMMALY_ALLOW_PRIVATE_IP = 'true';
+		}
+
+		test('pinnedUserAgent を指定すると fallback_ua 経路が発火せず、間違ったページが hedge race に勝たない', async () => {
+			const seenUas: string[] = [];
+			await listenUaGatedSite(seenUas);
+			const { scpaping } = await import('@/utils/got.js');
+
+			const res = await scpaping(`${host}/page`, {
+				pinnedUserAgent: PINNED,
+				fallbackUserAgent: OPERATOR_FALLBACK,
+				hedgedThresholdMs: 0, // challenger を即時並列発火
+			});
+
+			expect(res.$('title').text()).toBe('Correct');
+			expect(seenUas).not.toContain(OPERATOR_FALLBACK);
+		});
+
+		test('(対照) userAgent の上書きだけでは、運用者の fallback UA で取った間違ったページが勝ちうる', async () => {
+			const seenUas: string[] = [];
+			await listenUaGatedSite(seenUas);
+			const { scpaping } = await import('@/utils/got.js');
+
+			const res = await scpaping(`${host}/page`, {
+				userAgent: PINNED,
+				fallbackUserAgent: OPERATOR_FALLBACK,
+				hedgedThresholdMs: 0,
+			});
+
+			expect(res.$('title').text()).toBe('Wrong');
+			expect(seenUas).toContain(OPERATOR_FALLBACK);
+		});
+
+		test('pinnedUserAgent は userAgent より優先される。空文字列は未指定として扱う', async () => {
+			const { getGotOptions } = await import('@/utils/got.js');
+			const ua = (o: Parameters<typeof getGotOptions>[1]) => getGotOptions('https://example.com/', o).headers?.['user-agent'];
+
+			expect(ua({ userAgent: 'Operator/1.0', pinnedUserAgent: PINNED })).toBe(PINNED);
+			expect(ua({ userAgent: 'Operator/1.0', pinnedUserAgent: '' })).toBe('Operator/1.0');
+			expect(ua({ userAgent: 'Operator/1.0' })).toBe('Operator/1.0');
+		});
+
+		test('buildFallbackConfig は pinnedUserAgent があると undefined を返す', async () => {
+			const { buildFallbackConfig } = await import('@/utils/got.js');
+
+			expect(buildFallbackConfig({ fallbackUserAgent: OPERATOR_FALLBACK, pinnedUserAgent: PINNED })).toBeUndefined();
+			expect(buildFallbackConfig({ fallbackUserAgent: OPERATOR_FALLBACK, pinnedUserAgent: '' })?.userAgent).toBe(OPERATOR_FALLBACK);
+			expect(buildFallbackConfig({ fallbackUserAgent: OPERATOR_FALLBACK })?.userAgent).toBe(OPERATOR_FALLBACK);
+		});
+	});
+
 	describe('DOM 後処理系プラグイン (phase3.2)', () => {
 		describe('dlsite', () => {
 			test('test() が www.dlsite.com にマッチ', () => {

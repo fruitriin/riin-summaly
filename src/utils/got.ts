@@ -152,7 +152,7 @@ export function getGotOptions(url: string, opts?: GeneralScrapingOptions): Omit<
 		url,
 		headers: {
 			'accept': accept,
-			'user-agent': opts?.userAgent ?? DEFAULT_BOT_UA,
+			'user-agent': opts?.pinnedUserAgent ? opts.pinnedUserAgent : (opts?.userAgent ?? DEFAULT_BOT_UA),
 			'accept-language': opts?.lang ?? undefined,
 			// useRange: true のときは Range ヘッダで先頭領域だけ取得する。
 			// サーバが Range をサポートしていなければ 200 OK でフルボディが返るため
@@ -632,8 +632,12 @@ export const DEFAULT_FALLBACK_RETRY_CATEGORIES: SummalyErrorCategory[] = [
 /**
  * `GeneralScrapingOptions` の `fallbackUserAgent` / `fallbackRetryCategories` から
  * `FallbackUaConfig` を組み立てる。`fallbackUserAgent` 未指定 / 空文字列なら `undefined`。
+ *
+ * `pinnedUserAgent` があるときも `undefined` を返し、`fallback_ua` 経路をゲート不通過にする
+ * (phase20.5)。UA を差し替えると、サイトが別のページを 200 で返して hedged race に勝ちうるため。
  */
 export function buildFallbackConfig(opts?: GeneralScrapingOptions): FallbackUaConfig | undefined {
+	if (opts?.pinnedUserAgent) return undefined;
 	const ua = opts?.fallbackUserAgent;
 	if (ua == null || ua === '') return undefined;
 	return {

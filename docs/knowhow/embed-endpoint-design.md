@@ -297,7 +297,7 @@ export function extractEpisodeBody($: CheerioAPI): string | null {
 
 ```typescript
 async function fetchEpisodeData(url: URL, opts?): Promise<{ title: string | null; body: string | null } | null> {
-  const res = await scpaping(url.href, { ...opts, userAgent: 'Twitterbot/1.0' });
+  const res = await scpaping(url.href, { ...opts, pinnedUserAgent: 'Twitterbot/1.0' });
   const title = extractEpisodeTitle(res.$);
   const body = extractEpisodeBody(res.$);
   if (title === null && body === null) return null; // 両方失敗 = 構造変更検出

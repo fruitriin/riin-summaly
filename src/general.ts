@@ -175,6 +175,21 @@ export function isThumbnailableIcon(icon: { href: string; contentType: string | 
 export type GeneralScrapingOptions = {
 	lang?: string | null;
 	userAgent?: string;
+
+	/**
+	 * サイトの都合で **どの経路でも必ず送る UA** (phase20.5)。プラグインが指定する。
+	 *
+	 * `userAgent` は運用者の名乗りで、bot block を避けるために `fallback_ua` 経路が
+	 * `fallbackUserAgent` へ差し替えてよい。一方、SNS bot の UA でないと 200 で別のページ
+	 * (年齢ゲート / 無関係な曲 / bot challenge) を返すサイトでは、差し替えられると間違ったページが
+	 * hedged race に勝ってしまう。`pinnedUserAgent` を指定すると:
+	 *
+	 * - `default` / `proxy` / `curl_cffi` の各経路はこの UA で送る (`userAgent` より優先)
+	 * - `fallback_ua` 経路は UA を差し替える意味がないのでゲート不通過 (= 発火しない) にする
+	 *
+	 * 経路の選択そのものは引き続き経路学習キャッシュと hedged race が行う。
+	 */
+	pinnedUserAgent?: string;
 	followRedirects?: boolean;
 	responseTimeout?: number;
 	operationTimeout?: number;
