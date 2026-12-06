@@ -2,6 +2,7 @@ import type Summary from '@/summary.js';
 import type { EmbedRenderResult } from '@/iplugin.js';
 import { parseGeneral, type GeneralScrapingOptions } from '@/general.js';
 import { scpaping } from '@/utils/got.js';
+import { FACEBOOK_BOT_UA } from '@/utils/user-agents.js';
 import { applyNsfwCardSuppression } from '@/utils/nsfw-card-suppress.js';
 import { composeNsfwEmbedHtml } from '@/utils/nsfw-embed-html.js';
 
@@ -26,8 +27,6 @@ export const name = 'dmm';
  * ため age_check ゲートに 302 されて URL が `/age_check/=/?rurl=...` に書き換わる。これを防ぐため
  * resolveRedirect をスキップする (詳細は `docs/knowhow/age-gate-bypass-pattern.md` 対策 1)。
  */
-const FB_BOT_UA = 'facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)';
-
 export const skipRedirectResolution = true;
 
 export function test(url: URL): boolean {
@@ -46,12 +45,7 @@ export function test(url: URL): boolean {
  * `summarize` (card 抑制版) と `renderEmbed` (フル表示版) から共有される。
  */
 async function summarizeRaw(url: URL, opts?: GeneralScrapingOptions): Promise<Summary | null> {
-	const res = await scpaping(url.href, {
-		...opts,
-		userAgent: FB_BOT_UA,
-		fallbackUserAgent: undefined,
-		fallbackRetryCategories: undefined,
-	});
+	const res = await scpaping(url.href, { ...opts, userAgent: FACEBOOK_BOT_UA });
 	const summary = await parseGeneral(url, res);
 	if (!summary) return null;
 	// DMM/FANZA 全サブドメインが age_check 経由のため強制 true (= applyNsfwCardSuppression の対象に乗る)

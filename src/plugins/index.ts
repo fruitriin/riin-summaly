@@ -18,6 +18,7 @@ import * as kakuyomu from './kakuyomu.js';
 import * as nitori from './nitori.js';
 import * as dmm from './dmm.js';
 import * as googleDrive from './google-drive.js';
+import * as shazam from './shazam.js';
 import { SummalyPlugin } from '@/iplugin.js';
 
 export const plugins: SummalyPlugin[] = [
@@ -41,4 +42,5 @@ export const plugins: SummalyPlugin[] = [
 	nitori,
 	dmm,
 	googleDrive,
+	shazam,
 ];

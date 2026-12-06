@@ -1260,6 +1260,56 @@ describe('local tests', () => {
 				expect(t('https://store-jp.nintendo.com.evil.example/')).toBe(false);
 			});
 
+			test('shazam プラグインが /track/<id> にだけマッチする (phase20.2)', () => {
+				const sz = builtinPlugins.find(p => p.name === 'shazam');
+				expect(sz).toBeDefined();
+				const t = (s: string) => sz!.test(new URL(s));
+
+				expect(t('https://www.shazam.com/track/844360542?referrer=share')).toBe(true);
+				expect(t('https://www.shazam.com/ja-jp/track/844360542')).toBe(true);
+				expect(t('https://shazam.com/track/603669573')).toBe(true);
+
+				// マッチしないべき URL
+				expect(t('https://www.shazam.com/song/1847215347/waninatte-odorou')).toBe(false);  // /song/ は汎用パスで取れる
+				expect(t('https://www.shazam.com/track/abc')).toBe(false);
+				expect(t('https://www.shazam.com.evil.example/track/1')).toBe(false);
+			});
+
+			test('shazam buildTrackUrl は lang をロケール接頭辞にし、クエリを落とす (phase20.2)', async () => {
+				const { buildTrackUrl } = await import('@/plugins/shazam.js');
+				const u = (s: string) => new URL(s);
+
+				expect(buildTrackUrl(u('https://www.shazam.com/track/1?referrer=share'))).toBe('https://www.shazam.com/track/1');
+				expect(buildTrackUrl(u('https://www.shazam.com/track/1'), 'ja-JP')).toBe('https://www.shazam.com/ja-jp/track/1');
+				// URL に既にあるロケールを優先
+				expect(buildTrackUrl(u('https://www.shazam.com/ko-kr/track/1'), 'ja-JP')).toBe('https://www.shazam.com/ko-kr/track/1');
+				// URL 側の接頭辞が不正なら lang にフォールバック
+				expect(buildTrackUrl(u('https://www.shazam.com/foo/track/1'), 'ja-JP')).toBe('https://www.shazam.com/ja-jp/track/1');
+				// lang の形式が不正 (Accept-Language の q 値付き等) なら接頭辞なし
+				expect(buildTrackUrl(u('https://www.shazam.com/track/1'), 'ja,en;q=0.9')).toBe('https://www.shazam.com/track/1');
+			});
+
+			test('shazam プラグインの summarize() は facebookexternalhit UA で /track/ のリダイレクトを追う (phase20.2)', async () => {
+				app = fastify();
+				// Shazam 本番の再現: SNS bot UA にだけ /song/ への 307 を返し、それ以外の UA には ID と無関係な固定ページを返す
+				app.get('/ja-jp/track/844360542', (req, reply) => {
+					if (String(req.headers['user-agent']).startsWith('facebookexternalhit/')) {
+						return reply.redirect('/ja-jp/song/1847215347/x', 307);
+					}
+					return reply.type('text/html').send('<html><head><meta property="og:title" content="DtMF - Bad Bunny"></head></html>');
+				});
+				app.get('/ja-jp/song/1847215347/x', (_req, reply) =>
+					reply.type('text/html').send('<html><head><meta property="og:title" content="WAになっておどろう - V6"></head></html>'));
+				app.head('/favicon.ico', (_req, reply) => reply.status(404).send());
+				await app.listen({ port });
+				process.env.SUMMALY_ALLOW_PRIVATE_IP = 'true';
+
+				const shazam = await import('@/plugins/shazam.js');
+				const summary = await shazam.summarize(new URL(`${host}/track/844360542?referrer=share`), { lang: 'ja-JP' });
+
+				expect(summary?.title).toBe('WAになっておどろう - V6');
+			});
+
 			test('yodobashi プラグインが yodobashi.com にマッチする (phase12.4)', () => {
 				const yo = builtinPlugins.find(p => p.name === 'yodobashi');
 				expect(yo).toBeDefined();

@@ -156,6 +156,7 @@ riin-summaly の独自軸として、URL 取得を **4 種類の経路** に整�
 | `nijie` | `nijie.info/view.php` | Summaly UA | JSON-LD `ImageObject` から description / thumbnail を補完 + sensitive。**card 抑制 + embed フル表示** (phase15.6) |
 | `npmjs` | `(www.)?npmjs.com/package/...` | 公式 API | Cloudflare 配下の HTML を諦め `registry.npmjs.org` を直叩き、`dist-tags.latest` から title / description を組み立てる |
 | `nintendo-store` | `store(-<TLD>)?.nintendo.com` | SNS Bot UA | Akamai JS challenge 回避: UA を `facebookexternalhit/1.1` に固定して OGP 取得 (Nintendo が SNS bot UA を allowlist している事実を利用) |
+| `shazam` | `(www.)?shazam.com/(<locale>/)?track/<id>` | SNS Bot UA | bot UA には ID と無関係な固定ページ (別の曲) が 200 で返るため、UA を `facebookexternalhit/1.1` に固定して `/song/...` への 307 を追う。`lang` をロケール接頭辞 (`/ja-jp/`) に変換して曲名を現地表記にする |
 | `yodobashi` | `(www.)?yodobashi.com` | curl_cffi | TLS/HTTP2 層で bot 切断される厳しい WAF。経路学習キャッシュ + bootstrap で curl_cffi (Chrome JA3 偽装) 直行 |
 | `sqex` | `(www.)?store.jp.square-enix.com` (短縮 `sqex.to/<id>`) | Proxy | データセンター IP を CDN 段で広く弾く新パターン (HTTP 200 + 正規 404 ページボディ)。経路学習キャッシュ + bootstrap で proxy 直行 |
 | `syosetu` | `(ncode\|novel18).syosetu.com/n<id>/` | 公式 API | 小説家になろう公式 API 直叩き → 作品名 / 作者 / ジャンル / 連載状態 / あらすじを取得。`/embed` で iframe 用 HTML を返す (phase13.1)。R-18 ドメインで `sensitive: true` |

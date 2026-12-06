@@ -1,7 +1,7 @@
 Plugins.md — プラグイン詳細
 ================================================================
 
-summaly のプラグインシステムと、組み込み 14 プラグインの仕様、カスタムプラグインの書き方をまとめます。
+summaly のプラグインシステムと、組み込みプラグインの仕様、カスタムプラグインの書き方をまとめます。
 
 目次
 ----------------------------------------------------------------
@@ -26,6 +26,7 @@ summaly のプラグインシステムと、組み込み 14 プラグインの�
   - [sqex](#sqex)
   - [dmm (FANZA)](#dmm-fanza)
   - [google-drive](#google-drive)
+  - [shazam](#shazam)
 - [カスタムプラグインの書き方](#カスタムプラグインの書き方)
 - [共通ユーティリティ](#共通ユーティリティ)
 
@@ -253,7 +254,7 @@ interface SummalyPlugin {
 | 抽出フィールド | `parseGeneral` 経由なので OG / Twitter Card 標準ロジック (`og:title` / `og:image` / `og:description` / `og:site_name`) |
 | 背景 | Akamai Bot Manager の JS challenge 配下だが、Nintendo は **`facebookexternalhit` / `Slackbot-LinkExpanding` UA を allowlist** している (= SNS share を意図的に許可)。SummalyBot UA や Twitterbot / Discordbot UA だと `*-wr.nintendo.com/?c=ncl&...&kupver=akamai-5.0.1` の challenge ページにリダイレクトされる |
 | 倫理判断 | phase11.9 fallback UA と同じ倫理判断: SNS bot UA を名乗るのは「OGP 取得が目的」なので Nintendo の意図に沿う |
-| 副作用 | プラグイン内で `fallbackUserAgent` / `fallbackRetryCategories` を **明示的に未設定** にして UA 上書きが発生しないようにしている |
+| UA の指定 | `scpaping(url, { ...opts, userAgent: FACEBOOK_BOT_UA })` で UA を差し替えるだけ (`src/utils/user-agents.ts`、`docs/knowhow/age-gate-bypass-pattern.md` 対策 3)。fallback UA の設定は潰さない: hedged race の `fallback_ua` 経路が走るのは先頭が失敗するか 5 秒を超えたときだけで、既定の fallback UA も同じ Facebook UA なので結果は変わらない (`dmm` / `shazam` も同じ) |
 
 ### yodobashi
 
@@ -296,7 +297,7 @@ interface SummalyPlugin {
 | 背景 (card 抑制 + embed フル表示の二層) | phase15.3 の素朴実装では og:image / og:description が直球すぎて Misskey タイムラインに流すと露骨だった (オーナーフィードバック 2026-05-10)。embed は明示展開操作が必要な仕組みを利用して「踏まなければ表示されない」原則で対応。NSFW 系プラグインの新パターンとして `docs/knowhow/age-gate-bypass-pattern.md` に記録 |
 | `skipRedirectResolution` の必要性 | `summaly()` 冒頭の HEAD probe は `SummalyBot` UA で送られるため、age_check ゲートに 302 されて URL が `/age_check/=/?rurl=...` に書き換わる。書き換わった URL は `test()` で `/age_check` 除外条件に当たって false → `general()` フォールバックで空 OGP の preview ができる失敗パターンになる。`skipRedirectResolution = true` で resolveRedirect 自体を skip し、原 URL を直接 `summarize()` に渡して fb_bot UA で取得する |
 | 倫理判断 | `nintendo-store` と同じ。DMM が SNS bot UA を allowlist している = OGP を share させたい意思がある (= UA 偽装ではなく share 用導線に乗る使い方) |
-| 副作用 | プラグイン内で `fallbackUserAgent` / `fallbackRetryCategories` を **明示的に未設定** にして UA 上書きが発生しないようにしている (`nintendo-store` と同じ) |
+| UA の指定 | `nintendo-store` と同じ (`userAgent: FACEBOOK_BOT_UA` で差し替えるだけ) |
 | 運用要件 | NSFW 慣例で両 config example の `[plugins].allowed` に `# "dmm",` (コメントアウト) で並べる。デプロイ運用者が明示的にオプトインしなければ起動しない。`[plugins].allowed` で `"dmm"` を有効化すると `[embed].allowedPlugins` の auto-fill (phase16.3) で embed も自動的に有効化される |
 | pure 関数 export | `composeEmbedHtml({ title, description, thumbnail, sitename })` をテスト容易性のため pure 関数として export (XSS 防御テスト含む 9 件のユニットテストを担保) |
 
@@ -319,6 +320,18 @@ interface SummalyPlugin {
 | 非公開 file の扱い | summaly は file の公開状態を検証しない (匿名 API が無いため不可能)。非公開 file の player URL を返すと iframe 内で Google がログイン要求を表示する (Google 側の正常動作、情報漏洩リスクなし) |
 | Google フォト非対応 | `photos.google.com` は `X-Frame-Options: SAMEORIGIN` を返すため第三者サイト (Misskey) の iframe には**構造的に**表示できない (実機確認 2026-06-01)。本プラグインは Drive のみを扱う。将来 Playwright モード (phase15.1) 導入後に「`og:image` カバー画像を thumbnail に出す card 表示のみ (player なし)」で再検討する余地あり |
 | 運用要件 | 両 config example の `[plugins].allowed` に `"google-drive"` (アクティブ形式、NSFW ではない)。embed エンドポイントは使わない (`renderEmbed` 未実装、player iframe は Drive 自身の `/preview` を直接指す) |
+
+### shazam
+
+実装: [src/plugins/shazam.ts](../src/plugins/shazam.ts)
+
+| 項目 | 内容 |
+|:--|:--|
+| マッチ | `www.shazam.com` / `shazam.com` かつ pathname が `/(<locale>/)?track/<数字>`。`skipRedirectResolution = true` (HEAD probe は SummalyBot UA で固定ページに当たるだけなので省く)。`/song/<appleId>/<slug>` は汎用パスで正しく取れるため対象外 |
+| 取得方法 | `buildTrackUrl(url, lang)` でクエリを落とし、ロケール接頭辞を付けた `/track/<id>` を組み立て、`scpaping(..., { ...opts, userAgent: FACEBOOK_BOT_UA })` → `parseGeneral()` |
+| 背景 | `/track/<id>` を `/song/...` に解決 (307) するのは `facebookexternalhit` / `Slackbot-LinkExpanding` UA のときだけ。`SummalyBot` / `Twitterbot` / `Discordbot` UA には CDN キャッシュ済みの **ID と無関係な固定ページ** (調査時は「DtMF - Bad Bunny」、存在しない ID でも同じ) が 200 で返る。エラーにならず **別の曲のプレビュー** が出るので気付きにくい。ブラウザ UA は 405 |
+| ロケール | 曲名表記は `Accept-Language` では変わらず、パスの接頭辞 (`/ja-jp/track/...`) で変わる。URL 側の接頭辞 → `lang` の順に、`xx-YY` 形式のものを小文字化して付ける。未知ロケールは Shazam 側が接頭辞を剥がしてフォールバックするので壊れない |
+| 倫理判断 | `nintendo-store` と同じ (SNS share 用の導線に乗る使い方) |
 
 ### syosetu (小説家になろう)
 

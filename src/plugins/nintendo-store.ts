@@ -1,6 +1,7 @@
 import type Summary from '@/summary.js';
 import { parseGeneral, type GeneralScrapingOptions } from '@/general.js';
 import { scpaping } from '@/utils/got.js';
+import { FACEBOOK_BOT_UA } from '@/utils/user-agents.js';
 
 export const name = 'nintendo-store';
 
@@ -18,8 +19,6 @@ export const name = 'nintendo-store';
  * 整備していることの裏返しなので、SummalyBot から `facebookexternalhit` UA に切り替えて取得するのは
  * Nintendo の意図に沿う使い方として採用 (UA fallback と同じ倫理判断)。
  */
-const FB_BOT_UA = 'facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)';
-
 const NINTENDO_HOST = /^store(?:-[a-z]{2})?\.nintendo\.com$/;
 
 export function test(url: URL): boolean {
@@ -27,13 +26,6 @@ export function test(url: URL): boolean {
 }
 
 export async function summarize(url: URL, opts?: GeneralScrapingOptions): Promise<Summary | null> {
-	// `facebookexternalhit` UA で scpaping。proxy fallback / UA fallback は無効化する
-	// (UA を固定したいので fallback UA に上書きされても困る。fallbackUserAgent を未指定にして無効化)。
-	const res = await scpaping(url.href, {
-		...opts,
-		userAgent: FB_BOT_UA,
-		fallbackUserAgent: undefined,
-		fallbackRetryCategories: undefined,
-	});
+	const res = await scpaping(url.href, { ...opts, userAgent: FACEBOOK_BOT_UA });
 	return await parseGeneral(url, res);
 }
