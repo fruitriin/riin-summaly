@@ -471,6 +471,21 @@ describe('DomainStrategyCache (永続化)', () => {
 		expect(lines.length).toBe(1);
 	});
 
+	test('map.size >= compactionThreshold でも毎回 compaction ループに入らない', async () => {
+		const runtimePath = join(tmpDir, 'runtime.jsonl');
+		const cache = new DomainStrategyCache({ runtimePath, compactionThreshold: 3 });
+
+		// 4 つの異なる pathKey を登録 (map.size = 4 >= threshold 3) → 1 回 compact が走る
+		for (let i = 0; i < 4; i++) cache.recordSuccess(`site${i}.example.com`, 'proxy');
+		await new Promise(r => setImmediate(r));
+
+		// 直後の 1 回だけの更新では compaction されず、JSONL に 1 行追記された状態 (5 行) になる
+		cache.recordSuccess('site0.example.com', 'proxy');
+		await new Promise(r => setImmediate(r));
+		const afterOneAppend = readFileSync(runtimePath, 'utf8').split('\n').filter(l => l !== '');
+		expect(afterOneAppend.length).toBe(5);
+	});
+
 	test('runtime path の親ディレクトリが無くても作成される', () => {
 		const runtimePath = join(tmpDir, 'nested', 'sub', 'runtime.jsonl');
 		const cache = new DomainStrategyCache({ runtimePath });

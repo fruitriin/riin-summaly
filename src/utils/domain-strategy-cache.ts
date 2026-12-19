@@ -164,7 +164,8 @@ export class DomainStrategyCache {
 	/** `doCompact` (rewrite) 用の連発抑制フラグ。append 系と分離することで一方が抑制されても他方は通る */
 	private compactErrorLogged = false;
 	private compactingScheduled = false;
-	private runtimeLineCount = 0;
+	/** 前回 compaction 以降に runtime JSONL へ append した行数（map.size とは独立に数えることで map.size >= compactionThreshold 時の毎リクエスト無限 compaction を防ぐ） */
+	private appendsSinceCompaction = 0;
 	/**
 	 * host レベル昇格カウンタ (phase20.4、in-memory only)。
 	 * host → 「直近の勝者 strategy と、その strategy で成功した異なる pathKey の集合」。
@@ -191,7 +192,9 @@ export class DomainStrategyCache {
 		// bootstrap → runtime の順にロード (runtime 優先で上書き)
 		if (this.bootstrapPath != null) this.loadJsonl(this.bootstrapPath, 'bootstrap');
 		if (this.runtimePath != null) {
-			this.runtimeLineCount = this.loadJsonl(this.runtimePath, 'runtime');
+			const loadedRuntimeLines = this.loadJsonl(this.runtimePath, 'runtime');
+			// 起動時点で既に重複履歴が多く溜まっていた場合のみ次回 append で compaction が効くよう差分を初期値にする
+			this.appendsSinceCompaction = Math.max(0, loadedRuntimeLines - this.map.size);
 		}
 	}
 
@@ -426,7 +429,7 @@ export class DomainStrategyCache {
 			// 親ディレクトリが無いと appendFileSync が失敗するため、初回だけ作成を試みる
 			this.ensureDirOnce(this.runtimePath);
 			appendFileSync(this.runtimePath, line, 'utf8');
-			this.runtimeLineCount++;
+			this.appendsSinceCompaction++;
 		} catch (e) {
 			if (!this.appendErrorLogged) {
 				this.appendErrorLogged = true;
@@ -435,7 +438,7 @@ export class DomainStrategyCache {
 			}
 			return;
 		}
-		if (this.runtimeLineCount >= this.compactionThreshold && !this.compactingScheduled) {
+		if (this.appendsSinceCompaction >= this.compactionThreshold && !this.compactingScheduled) {
 			this.compactingScheduled = true;
 			setImmediate(() => this.doCompact());
 		}
@@ -471,7 +474,6 @@ export class DomainStrategyCache {
 			this.ensureDirOnce(this.runtimePath);
 			writeFileSync(tmpPath, lines, 'utf8');
 			renameSync(tmpPath, this.runtimePath);
-			this.runtimeLineCount = this.map.size;
 		} catch (e) {
 			// `writeFileSync` は成功したが `renameSync` で失敗したケース (cross-device rename 等) を含め、
 			// 残った tmp ファイルをディスクから消す (失敗しても無視 — 元の例外を優先)
@@ -481,6 +483,9 @@ export class DomainStrategyCache {
 				const msg = e instanceof Error ? e.message : String(e);
 				process.stderr.write(`[summaly][domainStrategyCache] compaction failed (subsequent errors suppressed): ${msg}\n`);
 			}
+		} finally {
+			// rename が継続的に失敗する環境でも毎追記で compaction が再予約され続けないようカウンタをリセット
+			this.appendsSinceCompaction = 0;
 		}
 	}
 }
@@ -536,18 +541,6 @@ export function getDefaultBootstrapPath(): string | undefined {
 }
 
 /**
- * 既存の runtime JSONL ファイルサイズ確認 (運用診断用ヘルパ。本クラス内では未使用)。
- */
-export function tryStatJsonl(path: string): { size: number } | undefined {
-	try {
-		const st = statSync(path);
-		return { size: st.size };
-	} catch {
-		return undefined;
-	}
-}
-
-/**
  * 現在 active な `DomainStrategyCache` インスタンス。
  *
  * `setActiveCache` で設定する。`scpaping()` は `getActiveCache()` で取得して lookup する。
@@ -595,7 +588,7 @@ export type CacheRecordingState = {
 	/** phase18 hedged race: 並列発火が起きたか (pino ログ用) */
 	hedgeFired?: boolean;
 	/** phase18 hedged race: 各経路の outcome (pino ログ用) */
-	hedgeOutcomes?: Partial<Record<DomainStrategy, 'valid' | 'invalid' | 'error' | 'gate_failed'>>;
+	hedgeOutcomes?: Partial<Record<DomainStrategy, 'valid' | 'invalid' | 'error' | 'gate_failed' | 'aborted'>>;
 	/** phase18 hedged race: 各経路の completion latency ms (pino ログ用) */
 	hedgeLatencyMs?: Partial<Record<DomainStrategy, number>>;
 	/**
