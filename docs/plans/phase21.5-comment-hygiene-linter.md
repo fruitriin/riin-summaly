@@ -58,6 +58,40 @@
 - [ ] `pnpm eslint` を実行して既存コードの全検出箇所を確認・誤爆パターンをチューニング（結果を phase21.6 の作業リストへ引き継ぐ）
 - [ ] `pnpm typecheck && pnpm build && SKIP_NETWORK_TEST=true pnpm test` 全通過を確認（`warn` のため `pnpm eslint` の exit code は 0 を維持）
 
+#### Step 2 実測結果（2026-12-20、`phase21.6` 作業リスト引き継ぎ）
+
+`pnpm eslint` 結果: **0 errors, 36 warnings（exit code 0）**。誤爆は 0 件（種別 C の単独 `(phase14)` / `(phase14 Step 4)` や種別 D の `docs/plans/...` / `docs/knowhow/...`、JSDoc タグ行・コードフェンス行はすべて通過）。
+
+**ルール別件数**:
+
+| ルール | 件数 | 代表例 |
+|:--|--:|:--|
+| `comment-hygiene/no-worklog-markers` | 28 | `src/plugins/google-drive.ts:40` (`"W-1"`), `src/plugins/amazon.ts:104` (`"followup #5"`), `src/utils/image-dimensions.ts:22` (`"PR #2"`), `src/utils/domain-strategy-cache.ts:564` (`"Step 2b 後半"`), `src/general.ts:231` (`"phase18 で導入"`) |
+| `comment-hygiene/no-multiple-phase-refs` | 5 | `src/utils/got.ts:230` (`phase18, phase14`), `src/utils/got.ts:338` (`phase20.3, phase18`), `src/utils/curl-cffi-fetch.ts:1` (`phase18, phase18.1`), `src/utils/hedge-suppress.ts:1` (`phase20.3, phase18`) |
+| `comment-hygiene/max-block-lines` | 2 | `src/utils/domain-strategy-cache.ts:1` (27 行 > 20 行), `src/plugins/google-drive.ts:1` (22 行 > 20 行) |
+| `comment-hygiene/no-history-narrative` | 1 | `src/index.ts:869` (`"廃止済"`) |
+
+**ファイル別件数（計 14 ファイル / 36 件）**:
+
+| ファイル | 計 | worklog | multi-phase | max-lines | history | 主な行番号・内容 |
+|:--|--:|--:|--:|--:|--:|:--|
+| `src/utils/got.ts` | 6 | 3 | 3 | 0 | 0 | L26 (`M-2`), L230 (`Step 4 で撤廃` + `phase18, phase14`), L282 (`phase18, phase14`), L309 (`Step 2b 後半`), L338 (`phase20.3, phase18`) |
+| `src/index.ts` | 5 | 4 | 0 | 0 | 1 | L252 (`phase18 で導入`), L595 (`S-4`), L610 (`phase18.1 で実装`), L708 (`W-1`), L869 (`廃止済`) |
+| `src/plugins/google-drive.ts` | 4 | 3 | 0 | 1 | 0 | L1 (22 行 JSDoc), L40 (`W-1`), L87 (`W-2`), L210 (`PR #2`) |
+| `src/utils/image-dimensions.ts` | 4 | 4 | 0 | 0 | 0 | L22 / L45 / L127 (`PR #2`), L67 (`H-5`) |
+| `src/plugins/syosetu.ts` | 3 | 3 | 0 | 0 | 0 | L50 (`W-1`), L96 (`S-4`), L150 (`S-1`) |
+| `src/utils/domain-strategy-cache.ts` | 3 | 2 | 0 | 1 | 0 | L1 (27 行 JSDoc), L519 (`S-1`), L564 (`Step 2b 後半`) |
+| `src/plugins/kakuyomu.ts` | 2 | 2 | 0 | 0 | 0 | L111 (`M-1`), L440 (`security review I-4`) |
+| `src/utils/hedge-suppress.ts` | 2 | 1 | 1 | 0 | 0 | L1 (`phase20.3, phase18`), L24 (`Step 2 の判断`) |
+| `src/utils/scaled-iframe-embed.ts` | 2 | 2 | 0 | 0 | 0 | L1 / L53 (`PR #2`) |
+| `dev/server.ts` | 1 | 1 | 0 | 0 | 0 | L75 (`W-1`) |
+| `src/general.ts` | 1 | 1 | 0 | 0 | 0 | L231 (`phase18 で導入`) |
+| `src/plugins/amazon.ts` | 1 | 1 | 0 | 0 | 0 | L104 (`followup #5`) |
+| `src/utils/curl-cffi-fetch.ts` | 1 | 0 | 1 | 0 | 0 | L1 (`phase18, phase18.1`) |
+| `src/utils/embed-player-url.ts` | 1 | 1 | 0 | 0 | 0 | L1 (`PR #2`) |
+
+> 補足: `maxJsdocLines: 20` を既定値としているため、16〜20 行の JSDoc（`src/plugins/amazon.ts:17` 20 行、`src/utils/parse-failure-log.ts:75,107` 18/19 行、`src/utils/got.ts:230,282` 16/18 行、`src/utils/domain-strategy-cache.ts:564` 18 行 等）は現行では warn 対象外。`phase21.6` で必要に応じ上限引き下げを検討できる。`bin/` 配下は既定しきい値で 0 件（`bin/healthcheck.ts:1` の 15 行 JSDoc のみ）。
+
 ## 検証
 
 - `test/comment-hygiene-linter.test.ts` で 4 ルールの検出精度・種別 C/D 誤爆回避が自動検証されること
