@@ -191,3 +191,28 @@ describe('runConfigHealthchecks — embed', () => {
 		expect(() => runConfigHealthchecks(cfg)).not.toThrow();
 	});
 });
+
+describe('runConfigHealthchecks — sqliteCachePath', () => {
+	test('placeholder `<...>` 形式で起動失敗', () => {
+		const cfg = emptyConfig();
+		cfg.summaly.sqliteCachePath = '/var/cache/<your>/cache.sqlite';
+		expect(() => runConfigHealthchecks(cfg)).toThrow(/summaly\.cache\.sqlitePath が placeholder/);
+	});
+
+	test('placeholder `/path/to/...` 形式で起動失敗', () => {
+		const cfg = emptyConfig();
+		cfg.summaly.sqliteCachePath = '/path/to/cache.sqlite';
+		expect(() => runConfigHealthchecks(cfg)).toThrow(/summaly\.cache\.sqlitePath が placeholder/);
+	});
+
+	test('実パスなら通過', () => {
+		const cfg = emptyConfig();
+		cfg.summaly.sqliteCachePath = '/var/cache/summaly/cache.sqlite';
+		expect(() => runConfigHealthchecks(cfg)).not.toThrow();
+	});
+
+	test('sqliteCachePath 未設定なら何もチェックしない', () => {
+		const cfg = emptyConfig();
+		expect(() => runConfigHealthchecks(cfg)).not.toThrow();
+	});
+});

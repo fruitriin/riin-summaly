@@ -668,6 +668,7 @@ export default function (fastify: FastifyInstance, options: SummalyOptions, done
 
 	let successCacheHeader: string;
 	let errorCacheHeader: string;
+	let cache: LRUCache<string, CacheEntry> | null;
 	try {
 		successCacheHeader = cacheControlHeader(successMaxAge);
 		errorCacheHeader = cacheControlHeader(errorMaxAge);
@@ -677,6 +678,14 @@ export default function (fastify: FastifyInstance, options: SummalyOptions, done
 		) {
 			throw new RangeError(`sqliteCacheMaxEntries must be a positive integer, got ${options.sqliteCacheMaxEntries}`);
 		}
+		// インメモリキャッシュ（プラグインスコープ singleton）。
+		// TTL は各 set() 呼び出しで成功 / エラー個別に指定するため、コンストラクタには渡さない。
+		// オプション検証を SqliteSummaryCache.open() より前に済ませる。
+		cache = options.inMemoryCache
+			? new LRUCache<string, CacheEntry>({
+				max: options.inMemoryCacheMaxEntries ?? DEFAULT_IN_MEMORY_CACHE_MAX_ENTRIES,
+			})
+			: null;
 	} catch (e) {
 		done(e as Error);
 		return;
@@ -688,14 +697,6 @@ export default function (fastify: FastifyInstance, options: SummalyOptions, done
 				sqliteCache.close();
 			});
 		}
-
-		// インメモリキャッシュ（プラグインスコープ singleton）。
-		// TTL は各 set() 呼び出しで成功 / エラー個別に指定するため、コンストラクタには渡さない。
-		const cache: LRUCache<string, CacheEntry> | null = options.inMemoryCache
-			? new LRUCache<string, CacheEntry>({
-				max: options.inMemoryCacheMaxEntries ?? DEFAULT_IN_MEMORY_CACHE_MAX_ENTRIES,
-			})
-			: null;
 
 		// in-flight リクエスト dedup の Map（プラグインスコープ singleton）。
 		// LRU と独立に効くため、キャッシュ無効でも同 URL の並列 origin アクセスを 1 本化できる。
@@ -1047,7 +1048,12 @@ export default function (fastify: FastifyInstance, options: SummalyOptions, done
 	// SQLite L2 永続キャッシュ（オプトイン）。未設定時は同期登録のまま node:sqlite をロードしない。
 	const sqliteCachePath = options.sqliteCachePath?.trim();
 	if (!sqliteCachePath) {
-		setup(null);
+		try {
+			setup(null);
+		} catch (e) {
+			done(e instanceof Error ? e : new Error(String(e)));
+			return;
+		}
 		done();
 		return;
 	}
@@ -1055,7 +1061,13 @@ export default function (fastify: FastifyInstance, options: SummalyOptions, done
 		path: sqliteCachePath,
 		maxEntries: options.sqliteCacheMaxEntries ?? DEFAULT_SQLITE_CACHE_MAX_ENTRIES,
 	}).then((sqliteCache) => {
-		setup(sqliteCache);
+		try {
+			setup(sqliteCache);
+		} catch (e) {
+			sqliteCache.close();
+			done(e instanceof Error ? e : new Error(String(e)));
+			return;
+		}
 		done();
 	}, (e: unknown) => {
 		done(e instanceof Error ? e : new Error(String(e)));

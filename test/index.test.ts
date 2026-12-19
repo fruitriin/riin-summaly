@@ -2970,6 +2970,29 @@ describe('local tests', () => {
 				await localApp.close();
 			}
 		});
+
+		test('sqliteCachePath 指定時に不正な inMemoryCacheMaxEntries を渡すと ready() が止まらず reject する', async () => {
+			const localApp = fastify();
+			const dbPath = join(tempDir, 'invalid-l1.sqlite');
+			localApp.register(summalyPlugin, {
+				sqliteCachePath: dbPath,
+				inMemoryCache: true,
+				inMemoryCacheMaxEntries: -5,
+			});
+			await expect(localApp.ready()).rejects.toThrow();
+			await localApp.close();
+		});
+
+		test('open() 成功後の setup() throw でも ready() が止まらず reject し、SQLite をクローズする', async () => {
+			const localApp = fastify();
+			const dbPath = join(tempDir, 'setup-throw.sqlite');
+			localApp.get('/', async () => ({ conflict: true }));
+			localApp.register(summalyPlugin, {
+				sqliteCachePath: dbPath,
+			});
+			await expect(localApp.ready()).rejects.toThrow();
+			await localApp.close();
+		});
 	});
 
 	describe('Fastify in-flight dedup (phase4.2)', () => {

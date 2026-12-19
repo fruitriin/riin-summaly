@@ -1,9 +1,13 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
-import { SqliteSummaryCache, type SqliteCacheEntry } from '@/utils/sqlite-cache.js';
+import {
+	SQLITE_CACHE_SCHEMA_VERSION,
+	SqliteSummaryCache,
+	type SqliteCacheEntry,
+} from '@/utils/sqlite-cache.js';
 
 type TestEntry = SqliteCacheEntry<{ title: string; url: string }, { message: string; category: string }>;
 
@@ -223,5 +227,47 @@ describe('SqliteSummaryCache', () => {
 		const row = verifyDb.prepare('SELECT COUNT(*) AS cnt FROM summary_cache WHERE cache_key = ?').get('k-bad');
 		verifyDb.close();
 		expect(row?.cnt).toBe(0);
+	});
+
+	test('作成された親ディレクトリは 0700、DB ファイルと既存 -wal / -shm は 0600 になる', async () => {
+		const parentDir = join(tempDir, 'private-dir');
+		const dbPath = join(parentDir, 'cache.sqlite');
+
+		const cache = await SqliteSummaryCache.open<TestEntry>({ path: dbPath });
+		cache.set('k-perm', { kind: 'success', value: { title: 'Perm', url: 'https://example.com/' } }, 60_000);
+		cache.flush();
+
+		expect(statSync(parentDir).mode & 0o777).toBe(0o700);
+		expect(statSync(dbPath).mode & 0o777).toBe(0o600);
+		for (const sidecar of [`${dbPath}-wal`, `${dbPath}-shm`]) {
+			if (existsSync(sidecar)) {
+				expect(statSync(sidecar).mode & 0o777).toBe(0o600);
+			}
+		}
+		cache.close();
+	});
+
+	test('user_version が一致しない既存ファイルを開くとテーブルを作り直して中身が空になる', async () => {
+		const dbPath = join(tempDir, 'version-mismatch.sqlite');
+
+		const cache1 = await SqliteSummaryCache.open<TestEntry>({ path: dbPath });
+		cache1.set('k-old', { kind: 'success', value: { title: 'Old', url: 'https://example.com/old' } }, 60_000);
+		cache1.close();
+
+		const raw = new DatabaseSync(dbPath);
+		raw.exec('PRAGMA user_version = 999;');
+		raw.close();
+
+		const cache2 = await SqliteSummaryCache.open<TestEntry>({ path: dbPath });
+		expect(cache2.get('k-old')).toBeNull();
+		cache2.set('k-new', { kind: 'success', value: { title: 'New', url: 'https://example.com/new' } }, 60_000);
+		cache2.close();
+
+		const verifyDb = new DatabaseSync(dbPath);
+		const versionRow = verifyDb.prepare('PRAGMA user_version').get();
+		const countRow = verifyDb.prepare('SELECT COUNT(*) AS cnt FROM summary_cache').get();
+		verifyDb.close();
+		expect(versionRow?.user_version).toBe(SQLITE_CACHE_SCHEMA_VERSION);
+		expect(countRow?.cnt).toBe(1);
 	});
 });

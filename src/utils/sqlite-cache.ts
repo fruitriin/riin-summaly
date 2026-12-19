@@ -1,11 +1,46 @@
-import { mkdirSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 
 export const DEFAULT_SQLITE_CACHE_MAX_ENTRIES = 50000;
 export const DEFAULT_SQLITE_FLUSH_DELAY_MS = 75;
 export const DEFAULT_SQLITE_PRUNE_INTERVAL = 100;
+export const SQLITE_CACHE_SCHEMA_VERSION = 1;
 const DEFAULT_MAX_PENDING_BATCH = 500;
+const SQLITE_BUSY_TIMEOUT_MS = 500;
+
+const SCHEMA_DDL = `
+	CREATE TABLE IF NOT EXISTS summary_cache (
+		cache_key TEXT PRIMARY KEY,
+		kind TEXT NOT NULL,
+		payload TEXT NOT NULL,
+		expires_at INTEGER NOT NULL,
+		accessed_at INTEGER NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_summary_cache_expires ON summary_cache(expires_at);
+	CREATE INDEX IF NOT EXISTS idx_summary_cache_accessed ON summary_cache(accessed_at);
+`;
+
+function restrictDbFilePermissions(
+	dbPath: string,
+	warn: (action: string, err: unknown) => void,
+): void {
+	if (dbPath === ':memory:') {
+		return;
+	}
+	for (const target of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
+		if (target !== dbPath && !existsSync(target)) {
+			continue;
+		}
+		try {
+			chmodSync(target, 0o600);
+		} catch (e) {
+			if ((e as NodeJS.ErrnoException).code !== 'ENOENT') {
+				warn('chmod failed', e);
+			}
+		}
+	}
+}
 
 export type SqliteCacheEntry<TSuccess = unknown, TError = unknown> =
 	| { kind: 'success'; value: TSuccess }
@@ -53,6 +88,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 export class SqliteSummaryCache<TEntry extends SqliteCacheEntry = SqliteCacheEntry> {
 	private db: DatabaseSync | null;
 	private stmts: PreparedStatements | null;
+	private readonly dbPath: string;
 	private readonly maxEntries: number;
 	private readonly flushDelayMs: number;
 	private readonly pruneInterval: number;
@@ -64,6 +100,7 @@ export class SqliteSummaryCache<TEntry extends SqliteCacheEntry = SqliteCacheEnt
 	private readonly pendingDeletes = new Set<string>();
 	private flushTimer: ReturnType<typeof setTimeout> | null = null;
 	private writesSincePrune = 0;
+	private sidecarsCheckedAfterFlush = false;
 	private warned = false;
 	private closed = false;
 
@@ -75,6 +112,7 @@ export class SqliteSummaryCache<TEntry extends SqliteCacheEntry = SqliteCacheEnt
 	) {
 		this.db = db;
 		this.stmts = stmts;
+		this.dbPath = options.path;
 		this.maxEntries = options.maxEntries ?? DEFAULT_SQLITE_CACHE_MAX_ENTRIES;
 		this.flushDelayMs = options.flushDelayMs ?? DEFAULT_SQLITE_FLUSH_DELAY_MS;
 		this.pruneInterval = options.pruneInterval ?? DEFAULT_SQLITE_PRUNE_INTERVAL;
@@ -87,26 +125,55 @@ export class SqliteSummaryCache<TEntry extends SqliteCacheEntry = SqliteCacheEnt
 		options: SqliteSummaryCacheOptions,
 	): Promise<SqliteSummaryCache<TEntry>> {
 		let db: DatabaseSync | null = null;
+		let openWarned = false;
+		const warnDuringOpen = (action: string, err: unknown): void => {
+			if (openWarned) {
+				return;
+			}
+			openWarned = true;
+			const msg = err instanceof Error ? err.message : String(err);
+			process.stderr.write(
+				`[summaly][sqlite-cache] ${action} (subsequent errors suppressed): ${msg}\n`,
+			);
+		};
 		try {
 			if (options.path !== ':memory:') {
-				mkdirSync(dirname(options.path), { recursive: true });
+				mkdirSync(dirname(options.path), { recursive: true, mode: 0o700 });
 			}
 			const { DatabaseSync: SqliteDatabaseSync } = await import('node:sqlite');
 			db = new SqliteDatabaseSync(options.path);
 			db.exec('PRAGMA journal_mode = WAL;');
 			db.exec('PRAGMA synchronous = NORMAL;');
-			db.exec('PRAGMA busy_timeout = 3000;');
-			db.exec(`
-				CREATE TABLE IF NOT EXISTS summary_cache (
-					cache_key TEXT PRIMARY KEY,
-					kind TEXT NOT NULL,
-					payload TEXT NOT NULL,
-					expires_at INTEGER NOT NULL,
-					accessed_at INTEGER NOT NULL
-				);
-				CREATE INDEX IF NOT EXISTS idx_summary_cache_expires ON summary_cache(expires_at);
-				CREATE INDEX IF NOT EXISTS idx_summary_cache_accessed ON summary_cache(accessed_at);
-			`);
+			db.exec(`PRAGMA busy_timeout = ${SQLITE_BUSY_TIMEOUT_MS};`);
+			const versionRow = db.prepare('PRAGMA user_version').get();
+			const currentVersion =
+				versionRow !== undefined && typeof versionRow.user_version === 'number'
+					? versionRow.user_version
+					: 0;
+			if (currentVersion !== SQLITE_CACHE_SCHEMA_VERSION) {
+				let inTx = false;
+				try {
+					db.exec('BEGIN IMMEDIATE');
+					inTx = true;
+					db.exec('DROP TABLE IF EXISTS summary_cache;');
+					db.exec(SCHEMA_DDL);
+					db.exec(`PRAGMA user_version = ${SQLITE_CACHE_SCHEMA_VERSION};`);
+					db.exec('COMMIT');
+					inTx = false;
+				} catch (schemaErr) {
+					if (inTx) {
+						try {
+							db.exec('ROLLBACK');
+						} catch {
+							// rollback 失敗は元のエラー報告に譲る
+						}
+					}
+					throw schemaErr;
+				}
+			} else {
+				db.exec(SCHEMA_DDL);
+			}
+			restrictDbFilePermissions(options.path, warnDuringOpen);
 			const stmts: PreparedStatements = {
 				get: db.prepare('SELECT kind, payload, expires_at FROM summary_cache WHERE cache_key = ?'),
 				upsert: db.prepare(
@@ -126,7 +193,7 @@ export class SqliteSummaryCache<TEntry extends SqliteCacheEntry = SqliteCacheEnt
 					+ ')',
 				),
 			};
-			return new SqliteSummaryCache<TEntry>(db, stmts, options);
+			return new SqliteSummaryCache<TEntry>(db, stmts, options, openWarned);
 		} catch (e) {
 			if (db != null) {
 				try {
@@ -281,6 +348,10 @@ export class SqliteSummaryCache<TEntry extends SqliteCacheEntry = SqliteCacheEnt
 
 			db.exec('COMMIT');
 			inTx = false;
+			if (!this.sidecarsCheckedAfterFlush) {
+				this.sidecarsCheckedAfterFlush = true;
+				restrictDbFilePermissions(this.dbPath, (action, err) => this.warnOnce(action, err));
+			}
 		} catch (e) {
 			if (inTx) {
 				try {

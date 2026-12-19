@@ -31,6 +31,20 @@ export function runConfigHealthchecks(config: ParsedConfig): void {
 	checkProxy(config);
 	checkCurlCffi(config);
 	checkEmbed(config);
+	checkSqliteCache(config);
+}
+
+function checkSqliteCache(config: ParsedConfig): void {
+	const sqlitePath = config.summaly.sqliteCachePath;
+	if (sqlitePath === undefined) return;
+
+	if (sqlitePath.includes('/path/to/') || PLACEHOLDER_PATTERN.test(sqlitePath)) {
+		throw new Error(
+			`config: summaly.cache.sqlitePath が placeholder のままです: ${sqlitePath}\n`
+			+ `  対処: 永続キャッシュを置く実ファイルパス (例: /var/cache/summaly/cache.sqlite) を設定するか、`
+			+ `sqlitePath をコメントアウトして無効化してください`,
+		);
+	}
 }
 
 function checkProxy(config: ParsedConfig): void {
