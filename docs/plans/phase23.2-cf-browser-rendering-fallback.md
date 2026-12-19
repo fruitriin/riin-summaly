@@ -24,6 +24,9 @@
 ### 1. Worker 側エンドポイント (`tools/cf-browser-worker/` または既存 `tools/cf-proxy-worker/` 拡張)
 - 既存 `tools/cf-proxy-worker/` の HMAC-SHA256 認証＋±5 分タイムスタンプ窓＋`https:` 限定をそのまま流用
 - 専用エンドポイント（例: `GET /render?url=<encoded>`）または独立 Worker `tools/cf-browser-worker/`（既存 proxy Worker の Free プラン制限・デプロイ頻度と分離するなら独立 Worker 推奨）
+- **Worker 側の日次上限強制（summaly 再起動耐性）**:
+  - summaly 側の in-memory `dailyLimit` カウンタはプロセス再起動で 0 に戻るため、**Worker 側にも Cloudflare KV（または Durable Object）による UTC 日付キー (`quota:YYYY-MM-DD`, TTL 48h) の日次カウンタ** を持たせ、上限超過時は HTTP 429 で確実に遮断する
+  - ※Workers Rate Limiting binding は 10 秒 / 60 秒の短期窓専用であり日次上限には使えないため採用しない。KV の現行無料枠（1 日の書き込み上限回数）は Step 1 の GO/NO-GO 時点で最新仕様を実測確認する
 - 描画の軽量化（無料枠のブラウザ時間消費を最小化）:
   - 画像・フォント・動画・広告・アナリティクス等の不要リソースを `page.setRequestInterception` で abort（HTML + script + XHR/fetch のみ許可）
   - `waitUntil: 'domcontentloaded'` + `<meta property="og:title">` 出現待ち（最大 5 秒タイムアウト）
@@ -54,20 +57,21 @@ dailyLimit = 100
 ## 実装ステップ
 
 ### Step 1: GO/NO-GO 実機検証 (S)
-- [ ] Cloudflare Browser Rendering の現行無料枠・利用条件と、代表 SPA サイト 2〜3 件での `<head>` 取得所要時間（1〜3 秒で収まるか）を確認
+- [ ] Cloudflare Browser Rendering の現行無料枠・利用条件、**Cloudflare KV の最新無料枠（日次書き込み回数上限）**、および代表 SPA サイト 2〜3 件での `<head>` 取得所要時間（1〜3 秒で収まるか）を確認
 
 ### Step 2: Worker 実装 (`tools/cf-browser-worker/`) (M)
-- [ ] HMAC 認証＋リソース遮断（画像/フォント/動画ブロック）＋`<meta property="og:title">` 待機＋`head_html` 返却の Worker を実装
+- [ ] HMAC 認証＋**KV（または Durable Object）による Worker 側日次上限強制**＋リソース遮断（画像/フォント/動画ブロック）＋`<meta property="og:title">` 待機＋`head_html` 返却の Worker を実装
 - [ ] `README.md` / `wrangler.toml` 整備・`tsc --noEmit` 通過
 
 ### Step 3: summaly 本体への後段フォールバック統合 (M)
-- [ ] `src/utils/browser-render-fallback.ts` 実装（日次上限カウンタ・ネガティブキャッシュ・HMAC 署名・`maxSize` ガード）
+- [ ] `src/utils/browser-render-fallback.ts` 実装（ローカル日次上限カウンタ・ネガティブキャッシュ・HMAC 署名・`maxSize` ガード）
 - [ ] `src/index.ts` の `isThinSummary` 経路にオプトイン統合
 - [ ] `bin/config-loader.ts` / `bin/healthcheck.ts` / `config.example.toml` / `docs/deploy-examples/` 更新
 
-### Step 4: テスト・ドキュメント・品質ゲート (S〜M)
-- [ ] `test/browser-render-fallback.test.ts` 追加（thin 時のみ発火・非 thin 時は非発火・`dailyLimit` 超過時スキップ・ネガティブキャッシュ・HMAC 署名・`enabled=false` 無影響）
-- [ ] `docs/SETUP.md` / `docs/knowhow/spa-dynamic-ogp-unfixable.md` / `TODO.md`（`phase15.1` との関係整理）/ `CHANGELOG.md` 更新
+### Step 4: テスト・ドキュメント・`phase15.1` 取り下げ・品質ゲート (S〜M)
+- [ ] `test/browser-render-fallback.test.ts` 追加（thin 時のみ発火・非 thin 時は非発火・`dailyLimit` 超過時スキップ・Worker 429 応答の扱い・ネガティブキャッシュ・HMAC 署名・`enabled=false` 無影響）
+- [ ] [phase15.1-playwright-fallback.md](phase15.1-playwright-fallback.md) に「phase23.2 で代替済み・取り下げ」を明記し、`TODO.md` からも取り下げ・アーカイブへ移動する
+- [ ] `docs/SETUP.md` / `docs/knowhow/spa-dynamic-ogp-unfixable.md` / `CHANGELOG.md` 更新
 - [ ] 全検証通過
 
 ## 検証

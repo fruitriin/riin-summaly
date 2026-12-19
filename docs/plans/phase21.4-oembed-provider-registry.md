@@ -47,8 +47,10 @@ export interface OEmbedProviderSpec {
 
 ## 実装ステップ
 
-### Step 1: 候補プロバイダの実機疎通調査 (S)
-- [ ] Vimeo / SoundCloud / SpeakerDeck / Reddit / Flickr / TikTok の oEmbed エンドポイントを `curl` で実測し、認証不要・安定応答・返却 JSON 構造を確認して採用リストを確定
+### Step 1: 候補プロバイダの実機疎通調査と汎用パスとの差分計測 (S)
+- [ ] Vimeo / SoundCloud / SpeakerDeck / Reddit / Flickr / TikTok について、以下を両方実測して表に記録し、**「HTML 取得の省略（レイテンシ短縮）」または「bot 対策で HTML が取れない場合の救済」の明確な価値があるプロバイダのみ採用**する:
+  1. **現行の汎用パス (`general()` + `<link type="application/json+oembed">` 自動検出)** での取得可否・`player` 生成有無・所要時間
+  2. **公式 oEmbed エンドポイント直叩き** での認証不要性・安定応答・返却 JSON 構造・所要時間
 
 ### Step 2: `createOEmbedPlugin(spec)` ファクトリと `oembed-plugin.ts` 拡張 (S〜M)
 - [ ] `src/utils/oembed-plugin.ts` に `allowedIframeHosts` 検証と `allowPlayer: false`（カード専用）モードを追加

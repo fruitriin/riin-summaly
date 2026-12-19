@@ -23,12 +23,15 @@
 
 ## 設計詳細
 
-### 1. セキュリティ設計（自宅 LAN 保護が最優先）
-自宅マシンからリクエストを飛ばす以上、**自宅 LAN（`192.168.0.0/16`, `10.0.0.0/8`, `100.64.0.0/10` Tailscale 帯域, ルータ管理画面等）への SSRF 防止が最重要**:
-1. 自宅側 `fetch-daemon` は `assert_public_ip()`（`ip.is_global` 判定）を **常に強制**（自宅リレーモードでは `SUMMALY_ALLOW_PRIVATE_IP` を無視する `--strict-public-ip` フラグを提供）
-2. 認証は **HMAC-SHA256 + ±5 分タイムスタンプ窓** を必須（`SUMMALY_HOME_RELAY_SECRET`、未設定なら起動拒否）
-3. `https:` スキーム限定（全リダイレクトホップ再検証）
-4. レート制限 / 同時実行上限（例: 同時 4 本、毎分 60 リクエスト上限）を自宅デーモン側に持ち、万一バーストしても自宅回線を圧迫しない
+### 1. セキュリティ設計（自宅 LAN・グローバル IPv6・WAN ヘアピン保護が最優先）
+自宅マシンからリクエストを飛ばす以上、プライベート IPv4 だけでなく **自宅機器のグローバル IPv6 アドレスや自宅 WAN IP へのヘアピン（ルータ管理画面等）、さらに DNS rebinding** を確実に塞ぐ必要がある:
+1. **`CURLOPT_RESOLVE` による検証済み IP 固定（必須前提条件）**: phase22.2 で `fetch.py` に入れる `CurlOpt.RESOLVE` 固定を前提とし、検査時と接続時の名前解決ズレ（DNS rebinding）を構造的に遮断する
+2. **strict public IP + 動的ホームネットワーク拒否リスト**:
+   - 自宅側 `fetch-daemon` は `assert_public_ip()`（`ip.is_global` 判定）を **常に強制**（自宅リレーモードでは `SUMMALY_ALLOW_PRIVATE_IP` を無視する `--strict-public-ip` フラグ）
+   - 静的 `DENY_CIDRS` 設定に加え、**自宅の WAN IP とローカル NIC のグローバル IPv6 プレフィックス（`/64` 等）は動的に変化し得る** ため、起動時 1 回限りではなく **定期再検出（例: 5 分ごと）＋ローカル NIC IPv6 プレフィックスのリクエストごとの最新照合** で拒否リストへ自動反映し、ヘアピン接続と自宅 IPv6 機器への到達を遮断する
+3. **v2 HMAC-SHA256 認証＋nonce リプレイ防止（必須）**: phase22.2 のデーモン専用 v2 署名（`${method}\n${path}\n${ts}\n${nonce}\n${sha256(body)}` + ±5 分窓 + 使用済み nonce 拒否）を必須化（`SUMMALY_HOME_RELAY_SECRET` 未設定なら起動拒否）
+4. `https:` スキーム限定（全リダイレクトホップ再検証）
+5. レート制限 / 同時実行上限（例: 同時 4 本、毎分 60 リクエスト上限）を自宅デーモン側に持ち、万一バーストしても自宅回線を圧迫しない
 
 ### 2. hedged race・経路学習キャッシュへの統合
 - `DomainStrategy` に `'home_relay'` を追加（`ALL_STRATEGIES = ['default', 'fallback_ua', 'proxy', 'curl_cffi', 'home_relay']`）
@@ -55,11 +58,12 @@ impersonate = "chrome"
 
 ## 実装ステップ
 
-### Step 1: 自宅リレー向け安全オプションを `daemon.py` に追加 (S)
-- [ ] `daemon.py` に `--strict-public-ip`（`SUMMALY_ALLOW_PRIVATE_IP` 無視）、HMAC 必須モード、簡易レートリミッタを追加
+### Step 1: 自宅リレー向け安全オプションを `daemon.py` に追加 (S〜M)
+- [ ] `daemon.py` に `--strict-public-ip`（`SUMMALY_ALLOW_PRIVATE_IP` 無視）、`--deny-cidrs`（静的拒否リスト）、ローカル NIC IPv6 プレフィックス＋WAN IP の定期再検出（＋リクエスト時最新照合）、v2 HMAC 必須モード、簡易レートリミッタを追加
+- [ ] Python 単体テスト追加（自宅グローバル IPv6 プレフィックス・WAN IP ヘアピン・動的 IP 変更後の拒否を確認）
 
 ### Step 2: `src/utils/home-relay.ts` と hedged race / 経路学習キャッシュ統合 (M)
-- [ ] `viaHomeRelay()` クライアント実装（`generateHmacSignature` 共有、`AbortSignal` 対応、`maxSize` 中断、`PREDECODED_UTF8` 付与）
+- [ ] `viaHomeRelay()` クライアント実装（phase22.2 の v2 HMAC + nonce 署名共有、`AbortSignal` 対応、`maxSize` 中断、`PREDECODED_UTF8` 付与）
 - [ ] `DomainStrategy` / `hedged-fetch.ts` / `got.ts` に `home_relay` 経路を統合（デフォルト無効時は完全スキップ）
 
 ### Step 3: 設定・healthcheck・`nitori` 連携 (S〜M)
@@ -68,14 +72,14 @@ impersonate = "chrome"
 - [ ] `src/plugins/nitori.ts` で `homeRelay` 設定時にそちらを経由できるルートを追加
 
 ### Step 4: テスト・ドキュメント・品質ゲート (S〜M)
-- [ ] `test/home-relay.test.ts` 追加（HMAC 署名・`AbortSignal`・`maxSize`・`ssrf_blocked`・`enabled=false` 無影響）
+- [ ] `test/home-relay.test.ts` 追加（v2 HMAC 署名・nonce・`AbortSignal`・`maxSize`・`ssrf_blocked`・`enabled=false` 無影響）
 - [ ] `test/config-loader.test.ts` / `test/healthcheck.test.ts` / `test/domain-strategy-cache.test.ts` 拡張
-- [ ] `docs/SETUP.md` に Tailscale / Cloudflare Tunnel を使った自宅側セットアップ手順を追記
+- [ ] `docs/SETUP.md` に Tailscale / Cloudflare Tunnel を使った自宅側セットアップ手順と WAN IP / IPv6 保護設定を追記
 - [ ] 全検証通過
 
 ## 前提・依存
 
-- **phase22.2（`curl_cffi` 常駐デーモン化）の完了が前提**（サーバ側実装を共有するため）
+- **phase22.2（`curl_cffi` 常駐デーモン化＋`fetch.py` の `CURLOPT_RESOLVE` 検証済み IP 固定＋v2 HMAC 認証）の完了が必須前提**（DNS rebinding 防御とサーバ実装を共有するため）
 
 ## サイズ見積もり
 

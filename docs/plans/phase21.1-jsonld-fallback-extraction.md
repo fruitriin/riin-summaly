@@ -35,8 +35,14 @@
 - `<script>` 要素サイズ上限（例: 1 要素 256 KiB、最大 10 要素）を設け、巨大 JSON-LD による CPU/メモリスパイクを防止
 
 ### 2. `parseGeneral()` への統合優先順位
+- **フル HTML 対象（`<body>` 末尾 JSON-LD を含む）**: WordPress / Next.js / EC サイトでは JSON-LD が `<body>` 末尾に出力されることが多いため、`<head>` 限定にせずフル HTML の `$` から抽出する（phase22.1 の `</head>` スライスよりも本機能での抽出網羅を優先する）。
 - `title`: `og:title` → `twitter:title` → `<head><title>` → **JSON-LD (`headline`/`name`)**
-  （※`<head><title>` がサイト名だけ・空のケースを救う）
+  - **例外ルール（サイト名だけ `<title>` ページの救済）**: `og:title` / `twitter:title` が無く `<head><title>` 由来で取得した場合に限り、**`cleanupTitle(title, siteName)` を通した後**（かつ `if (title === '') title = siteName` フォールバックの前、[`src/general.ts:485-489`](../../src/general.ts#L485-L489)）で判定する。
+  - 判定条件: 前後空白を除去し大小文字を区別せず比較（`.trim().toLowerCase()`）したうえで、以下のいずれかに該当すれば JSON-LD の `headline`/`name` を採用する（採用した JSON-LD タイトルにも `decodeHtml` → `clip(..., 100)` → `cleanupTitle` を適用）:
+    1. `cleanupTitle` 後の `title` が空文字列（例: `<title>` がサイト名のみで `cleanupTitle` が削って空になったケース）
+    2. `title.trim().toLowerCase() === siteName.trim().toLowerCase()`
+    3. `title.trim().toLowerCase() === url.host.toLowerCase()`
+  - 上記に該当しない通常の `<head><title>` や `og:title` / `twitter:title` は一切上書きしない（既存サイトのタイトル互換性を維持）。
 - `description`: `og:description` → `twitter:description` → `meta[name="description"]` → **JSON-LD (`description`)**
 - `thumbnail`: `og:image` → `twitter:image` → `image_src` → **JSON-LD (`thumbnailUrl`/`image`)** → `apple-touch-icon` → `favicon`
   （※favicon へのフォールバックより前に JSON-LD 画像を採用する）
@@ -58,7 +64,7 @@
 
 ### Step 3: テスト・ドキュメント・品質ゲート (S)
 - [ ] `test/json-ld.test.ts` を追加（Product / NewsArticle / `@graph` / `image` 配列・ImageObject / 制御文字混入 / 不正 JSON / 巨大 JSON スキップ / OGP 完備時の非パース）
-- [ ] `test/index.test.ts` に `parseGeneral` 統合ケースを追加
+- [ ] `test/index.test.ts` に `parseGeneral` 統合ケースを追加（`<body>` 末尾 JSON-LD、`cleanupTitle` 後に空になる `<title>` での JSON-LD `title` 採用、通常 `<title>` が上書きされないことの回帰テスト）
 - [ ] `docs/Library.md` / `CHANGELOG.md` を更新し、`pnpm typecheck && pnpm eslint && pnpm build && pnpm test` 通過
 
 ## 検証

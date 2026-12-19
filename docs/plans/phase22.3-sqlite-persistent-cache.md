@@ -10,8 +10,9 @@ Node.js 22.5+ には外部依存・ネイティブビルド不要の `node:sqlit
 ## ゴール
 
 - `[summaly.cache].sqlitePath`（デフォルト未設定 = 無効）を設定した場合のみ、`node:sqlite` を用いた **L2 ディスク永続キャッシュ** を有効化する
-- 読み取りは「L1 インメモリ LRU → L2 SQLite → origin」、書き込みは「L1 + L2」の 2 層構成にし、ホットキーのレイテンシを悪化させない
-- `cacheMaxAge` / `cacheErrorMaxAge` の TTL、`X-Cache: HIT` 契約、既存 `inMemoryCache: false` 時の挙動を完全に維持する
+- 読み取りは「L1 インメモリ LRU → L2 SQLite → origin」、書き込みは「L1 即時＋L2 遅延バッチ」の 2 層構成にし、同期 API である `DatabaseSync` がイベントループをブロックし続けないようにする
+- **`inMemory = false` で `sqlitePath` のみを設定した場合も SQLite 単独キャッシュとして動作** する（`emitCacheHeader = true`、SQLite HIT 時は `X-Cache: HIT`）。ただし毎リクエストの同期 SQLite 読み出しを避けるため、ドキュメント上で `inMemory = true` 併用を推奨と明記する
+- L2 でも `expires_at` 検査および成功 (`cacheMaxAge`) / エラー (`cacheErrorMaxAge`) の TTL を厳密に適用し、既存 `inMemoryCache: false` かつ `sqlitePath` 未設定時の挙動を完全に維持する
 
 ## 非ゴール
 
@@ -36,37 +37,44 @@ Node.js 22.5+ には外部依存・ネイティブビルド不要の `node:sqlit
   CREATE INDEX IF NOT EXISTS idx_summary_cache_expires ON summary_cache(expires_at);
   CREATE INDEX IF NOT EXISTS idx_summary_cache_accessed ON summary_cache(accessed_at);
   ```
+- イベントループ保護（`DatabaseSync` 同期 I/O 対策）:
+  - **読み取り**: L1 (`inMemoryCache`) HIT 時は SQLite に一切触らない。L1 MISS 時（または `inMemory = false` 時）のみ同期 `SELECT` を 1 回実行する
+  - **L2 HIT 時の TTL 検査**: `expires_at <= now` なら MISS 扱いとして期限切れ削除キューへ積む。`kind === 'error'` エントリにも `cacheErrorMaxAge * 1000` の TTL を適用して `expires_at` を計算する
+  - **遅延バッチ書き込み**: `set`（新規格納）・`accessed_at` 更新・期限切れ削除・`maxEntries` 超過 `prune` は即時同期書き込みせず、メモリ上の保留キューへ積んで短いデバウンス（50〜100ms、`setTimeout`）で 1 トランザクション (`BEGIN ... COMMIT`) にまとめて flush する
+  - **シャットダウン時 flush とクラッシュ許容**: Fastify `onClose` / `shutdown()` で保留キューを同期 flush してから `db.close()` する。**ハードクラッシュ（SIGKILL / 電源断）時に直近数十 ms の未 flush 書き込みが失われることはキャッシュの性質上許容する**（仕様として明記）
 - 容量管理:
-  - `[summaly.cache].sqliteMaxEntries`（デフォルト `50000`）を超過したら、一定間隔（例: 100 書き込みごと）で期限切れ削除＋`accessed_at` 古い順からバッチ削除
+  - `[summaly.cache].sqliteMaxEntries`（デフォルト `50000`）を超過したら、一定間隔（例: 100 書き込みごと）でバッチトランザクション内に期限切れ削除＋`accessed_at` 古い順からの追い出しを含める
   - ディスク I/O エラーや DB 破損時は stderr に 1 回警告して安全にスキップ（リクエスト処理を止めない）
 - セキュリティ / プライバシー:
   - キャッシュファイルには過去プレビュー URL が含まれるため、ファイル作成時のパーミッション推奨（`chmod 600`）を `docs/SETUP.md` に明記
-  - `bin/summaly-server.ts` の `shutdown()` で `db.close()` を呼んで WAL を安全にクローズ
+  - `bin/summaly-server.ts` の `shutdown()` で flush＋`db.close()` を呼んで WAL を安全にクローズ
 
 ### 2. TOML 設定スキーマ (`bin/config-loader.ts`)
 ```toml
 [summaly.cache]
-# sqlitePath = "/var/cache/summaly/cache.sqlite"  # 省略時は無効（インメモリのみ）
+# sqlitePath = "/var/cache/summaly/cache.sqlite"  # 省略時は無効（インメモリのみ）。inMemory = true との併用を推奨
 # sqliteMaxEntries = 50000
 ```
 - `SummalyOptions` に `sqliteCachePath?: string` / `sqliteCacheMaxEntries?: number` を追加
+- `inMemory = false` かつ `sqlitePath` 指定時は、L2（SQLite）単独キャッシュとして有効化する（`emitCacheHeader = cache != null || sqliteCache != null || inFlight != null`）
 
 ### 3. キャッシュキー共有
-- phase21.2 の `buildCacheKey()`（トラッキングパラメータ除外）を L1 / L2 共通で使用
+- phase21.2 の `buildCacheKey()`（トラッキングパラメータ除外）および `stripTrackingParams(summary.url)` を L1 / L2 共通で使用（SQLite へもトラッキング除去済み `url` を格納）
 
 ## 実装ステップ
 
 ### Step 1: `src/utils/sqlite-cache.ts` 実装 (S〜M)
-- [ ] `SqliteSummaryCache` クラス実装（`get`, `set`, `prune`, `close`、動的 import、WAL、エラー時グレースフルデグレード）
+- [ ] `SqliteSummaryCache` クラス実装（`get` 時の `expires_at` 検査、遅延バッチ `set` / `accessed_at` / `prune`、`flush()`、`close()`、動的 import、WAL、エラー時グレースフルデグレード）
 
 ### Step 2: `src/index.ts`・`bin/config-loader.ts`・`bin/summaly-server.ts` 統合 (S〜M)
-- [ ] Fastify プラグイン内で L1 (LRU) → L2 (SQLite) の 2 層ルックアップを統合（L2 HIT 時は L1 へも書き戻し、`X-Cache: HIT` を返す）
-- [ ] Fastify `onClose` フックで SQLite を確実にクローズ
+- [ ] Fastify プラグイン内で L1 (LRU) → L2 (SQLite) の 2 層ルックアップを統合（L2 HIT 時は残り TTL で L1 へ書き戻し、`X-Cache: HIT` を返す。`inMemory = false` 単独動作もサポート）
+- [ ] L2 の成功エントリに `cacheMaxAge`、エラーエントリに `cacheErrorMaxAge` の TTL を適用
+- [ ] Fastify `onClose` フックで `flush()` → `close()` を確実に実行
 - [ ] `bin/config-loader.ts` に `sqlitePath` / `sqliteMaxEntries` を追加（`expectKnownKeys` 反映）
 
 ### Step 3: テスト・ドキュメント・品質ゲート (S)
-- [ ] `test/sqlite-cache.test.ts` 追加（永続化・再オープン後の HIT・TTL 失効・error キャッシュ・`maxEntries` 追い出し・DB 破損/書き込み不可時のフォールバック）
-- [ ] `test/index.test.ts` に Fastify 再起動シミュレーション（別インスタンスで同 `sqlitePath` を開いて `X-Cache: HIT` になる）テストを追加
+- [ ] `test/sqlite-cache.test.ts` 追加（永続化・再オープン後の HIT・`expires_at` 失効・error エントリの `cacheErrorMaxAge` TTL・遅延バッチ flush・`maxEntries` 追い出し・DB 破損/書き込み不可時のフォールバック）
+- [ ] `test/index.test.ts` に Fastify 再起動シミュレーション（別インスタンスで同 `sqlitePath` を開いて `X-Cache: HIT`、`inMemory: false` + `sqlitePath` 単独動作）テストを追加
 - [ ] `config.example.toml` / `docs/SETUP.md` / `CHANGELOG.md` 更新・全検証通過
 
 ## 検証

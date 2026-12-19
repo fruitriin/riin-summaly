@@ -31,8 +31,12 @@ oEmbed 取得と `Promise.all` で並列実行されているものの、以下�
 - テスト隔離用に `resetIconCache()` を export
 
 ### 2. セキュリティ・挙動境界
-- `setAgent()` や `SUMMALY_ALLOW_PRIVATE_IP` 切替があるテスト環境で汚染しないよう、テストの `beforeEach` / `afterEach` または localhost 除外（あるいは `resetIconCache()`）の扱いを明確化
-- `opts.userAgent` / `opts.pinnedUserAgent` が異なる場合は既定 UA 以外で挙動が変わり得るため、キャッシュキーは基本 `faviconUrl` としつつ、必要なら UA 固定時はバイパスまたはキーに含める
+- **キャッシュキーは解決済み favicon URL のみで確定**（`head()` は `auxReqOpts` で UA を受け取るが、favicon の有無・MIME タイプが UA で変わることはほぼないため UA はキーに含めない）
+- **`setAgent()` 設定時の扱い（SSRF 境界保護）**:
+  - `setAgent()` はプライベート IP ガードを無効化するプロキシ用途 API のため、外部 agent 経由で取得した favicon 結果が通常経路へ漏洩するのを防ぐ必要がある
+  - **`setAgent()` 呼び出し時に `resetIconCache()` を連動実行する**
+  - **外部 agent が設定されている間（`isExternalAgentSet() === true`）は favicon キャッシュを完全にバイパス**し、通常どおり `head()` を直接呼ぶ
+- テスト隔離のため `resetIconCache()` を export し、既存テストでキャッシュ汚染が起きないよう整備
 - Fastify モード / ライブラリモード両方で透過的に効く
 
 ## 実装ステップ
@@ -40,12 +44,13 @@ oEmbed 取得と `Promise.all` で並列実行されているものの、以下�
 ### Step 1: `src/utils/icon-cache.ts` 実装 (S)
 - [ ] `getCachedIcon(targetUrl, fetcher)` + `resetIconCache()` を実装（LRU + 成功/失敗別 TTL + in-flight dedup）
 
-### Step 2: `src/general.ts` への組み込み (S)
-- [ ] `parseGeneral()` 内の `getIcon()` を `getCachedIcon()` 経由に変更
+### Step 2: `src/general.ts`・`src/utils/got.ts` への組み込み (S)
+- [ ] `parseGeneral()` 内の `getIcon()` を `getCachedIcon()` 経由に変更（`isExternalAgentSet()` が `true` のときはバイパス）
+- [ ] `src/utils/got.ts` の `setAgent()` 内で `resetIconCache()` を呼ぶよう連動
 
 ### Step 3: テスト・ドキュメント・品質ゲート (S)
 - [ ] `test/icon-cache.test.ts` に単体テスト追加（HIT / MISS / 失敗ネガティブキャッシュ / TTL 失効 / in-flight 共有 / maxEntries evict）
-- [ ] `test/index.test.ts` に同一ホスト 2 記事目で `/favicon.ico` への `HEAD` が 1 回しか飛ばない統合テストを追加
+- [ ] `test/index.test.ts` に統合テストを追加（同一ホスト 2 記事目で `/favicon.ico` への `HEAD` が 1 回のみ、`setAgent()` 設定中はバイパス＋切替時にリセット）
 - [ ] 既存テストが favicon キャッシュで汚染されないことを確認（必要箇所に `resetIconCache()`）
 - [ ] `CHANGELOG.md` 更新・全検証通過
 

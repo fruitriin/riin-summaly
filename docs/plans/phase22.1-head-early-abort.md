@@ -1,65 +1,68 @@
-# phase22.1 — `general()` 経路の `</head>` 早期打ち切り＋部分 DOM パース
+# phase22.1 — `general()` 経路の `<head>` パース軽量化と早期打ち切り（事前計測ゲート付き）
 
 ## 背景
 
-現在、`scpaping()` ([src/utils/got.ts](../../src/utils/got.ts)) は `Range: bytes=0-65535` 等に対応していないサーバから数 MB の HTML を全文受信したあと、丸ごと `cheerio.load(body)` で DOM ツリーを構築している。
-しかし汎用パス `parseGeneral()` ([src/general.ts](../../src/general.ts)) が参照するのは `<head>` 内の `<title>` / `<meta>` / `<link>`（および phase21.1 の `<head>` 内 JSON-LD）だけである。
+現在、`scpaping()` ([src/utils/got.ts](../../src/utils/got.ts)) は `useRange: true`（デフォルト）で `Range: bytes=0-...` を送っているが、Range 非対応サーバから数 MB の HTML を全文受信した場合、丸ごと `cheerio.load(body)` で DOM ツリーを構築している。
 
-数 MB のブログ・EC・Wikipedia 以外の長大記事ページでは、`</head>` 以降の巨大な `<body>` をダウンロードして cheerio で全ノード化するコスト（帯域・GC・CPU）が無駄になっている。
+ただし以下の 2 点の設計制約がある:
+1. **`getResponse` は `got<string>()` の Promise API を使っている**（[src/utils/got.ts:599-621, 689-724](../../src/utils/got.ts#L599-L621)）。Promise API は `abort` すると受信済み本文を破棄して例外にするため、受信途中で打ち切って 200 相当のレスポンスとして返すには `got.stream` への書き換えが必要となり、hedged race・proxy・curl_cffi の擬装 `Got.Response` との整合にも波及する（規模は **L** 相当）
+2. **phase21.1（JSON-LD 汎用抽出）との優先順位**: WordPress / Next.js / EC サイトでは JSON-LD が `<body>` 末尾に出力されることが多いため、無条件で `</head>` 以降を捨てると phase21.1 の抽出が成り立たなくなる。**phase21.1 のフル HTML JSON-LD 抽出を優先する**
+
+そのため、本 phase は **Step 0 で本番における「Range 非対応かつ巨大 HTML」の比率を計測して GO/NO-GO 判定** したうえで、効果が見合う段階だけを適用する 2 段階構成とする。
 
 ## ゴール
 
-- `scpaping()` にオプトインの `headOnly?: boolean` オプションを追加し、**`general()` 経路からの呼び出し時のみ** 以下を有効化する:
-  1. ストリーミング受信中に `</head>` を検出したら即座にダウンロードを打ち切る（`AbortController` 相当で接続を切る / ストリームを終了）
-  2. `cheerio.load()` に渡す文字列も `</head>`（または上限サイズ）までに切り詰める
-- 本文 DOM を読むプラグイン（`amazon`, `kakuyomu`, `syosetu`, `iwara`, `nijie` 等）は `headOnly: false`（デフォルト）のまま全文を取得し、一切デグレさせない
+- **Step 0（事前計測・GO/NO-GO）**: 本番トラフィック（または代表 URL 群）で Range 非対応かつ `> 256 KiB` の HTML が占める割合・cheerio パース所要時間を計測し、着手可否とスコープ（段階 A のみ / 段階 B まで）を判断する
+- **段階 A（cheerio 投入前の条件付きスライス、サイズ S）**: `general()` 経路で、`</head>` が存在し **かつ `<head>` 内に OGP 4 項目（`og:title` / `og:description` / `og:image` / `og:site_name`）がすでに揃っている場合のみ**、`cheerio.load()` に渡す文字列を `</head>` までに限定して CPU・メモリを削減する（OGP 欠損時は全文を保持し phase21.1 の `<body>` 末尾 JSON-LD 抽出を壊さない）
+- **段階 B（`got.stream` による受信早期打ち切り、サイズ L、Step 0 で明確な帯域・レイテンシ効果がある場合のみ）**: `got.stream` への書き換えにより、Range 非対応サーバからの巨大 HTML 受信を途中打ち切り可能にする
+- 本文 DOM を読むプラグイン（`amazon`, `kakuyomu`, `syosetu`, `iwara`, `nijie` 等）は従来どおり全文取得し、一切デグレさせない
 
 ## 非ゴール
 
-- `curl_cffi` / CF Proxy Worker 側でのストリーミング途中切断（まずは Node.js `got` 経路と cheerio パース範囲の最適化から入り、必要なら後続で拡張）
-- `<body>` 内に `<meta property="og:...">` を書く非標準サイトへの救済（`</head>` が見つからない HTML は従来どおり全文 / `contentLengthLimit` まで読むため壊れない）
+- 事前計測なしに `getResponse` を全面的に `got.stream` へ書き換えること
+- phase21.1 の `<body>` 末尾 JSON-LD 抽出を犠牲にすること
+- `curl_cffi` / CF Proxy Worker 側でのストリーミング途中切断
 
 ## 設計詳細
 
-### 1. `got` ストリームでの `</head>` 早期打ち切り
-- `GotOptions` に `stopAtClosingHead?: boolean` を追加（`enablePdf: true` で `application/pdf` が返った場合は無効化し PDF 全文を読む）
-- `got.stream` または `response` イベントのチャンク受信時に、ASCII バイト列 `</head>`（大小文字非区別、チャンク境界またぎを考慮して直前 7 バイトと結合して走査）を検出
-- 検出条件の安全ガード:
-  - 誤爆防止のため、`<script>` / `<style>` 内にある文字列 `"</head>"` に引っかからないか検証（簡易的には「`</head>` の直後に `<body` や空白/改行が来る」または `headOnly` でも最小限の安全窓を持たせる、あるいは JSON-LD が `<body>` にしか無いサイトとの兼ね合いを確認）
-  - 打ち切り後は蓄積済みバッファを正常レスポンス（`statusCode: 200`）として返す（abort エラーにしない）
-- `Range` (`useRange: true`) と併用可能: `Range` 対応サーバなら最初から 64 KiB だけ返り、非対応サーバでも `</head>` 到達時点で受信を止められる
+### 1. Step 0: 本番計測（GO/NO-GO 基準）
+- Range 非対応でフルボディが返る割合、およびそのレスポンスサイズ分布・cheerio パース時間を計測
+- 判定基準:
+  - Range 非対応かつ `> 256 KiB` の比率が低い（例: `< 5%`）場合 → 段階 B（`got.stream` 書き換え）は見送り、必要なら段階 A のみ実施（または本 phase 自体をクローズ）
+  - 明確なボトルネックになっている場合のみ段階 B に進む
 
-### 2. `cheerio.load` 前のスライス最適化
-- `headOnly: true` かつ `</head>` が見つかった場合、`body.slice(0, headEndIndex + 7)` だけを `cheerio.load()` に渡す（`proxy` / `curl_cffi` 経由で全文が返った場合でも cheerio の CPU/メモリ消費を大幅削減できる）
-- `phase21.1`（JSON-LD フォールバック）との整合: JSON-LD が `<body>` 末尾に置かれているケースでは、OGP 欠損時にのみフル `body` から `<script type="application/ld+json">` を抽出するか、あるいは `headOnly` 時は `<head>` 内 JSON-LD のみ対象とする仕様を明記
+### 2. 段階 A: OGP 完備時のみ `cheerio.load` を `<head>` に限定（サイズ S）
+- `general()` 経路でデコード済み `body` から `findClosingHeadIndex(body)` で `</head>` 位置を探索
+- `<head>` 部分文字列に `og:title` / `og:description` / `og:image` / `og:site_name` が揃っていることを軽量確認できた場合のみ、`body.slice(0, headEndIndex + 7)` を `cheerio.load()` へ渡す
+- 1 つでも欠けていれば全文を `cheerio.load()` へ渡し、phase21.1 の `<body>` 末尾 JSON-LD フォールバックを 100% 維持する
 
-### 3. `general()` / プラグイン境界
-- `general()` から呼ぶ `scpaping` は `headOnly: true` を渡す
-- `amazon` / `iwara` / `nijie` / `kakuyomu` / `syosetu` / `dlsite` / `komiflo` 等、自前で `scpaping` を呼ぶプラグインや `general()` に委譲しつつ本文参照するプラグインが無いか全 21 プラグインを棚卸し（`dmm` / `bluesky` / `nintendo-store` / `yodobashi` / `sqex` は `general()` 委譲なので `<head>` のみで問題ないことを実フィクスチャで確認）
+### 3. 段階 B: `got.stream` による受信打ち切り（サイズ L、Step 0 GO 時のみ）
+- `getResponse` の `headOnly` 経路を `got.stream` ベースで実装し、`application/pdf` 時は自動無効化
+- 受信中チャンクから `</head>` を検出した場合でも、`<head>` 内に OGP が揃っていない場合は打ち切らず全文受信にフォールバック（または `contentLengthLimit` まで受信）
+- hedged race・`proxy-fallback`・`curl-cffi-fetch` の `Got.Response<string>` 契約との整合性を維持
 
 ## 実装ステップ
 
-### Step 1: バイト境界対応の `findClosingHeadIndex` 実装 (S)
-- [ ] チャンク境界をまたぐ `</head>` / `</HEAD>` を O(N) で検出する純関数 `findClosingHeadIndex` を実装（`<script>` 内文字列の誤検出ガード含む）
+### Step 0: 本番計測と GO/NO-GO 判定 (S)
+- [ ] Range 非対応・巨大 HTML の発生率と cheerio パース時間を計測し、段階 A / 段階 B の実施可否を確定
 
-### Step 2: `src/utils/got.ts` と `src/general.ts` への組み込み (M)
-- [ ] `getResponse` / `scpaping` に `headOnly?: boolean` を追加（`application/pdf` 応答時は自動オフ）
-- [ ] `</head>` 検出時の正常打ち切り処理＋`cheerio.load` 前のスライスを実装
-- [ ] `general()` から `headOnly: true` を渡す
+### Step 1（段階 A）: `findClosingHeadIndex` と OGP 完備時限定 `cheerio` スライス (S)
+- [ ] `<script>` 内文字列を誤検出しにくい `findClosingHeadIndex` を実装
+- [ ] `general()` 経路で OGP 4 項目完備時のみ `<head>` 範囲を `cheerio.load` へ渡す最適化を適用
+- [ ] テスト追加（OGP 完備時は `<head>` のみパース、OGP 欠損時は `<body>` 末尾 JSON-LD を正しく拾う、本文 DOM プラグインは全文取得）
 
-### Step 3: テスト・ベンチマーク・品質ゲート (S〜M)
-- [ ] `test/index.test.ts` にテスト追加:
-  - 巨大 `<body>`（例: 2 MiB チャンク配信）を持つ HTML で `</head>` 到達後に配信が打ち切られ、OGP が正しく取れること
-  - チャンク境界（`</he` + `ad>`）をまたぐケース
-  - `</head>` が存在しない HTML や PDF レスポンスが壊れないこと
-  - `amazon` 等の本文 DOM プラグインが全文取得できること
+### Step 2（段階 B・任意）: `got.stream` 受信打ち切り (L)
+- [ ] Step 0 で GO 判定となった場合のみ、`getResponse` のストリーム打ち切りと `proxy` / `curl_cffi` / hedged race 整合を実装・テスト
+
+### Step 3: ドキュメント・品質ゲート (S)
 - [ ] `CHANGELOG.md` / `docs/Library.md` 更新・全検証通過
 
 ## 検証
 
-- 2 MiB の `<body>` をチャンク送信するモックサーバに対し、受信バイト数が `<head>` サイズ付近で止まり、かつ `title` / `description` / `thumbnail` が正常抽出されること
-- 全既存テスト（804+ 件）が 100% パスすること
+- OGP 欠損かつ `<body>` 末尾に JSON-LD を持つページ（phase21.1）がデグレしないこと
+- OGP 完備の巨大 HTML で `cheerio.load` の対象サイズが `<head>` 範囲に収まること
+- 全既存テストが 100% パスすること
 
 ## サイズ見積もり
 
-M（ストリーム打ち切りと PDF / チャンク境界エッジケースの丁寧なテスト込みで 1 セッション）
+L（段階 B の `got.stream` 書き換えを含む全体。Step 0 計測＋段階 A のみなら S）
