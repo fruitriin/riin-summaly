@@ -26,9 +26,9 @@ export default [ // eslint-disable-line import/no-default-export
 		languageOptions: {
 			parserOptions: {
 				parser: tsParser,
-				project: ['./tsconfig.json', './test/tsconfig.json'],
+				project: ['./tsconfig.json'],
 				sourceType: 'module',
-				tsConfigRootDir: import.meta.dirname,
+				tsconfigRootDir: import.meta.dirname,
 			},
 		},
 		rules: {

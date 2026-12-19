@@ -9,7 +9,7 @@
  * `.git` が無い環境では git 情報は 'unknown' にフォールバックする。
  */
 
-import { execSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
@@ -18,15 +18,20 @@ const _dirname = dirname(fileURLToPath(import.meta.url));
 const projectRoot = resolve(_dirname, '..');
 const pkg = JSON.parse(readFileSync(resolve(projectRoot, 'package.json'), 'utf-8')) as { version: string };
 
-function safeGit(args: string[]): string {
+function readGitInfo(): { commit: string; message: string } {
 	try {
-		return execSync(`git ${args.join(' ')}`, { encoding: 'utf-8', cwd: projectRoot }).trim();
+		const out = execFileSync('git', ['log', '-1', '--pretty=%h%n%s'], { encoding: 'utf-8', cwd: projectRoot }).trim();
+		const [commit, message] = out.split('\n');
+		return { commit: commit || 'unknown', message: message || 'unknown' };
 	} catch {
-		return 'unknown';
+		return { commit: 'unknown', message: 'unknown' };
 	}
 }
 
 const g = globalThis as Record<string, unknown>;
 if (g._VERSION_ === undefined) g._VERSION_ = pkg.version;
-if (g._GIT_COMMIT_ === undefined) g._GIT_COMMIT_ = safeGit(['rev-parse', '--short', 'HEAD']);
-if (g._GIT_MESSAGE_ === undefined) g._GIT_MESSAGE_ = safeGit(['log', '-1', '--pretty=%s']);
+if (g._GIT_COMMIT_ === undefined || g._GIT_MESSAGE_ === undefined) {
+	const git = readGitInfo();
+	if (g._GIT_COMMIT_ === undefined) g._GIT_COMMIT_ = git.commit;
+	if (g._GIT_MESSAGE_ === undefined) g._GIT_MESSAGE_ = git.message;
+}

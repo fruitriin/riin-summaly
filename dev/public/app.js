@@ -29,8 +29,6 @@ const paneJson = $('#pane-json');
 const paneCard = $('#pane-card');
 const panePlayer = $('#pane-player');
 
-let lastResult = null;
-
 // --- サンプル URL & プラグイン名一覧の取得 ----------------------------------
 
 async function loadSamples() {
@@ -193,19 +191,18 @@ async function runFetch(url) {
 		if (!res.ok) {
 			showError(`status=${res.status}\n${JSON.stringify(json, null, 2)}`);
 			paneJson.textContent = JSON.stringify(json, null, 2);
-			lastResult = null;
 			return;
 		}
 
-		lastResult = json;
 		renderResult(json);
 	} catch (e) {
-		// AbortError は「古いリクエストを意図して中断した」ケースが多い。新規リクエストの完了表示で
-		// 上書きされるため、エラー表示は出さずに paneJson もクリアしない（前の表示を残す）
-		if (e?.name === 'AbortError' && controller.signal.reason?.message?.startsWith('timeout')) {
+		const isTimeout = controller.signal.aborted
+			&& controller.signal.reason instanceof Error
+			&& controller.signal.reason.message.startsWith('timeout');
+		if (isTimeout) {
 			showError(`タイムアウト: ${FETCH_TIMEOUT_MS / 1000}s 以内にレスポンスが返りませんでした (heavy なサイト or サーバ応答停止)`);
 			paneJson.textContent = '';
-		} else if (e?.name !== 'AbortError') {
+		} else if (!controller.signal.aborted && e?.name !== 'AbortError') {
 			// "TypeError: Failed to fetch" 系: ネットワーク失敗 / CORS / TLS / proxy 切断 等
 			const hint = e?.message === 'Failed to fetch'
 				? '\n(原因候補: dev サーバが落ちた / 接続が切られた / ブラウザ拡張がブロックした)'

@@ -56,7 +56,8 @@ const host = (rawHost != null && rawHost.trim() !== '') ? rawHost.trim() : '127.
 
 // `Number('')` は `0`、`Number('abc')` は `NaN`。どちらもサイレントな誤動作になるため厳格に検証する。
 const rawPort = process.env.PORT;
-const port = (rawPort != null && /^\d+$/.test(rawPort)) ? parseInt(rawPort, 10) : 3000;
+const parsedPort = (rawPort != null && /^\d+$/.test(rawPort)) ? parseInt(rawPort, 10) : 3000;
+const port = (parsedPort >= 1 && parsedPort <= 65535) ? parsedPort : 3000;
 
 // **dev 用 embedBaseUrl**: `summaly()` に渡すと renderEmbed 対応プラグイン (syosetu 等) が
 // `Summary.player.url = <base>/embed?url=<encoded>` を組み立てる。dev では自前の /embed ルート
@@ -115,9 +116,16 @@ app.get<{ Querystring: SummalyQuery }>('/api/summaly', async (req, reply) => {
 		reply.status(400);
 		return { error: 'url is required' };
 	}
-	try { new URL(url); } catch {
+	let parsedTarget: URL;
+	try {
+		parsedTarget = new URL(url);
+	} catch {
 		reply.status(400);
 		return { error: 'invalid URL format' };
+	}
+	if (parsedTarget.protocol !== 'https:' && parsedTarget.protocol !== 'http:') {
+		reply.status(400);
+		return { error: 'http(s) URL only' };
 	}
 
 	const opts: SummalyOptions = {
@@ -132,20 +140,9 @@ app.get<{ Querystring: SummalyQuery }>('/api/summaly', async (req, reply) => {
 	if (req.query.allowedPlugins) {
 		opts.allowedPlugins = req.query.allowedPlugins.split(',').map(s => s.trim()).filter(Boolean);
 	}
-	// Proxy fallback (phase12.1)。env で URL/secret が設定されていて、かつ ?proxy=1 のときに有効化。
-	// dev では Amazon class IP block の救援を手元で再現できるように UI から ON/OFF を切り替えたい。
-	//
-	// **W-3**: 下記 `domains` allowlist は Worker 側 (`tools/cf-proxy-worker/wrangler.toml` の
-	// `ALLOWED_DOMAINS`) と独立に管理されている。**両方を同期して更新すること**
-	// （片方だけ更新すると dev UI で proxy 発火条件と Worker の実際の allowlist が乖離する）。
-	// Worker 側が最終防衛ラインなので機能的影響は小さいが、UX 的には混乱する。
-	//
-	// **W-2**: dev サーバはデフォルト `HOST=127.0.0.1` バインド + `SUMMALY_ALLOW_PRIVATE_IP=true` の前提。
-	// `HOST=0.0.0.0` で起動すると LAN 公開になり `?proxy=1` を LAN 内別ホストから叩かれうるため、
-	// proxy 機能を使う場合は HOST を変更しないこと（変更するなら SUMMALY_PROXY_URL/SECRET を未設定に）。
+	// dev サーバはデフォルト `HOST=127.0.0.1` バインド + `SUMMALY_ALLOW_PRIVATE_IP=true` の前提。
+	// `HOST=0.0.0.0` で起動すると LAN 公開になり `?proxy=1` を外部から叩かれうるため HOST は変更しないこと。
 	if (req.query.proxy === '1' && proxyAvailable) {
-		// phase18.1: categories / domains 撤廃 (hedge race ですべての URL に対して並列発火)。
-		// Worker 側 ALLOWED_DOMAINS が最終防衛として残る。
 		opts.proxyFallback = {
 			enabled: true,
 			url: proxyEnv.url,
@@ -232,12 +229,17 @@ app.get<{ Querystring: { url?: string } }>('/embed', async (req, reply) => {
 	// 外部リソース許可 (frame-src / media-src 等): プラグインが cspDirectives を宣言した場合のみ追加
 	// (ディレクティブ許可リスト + origin-only 再検証、本番と共有 util)。
 	const cspExtra = buildCspDirectiveParts(result.cspDirectives);
-	const cspExtraPart = cspExtra.length > 0 ? `; ${cspExtra.join('; ')}` : '';
-	// dev では frame-ancestors を自身 (= dev UI) に限定。本番は config の frameAncestors。
-	reply.header(
-		'Content-Security-Policy',
-		`default-src 'none'; img-src https:; style-src 'unsafe-inline'${cspExtraPart}; frame-ancestors 'self' http://localhost:${port} http://127.0.0.1:${port}`,
-	);
+	const cspParts = [
+		'default-src \'none\'',
+		'img-src https:',
+		'style-src \'unsafe-inline\'',
+		'font-src \'none\'',
+		'base-uri \'none\'',
+		'form-action \'none\'',
+		`frame-ancestors 'self' http://localhost:${port} http://127.0.0.1:${port}`,
+		...cspExtra,
+	];
+	reply.header('Content-Security-Policy', cspParts.join('; '));
 	reply.header('X-Content-Type-Options', 'nosniff');
 	reply.header('Referrer-Policy', 'no-referrer');
 	return result.body;

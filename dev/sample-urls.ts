@@ -114,25 +114,25 @@ export const sampleGroups: SampleGroup[] = [
 		],
 	},
 	{
-		name: 'yodobashi (phase12.4 — proxy 経由必須)',
-		description: 'TLS / HTTP/2 レイヤで bot 切断するため UA レイヤでは救えない。proxy fallback で CF Workers の egress IP / TLS フィンガープリント経由で救援を試みる。env で proxy 設定 + checkbox ON が必要',
+		name: 'yodobashi (curl_cffi / TLS 偽装)',
+		description: 'TLS / HTTP/2 レイヤで bot 切断するため UA レイヤでは救えない。本番運用では [scraping.curl_cffi].enabled = true + bootstrap.jsonl (yodobashi.com → curl_cffi) で Chrome JA3 偽装経由で取得',
 		urls: [
-			{ label: 'ヨドバシ商品ページ', url: 'https://www.yodobashi.com/product/100000001003176109/', presets: { proxy: true }, note: '本番運用では Worker と summaly 両側 allowlist に yodobashi.com 必須' },
+			{ label: 'ヨドバシ商品ページ', url: 'https://www.yodobashi.com/product/100000001003176109/', presets: { proxy: true }, note: 'dev UI から試す場合は proxy checkbox または `pnpm serve` で curl_cffi を有効化' },
 		],
 	},
 	{
-		name: 'nitori (phase15.4 — JSON API + curl_cffi 直行)',
-		description: 'TLS layer + UA layer の二重 bot block + JS 動的 OGP 注入の三重壁。HTML scraping 不能 (fail mode I) だが公式 SAP Commerce OCC API を curl_cffi (Chrome JA3 偽装) 経由で直叩きすると完璧な構造化データが返る',
+		name: 'nitori (JSON API + curl_cffi — 家庭用 IP 限定)',
+		description: 'TLS layer + UA layer の二重 bot block + JS 動的 OGP 注入の三重壁。公式 SAP Commerce OCC API を curl_cffi (Chrome JA3 偽装) 経由で直叩きする (※ datacenter IP 全般 block のため本番 VPS では救援不可)',
 		urls: [
-			{ label: 'ニトリ商品 (Nクール ぬいぐるみ)', url: 'https://www.nitori-net.jp/ec/product/2116100013272s/', note: '本番運用では [scraping.curl_cffi].enabled = true + bootstrap.jsonl の nitori-net.jp → curl_cffi エントリが必須' },
+			{ label: 'ニトリ商品 (Nクール ぬいぐるみ)', url: 'https://www.nitori-net.jp/ec/product/2116100013272s/', note: '家庭用 IP + [scraping.curl_cffi].enabled = true の環境で動作' },
 		],
 	},
 	{
-		name: 'sqex (phase12.6 — SQEX e-STORE / proxy 直行)',
-		description: 'データセンター IP 全般を CDN 段で広く弾くため、Vultr 本番から直叩きすると HTTP 200 + 正規 404 ページボディが返る。エラーシグナル無しの IP block なので forceProxyFallback で最初から proxy 経由に行く',
+		name: 'sqex (SQEX e-STORE / proxy 経由)',
+		description: 'データセンター IP 全般を CDN 段で広く弾くため、Vultr 本番から直叩きすると HTTP 200 + 正規 404 ページボディが返る。bootstrap.jsonl により最初から proxy 経路を champion に選ぶ',
 		urls: [
-			{ label: 'SQEX 商品ページ', url: 'https://store.jp.square-enix.com/item/MWFF140773_2.html', presets: { proxy: true }, note: '本番では Worker と summaly 両側 allowlist に store.jp.square-enix.com 必須' },
-			{ label: 'SQEX 短縮 URL (sqex.to)', url: 'https://sqex.to/ZjZdX', presets: { proxy: true }, note: 'HEAD で store.jp.square-enix.com に解決された後 sqex プラグインがマッチ' },
+			{ label: 'SQEX 商品ページ', url: 'https://store.jp.square-enix.com/item/MWFF140773_2.html', presets: { proxy: true } },
+			{ label: 'SQEX 短縮 URL (sqex.to)', url: 'https://sqex.to/ZjZdX', presets: { proxy: true }, note: '短縮 URL 解決後に store.jp.square-enix.com へ着地し sqex プラグインがマッチ' },
 		],
 	},
 	{

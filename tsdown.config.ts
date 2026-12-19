@@ -1,4 +1,4 @@
-import { execSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { defineConfig } from 'tsdown';
 
@@ -8,10 +8,9 @@ import { defineConfig } from 'tsdown';
  */
 function getGitInfo(): { commit: string; message: string } {
 	try {
-		return {
-			commit: execSync('git rev-parse --short HEAD', { encoding: 'utf-8' }).trim(),
-			message: execSync('git log -1 --pretty=%s', { encoding: 'utf-8' }).trim(),
-		};
+		const out = execFileSync('git', ['log', '-1', '--pretty=%h%n%s'], { encoding: 'utf-8' }).trim();
+		const [commit, message] = out.split('\n');
+		return { commit: commit || 'unknown', message: message || 'unknown' };
 	} catch {
 		return { commit: 'unknown', message: 'unknown' };
 	}
