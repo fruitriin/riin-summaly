@@ -35,6 +35,7 @@ enabled = false
 enabled = false
 url = "https://summaly-proxy.<your>.workers.dev"
 secret = "..."                          # 推奨: env SUMMALY_PROXY_SECRET 経由
+# startupCheck = true                   # 起動時に `${url}/health` を GET して疎通確認 (false でスキップ)
 
 [scraping.curl_cffi]
 # curl_cffi (libcurl-impersonate) で TLS フィンガープリント偽装救援 (yodobashi 等)。

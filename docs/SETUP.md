@@ -309,6 +309,13 @@ timeoutMs = 30000
 | `url` | Worker のエンドポイント URL (`http:` / `https:`) | （`enabled = true` 時必須） |
 | `secret` | HMAC 共有シークレット。env `SUMMALY_PROXY_SECRET` が優先 | （`enabled = true` 時必須、env 経由可） |
 | `timeoutMs` | Proxy リクエストのタイムアウト (ms) | `30000` |
+| `startupCheck` | 起動時に Worker の `GET /health` へ実疎通確認を行うか | `true` |
+
+起動時（`pnpm serve` / `bin/summaly-server.ts` のみ）に `enabled = true` かつ `startupCheck = true` の場合、`${url}/health` をタイムアウト 5 秒・リダイレクト追跡なしで `GET` します。
+
+- `200` かつ `{"service":"summaly-proxy"}`: 通過
+- `ENOTFOUND` / `ECONNREFUSED`、または `200` で `service` 不一致・非 JSON: 起動失敗（設定ミスの早期検出）
+- `404` / `403`（`/health` 未対応の旧 Worker の可能性）、タイムアウト、`5xx`、その他のネットワークエラー: stderr に警告を出して起動を継続
 
 > `categories` / `domains` キーおよび Worker 側の `ALLOWED_DOMAINS` は廃止されました (`config.toml` に残っていると起動時エラー、[DEPRECATED.md](../DEPRECATED.md))。hedged race では `enabled = true` かつ対象が `https:` の URL に対して自動で候補に入ります。
 
