@@ -2,11 +2,12 @@
  * 起動時 healthcheck (phase16.4) の単体テスト。
  */
 
-import { describe, expect, test, beforeEach, afterEach } from 'vitest';
+import { describe, expect, test, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtempSync, rmSync, mkdirSync, writeFileSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { runConfigHealthchecks } from '../bin/healthcheck.js';
+import Fastify, { type FastifyInstance } from 'fastify';
+import { runConfigHealthchecks, checkProxyReachability } from '../bin/healthcheck.js';
 import type { ParsedConfig } from '../bin/config-loader.js';
 
 function emptyConfig(): ParsedConfig {
@@ -214,5 +215,158 @@ describe('runConfigHealthchecks — sqliteCachePath', () => {
 	test('sqliteCachePath 未設定なら何もチェックしない', () => {
 		const cfg = emptyConfig();
 		expect(() => runConfigHealthchecks(cfg)).not.toThrow();
+	});
+});
+
+describe('checkProxyReachability', () => {
+	let app: FastifyInstance | undefined;
+	let stderrSpy: ReturnType<typeof vi.spyOn>;
+	let stderrOutput: string;
+	const pendingTimers: ReturnType<typeof setTimeout>[] = [];
+
+	beforeEach(() => {
+		stderrOutput = '';
+		stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation((chunk) => {
+			stderrOutput += typeof chunk === 'string' ? chunk : chunk.toString();
+			return true;
+		});
+	});
+
+	afterEach(async () => {
+		for (const t of pendingTimers.splice(0)) clearTimeout(t);
+		stderrSpy.mockRestore();
+		if (app !== undefined) {
+			await app.close();
+			app = undefined;
+		}
+	});
+
+	async function startServer(setup: (server: FastifyInstance) => void): Promise<string> {
+		const server = Fastify();
+		setup(server);
+		const address = await server.listen({ host: '127.0.0.1', port: 0 });
+		app = server;
+		return address;
+	}
+
+	function proxyConfig(url: string, overrides?: { enabled?: boolean; startupCheck?: boolean }): ParsedConfig {
+		const cfg = emptyConfig();
+		cfg.summaly.proxyFallback = {
+			enabled: overrides?.enabled ?? true,
+			url,
+			secret: 'test-secret',
+			timeoutMs: 30000,
+			startupCheck: overrides?.startupCheck ?? true,
+		};
+		return cfg;
+	}
+
+	test('200 かつ service=summaly-proxy で通過（末尾スラッシュも正規化）', async () => {
+		const baseUrl = await startServer((server) => {
+			server.get('/health', async (_req, reply) => {
+				return reply.code(200).send({ ok: true, service: 'summaly-proxy' });
+			});
+		});
+		await expect(checkProxyReachability(proxyConfig(`${baseUrl}/`))).resolves.toBeUndefined();
+		expect(stderrOutput).toBe('');
+	});
+
+	test('200 だが service 不一致なら起動失敗', async () => {
+		const baseUrl = await startServer((server) => {
+			server.get('/health', async (_req, reply) => {
+				return reply.code(200).send({ ok: true, service: 'other-service' });
+			});
+		});
+		await expect(checkProxyReachability(proxyConfig(baseUrl))).rejects.toThrow(
+			/summaly-proxy の形式と一致しません.*\/health/,
+		);
+	});
+
+	test('200 だが JSON でなければ起動失敗', async () => {
+		const baseUrl = await startServer((server) => {
+			server.get('/health', async (_req, reply) => {
+				return reply.code(200).type('text/html').send('<html>not json</html>');
+			});
+		});
+		await expect(checkProxyReachability(proxyConfig(baseUrl))).rejects.toThrow(
+			/summaly-proxy の形式と一致しません.*\/health/,
+		);
+	});
+
+	test('404 は旧 Worker の可能性があるため警告のみで継続', async () => {
+		const baseUrl = await startServer((server) => {
+			server.get('/health', async (_req, reply) => reply.code(404).send('not found'));
+		});
+		await expect(checkProxyReachability(proxyConfig(baseUrl))).resolves.toBeUndefined();
+		expect(stderrOutput).toContain('HTTP 404');
+		expect(stderrOutput).toContain(`${baseUrl}/health`);
+		expect(stderrOutput).toContain('tools/cf-proxy-worker/README.md');
+	});
+
+	test('403 は旧 Worker の可能性があるため警告のみで継続', async () => {
+		const baseUrl = await startServer((server) => {
+			server.get('/health', async (_req, reply) => reply.code(403).send('forbidden'));
+		});
+		await expect(checkProxyReachability(proxyConfig(baseUrl))).resolves.toBeUndefined();
+		expect(stderrOutput).toContain('HTTP 403');
+		expect(stderrOutput).toContain(`${baseUrl}/health`);
+		expect(stderrOutput).toContain('tools/cf-proxy-worker/README.md');
+	});
+
+	test('5xx は一時障害とみなして警告のみで継続', async () => {
+		const baseUrl = await startServer((server) => {
+			server.get('/health', async (_req, reply) => reply.code(503).send('unavailable'));
+		});
+		await expect(checkProxyReachability(proxyConfig(baseUrl))).resolves.toBeUndefined();
+		expect(stderrOutput).toContain('HTTP 503');
+		expect(stderrOutput).toContain(`${baseUrl}/health`);
+	});
+
+	test('接続拒否 (ECONNREFUSED) は起動失敗', async () => {
+		const baseUrl = await startServer(() => {});
+		await app!.close();
+		app = undefined;
+
+		await expect(checkProxyReachability(proxyConfig(baseUrl))).rejects.toThrow(/ECONNREFUSED/);
+	});
+
+	test('タイムアウトは警告のみで継続', async () => {
+		const baseUrl = await startServer((server) => {
+			server.get('/health', async (_req, reply) => {
+				await new Promise<void>((resolve) => {
+					pendingTimers.push(setTimeout(resolve, 300));
+				});
+				return reply.code(200).send({ ok: true, service: 'summaly-proxy' });
+			});
+		});
+		await expect(checkProxyReachability(proxyConfig(baseUrl), { timeoutMs: 80 })).resolves.toBeUndefined();
+		expect(stderrOutput).toContain(`${baseUrl}/health`);
+		expect(stderrOutput).toContain('起動を継続します');
+	});
+
+	test('startupCheck = false なら通信しない', async () => {
+		let hits = 0;
+		const baseUrl = await startServer((server) => {
+			server.get('/health', async (_req, reply) => {
+				hits++;
+				return reply.code(500).send('should not be called');
+			});
+		});
+		await expect(checkProxyReachability(proxyConfig(baseUrl, { startupCheck: false }))).resolves.toBeUndefined();
+		expect(hits).toBe(0);
+		expect(stderrOutput).toBe('');
+	});
+
+	test('enabled = false なら通信しない', async () => {
+		let hits = 0;
+		const baseUrl = await startServer((server) => {
+			server.get('/health', async (_req, reply) => {
+				hits++;
+				return reply.code(500).send('should not be called');
+			});
+		});
+		await expect(checkProxyReachability(proxyConfig(baseUrl, { enabled: false }))).resolves.toBeUndefined();
+		expect(hits).toBe(0);
+		expect(stderrOutput).toBe('');
 	});
 });

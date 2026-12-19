@@ -366,6 +366,34 @@ describe('parseTomlConfigString — [scraping.proxy] (phase12.1, phase16.3 で d
 			secret = "s"
 		`);
 		expect(cfg.summaly.proxyFallback?.enabled).toBe(true);
+		expect(cfg.summaly.proxyFallback?.startupCheck).toBe(true);
+	});
+
+	test('startupCheck = false を反映する', () => {
+		const cfg = parseTomlConfigString(`
+			[scraping.strategy_cache]
+			enabled = false
+
+			[scraping.proxy]
+			enabled = true
+			url = "https://x.workers.dev"
+			secret = "s"
+			startupCheck = false
+		`);
+		expect(cfg.summaly.proxyFallback?.startupCheck).toBe(false);
+	});
+
+	test('startupCheck が boolean 以外なら起動失敗', () => {
+		expect(() => parseTomlConfigString(`
+			[scraping.strategy_cache]
+			enabled = false
+
+			[scraping.proxy]
+			enabled = true
+			url = "https://x.workers.dev"
+			secret = "s"
+			startupCheck = "false"
+		`)).toThrow(TypeError);
 	});
 });
 

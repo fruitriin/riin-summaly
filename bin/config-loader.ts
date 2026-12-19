@@ -127,7 +127,7 @@ const SERVER_KEYS = ['host', 'port'] as const;
 const EMBED_KEYS = ['enabled', 'publicUrl', 'frameAncestors'] as const;
 const SCRAPING_KEYS = ['fallback', 'proxy', 'curl_cffi', 'strategy_cache'] as const;
 const SCRAPING_FALLBACK_KEYS = ['enabled', 'userAgent', 'hedgedThresholdMs', 'hedgeSuppressTtlMs'] as const;
-const SCRAPING_PROXY_KEYS = ['enabled', 'url', 'secret', 'timeoutMs'] as const;
+const SCRAPING_PROXY_KEYS = ['enabled', 'url', 'secret', 'timeoutMs', 'startupCheck'] as const;
 const SCRAPING_CURL_CFFI_KEYS = ['enabled', 'projectDir', 'uvPath', 'impersonate', 'timeoutMs'] as const;
 const SCRAPING_STRATEGY_CACHE_KEYS = [
 	'enabled', 'bootstrapPath', 'runtimePath', 'maxEntries', 'consecutiveFailureThreshold', 'compactionThreshold',
@@ -337,11 +337,13 @@ function parseProxySection(rawProxy: Toml, out: SummalyOptions): void {
 	}
 
 	const timeoutMs = readPositiveInteger(t, 'timeoutMs', 'scraping.proxy.timeoutMs') ?? DEFAULT_PROXY_TIMEOUT_MS;
+	const startupCheck = readBoolean(t, 'startupCheck', 'scraping.proxy.startupCheck') ?? true;
 	out.proxyFallback = {
 		enabled: true,
 		url,
 		secret,
 		timeoutMs,
+		startupCheck,
 	};
 }
 

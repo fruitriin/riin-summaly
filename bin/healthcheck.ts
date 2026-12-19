@@ -18,6 +18,7 @@
 
 import { statSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import got from 'got';
 import type { ParsedConfig } from './config-loader.js';
 
 /** placeholder と判定する文字列パターン (`<your>` / `<...>` / `<anything>` 形式) */
@@ -157,4 +158,100 @@ function checkEmbed(config: ParsedConfig): void {
 			+ `player.url が組み立てられないため embed 機能は実質無効です。\n`,
 		);
 	}
+}
+
+const DEFAULT_PROXY_HEALTHCHECK_TIMEOUT_MS = 5000;
+
+function extractErrorCode(err: unknown, depth = 0): string | undefined {
+	if (depth > 4 || typeof err !== 'object' || err === null) return undefined;
+	const rec = err as { code?: unknown; cause?: unknown; errors?: unknown };
+	if (typeof rec.code === 'string' && rec.code !== '') return rec.code;
+	if (Array.isArray(rec.errors)) {
+		for (const inner of rec.errors) {
+			const code = extractErrorCode(inner, depth + 1);
+			if (code !== undefined) return code;
+		}
+	}
+	return extractErrorCode(rec.cause, depth + 1);
+}
+
+function isSummalyProxyHealthResponse(body: string): boolean {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(body);
+	} catch {
+		return false;
+	}
+	if (typeof parsed !== 'object' || parsed === null) return false;
+	return (parsed as { service?: unknown }).service === 'summaly-proxy';
+}
+
+/**
+ * 起動時に proxy Worker の `GET /health` へ実疎通確認を行う。
+ * DNS / 接続拒否・応答形式不一致など明確な設定ミスのみ起動失敗させ、
+ * 旧 Worker (404/403) や一時障害 (timeout / 5xx) は警告を出して起動を継続する。
+ */
+export async function checkProxyReachability(
+	config: ParsedConfig,
+	options?: { timeoutMs?: number },
+): Promise<void> {
+	const cfg = config.summaly.proxyFallback;
+	if (cfg === undefined || !cfg.enabled || cfg.startupCheck === false) return;
+
+	const healthUrl = `${cfg.url.replace(/\/+$/, '')}/health`;
+	const timeoutMs = options?.timeoutMs ?? DEFAULT_PROXY_HEALTHCHECK_TIMEOUT_MS;
+	const guidance = `  対処: [scraping.proxy].url と tools/cf-proxy-worker/README.md のデプロイ手順を確認してください`
+		+ ` (確認をスキップするには startupCheck = false を設定)`;
+
+	let res;
+	try {
+		res = await got(healthUrl, {
+			method: 'GET',
+			timeout: { request: timeoutMs },
+			retry: { limit: 0 },
+			followRedirect: false,
+			throwHttpErrors: false,
+			responseType: 'text',
+		});
+	} catch (e) {
+		const code = extractErrorCode(e);
+		const detail = e instanceof Error ? e.message : String(e);
+		if (code === 'ENOTFOUND' || code === 'ECONNREFUSED') {
+			throw new Error(
+				`config: scraping.proxy.url への接続に失敗しました (${code}): ${healthUrl}\n`
+				+ `  詳細: ${detail}\n`
+				+ guidance,
+			);
+		}
+		process.stderr.write(
+			`[summaly][proxy] 起動時ヘルスチェックに到達できませんでしたが起動を継続します: ${healthUrl}\n`
+			+ `  詳細: ${detail}\n`
+			+ `${guidance}\n`,
+		);
+		return;
+	}
+
+	if (res.statusCode === 200) {
+		if (!isSummalyProxyHealthResponse(res.body)) {
+			throw new Error(
+				`config: scraping.proxy.url の /health 応答が summaly-proxy の形式と一致しません: ${healthUrl}\n`
+				+ guidance,
+			);
+		}
+		return;
+	}
+
+	if (res.statusCode === 404 || res.statusCode === 403) {
+		process.stderr.write(
+			`[summaly][proxy] /health が HTTP ${res.statusCode} を返しました。`
+			+ `/health 未対応の旧 Worker がデプロイされている可能性があります: ${healthUrl}\n`
+			+ `  対処: tools/cf-proxy-worker/README.md に従って再デプロイし、誤った URL でない場合は [scraping.proxy].url も確認してください\n`,
+		);
+		return;
+	}
+
+	process.stderr.write(
+		`[summaly][proxy] /health が HTTP ${res.statusCode} を返しましたが起動を継続します: ${healthUrl}\n`
+		+ `${guidance}\n`,
+	);
 }

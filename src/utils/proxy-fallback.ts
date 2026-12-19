@@ -37,6 +37,8 @@ export interface ProxyFallbackConfig {
 	secret: string;
 	/** Proxy リクエストのタイムアウト (ミリ秒) */
 	timeoutMs: number;
+	/** 起動時の Worker `GET /health` 実疎通確認を行うか (省略時は true) */
+	startupCheck?: boolean;
 }
 
 export const DEFAULT_PROXY_TIMEOUT_MS = 30000;
