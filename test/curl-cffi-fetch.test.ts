@@ -538,6 +538,29 @@ describe('viaCurlCffi (常駐デーモン HTTP / UDS モード)', () => {
 		await expect(viaCurlCffi(makeArgs({ contentLengthLimit: 1000 }), makeConfig({ daemonUrl: urlBig })))
 			.rejects.toThrow(/maxSize exceeded/);
 	});
+
+	test('デーモンへ送る timeout を cfg.timeoutMs と operationTimeout の最小値以下に揃える', async () => {
+		const seenTimeouts: number[] = [];
+		const daemonUrl = await listenTcp(async (req, res) => {
+			const raw = await readBody(req);
+			seenTimeouts.push((JSON.parse(raw) as { timeout: number }).timeout);
+			res.writeHead(200, { 'content-type': 'application/json' });
+			res.end(JSON.stringify({
+				status: 200,
+				final_url: 'https://example.com/',
+				content_type: 'text/html',
+				headers: {},
+				body: '<html>ok</html>',
+			}));
+		});
+
+		await viaCurlCffi(makeArgs({ responseTimeout: 20000 }), makeConfig({ daemonUrl, timeoutMs: 3000 }));
+		await viaCurlCffi(
+			makeArgs({ responseTimeout: 20000, operationTimeout: 4000 }),
+			makeConfig({ daemonUrl, timeoutMs: 10000 }),
+		);
+		expect(seenTimeouts).toEqual([3, 4]);
+	});
 });
 
 // `getResponseWithCurlCffiFallback` (cascade) は廃止済み。

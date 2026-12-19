@@ -34,15 +34,18 @@ SUMMALY_DAEMON_SECRET="$(openssl rand -hex 32)" \
   uv run --no-sync fetch-daemon --unix-socket /run/summaly/curl-cffi.sock --max-concurrency 16
 ```
 
-- `--unix-socket <path>`: Unix ドメインソケット (`chmod 600`、親ディレクトリ `0700`)
-- `--host <host>` / `--port <port>`: TCP bind (既定 `127.0.0.1:8788`)
-- `--max-concurrency <n>`: 同時実行数上限 (既定 `16`、超過時は HTTP `503`)
-- `SUMMALY_DAEMON_SECRET`: 設定時は `POST /fetch` に v2 HMAC-SHA256 認証ヘッダ (`X-Summaly-Ts`, `X-Summaly-Nonce`, `X-Summaly-Sig`、署名対象 `${method}\n${path}\n${ts}\n${nonce}\n${sha256Hex(rawBody)}`) と ±5 分窓・nonce 再送拒否を強制
+- `--unix-socket <path>`: Unix ドメインソケット (`umask 0177` 下で bind + `chmod 600`、親ディレクトリは自ユーザー所有かつ group/other 書き込み不可を検証、稼働中ソケットがあれば起動拒否)
+- `--host <host>` / `--port <port>`: TCP bind (既定 `127.0.0.1:8788`。**loopback 以外への bind は `SUMMALY_DAEMON_SECRET` 必須**、未設定なら起動拒否。loopback TCP で未設定なら起動時に警告を 1 回出力)
+- `--max-concurrency <n>`: 同時実行数上限 (既定 `16`、超過時は HTTP `503`。同時接続数は既定で `max_concurrency * 4` を上限とし、超過接続はスレッド生成前に `503` で拒否)
+- `SUMMALY_DAEMON_SECRET`: 設定時は `POST /fetch` に v2 HMAC-SHA256 認証ヘッダ (`X-Summaly-Ts`, `X-Summaly-Nonce`, `X-Summaly-Sig`、署名対象 `${method}\n${path}\n${ts}\n${nonce}\n${sha256Hex(rawBody)}`) と ±5 分窓・nonce 再送拒否を強制（非 ASCII 署名も `403` で拒否）
+- `POST /fetch` は `Content-Type: application/json` 必須（以外は `415`）、受信ボディは上限 `10 MiB`、ハンドラ読取タイムアウトは `10 秒`
+- 切断時挙動: Node 側が hedge 等で中断しても進行中の libcurl 取得自体は完了/timeout まで継続するが、完了時にクライアントが切断済みなら応答を書き込まず破棄する。Node 側は送信する `timeout` を `min(responseTimeout, cfg.timeoutMs, operationTimeout)` 以下に揃える
 
 ## セキュリティ
 
-- 各リダイレクトホップで `https:` スキーム検証 + `assert_public_ip()` による public unicast 検証
+- 各リダイレクトホップで `https:` スキーム検証 + `assert_public_ip()` による public unicast 検証（国際化ドメイン名は IDNA/punycode ASCII へ正規化してから DNS 検証と `CurlOpt.RESOLVE` の両方に使用）
 - 検証済み IP を `CurlOpt.RESOLVE` (`session.curl_options`) で接続先に固定し、DNS rebinding TOCTOU を防止（`SUMMALY_ALLOW_PRIVATE_IP=true` および IP リテラル指定時はスキップ）
+- `requests.Session(..., trust_env=False)` に加え `CurlOpt.PROXY=""` / `CurlOpt.NOPROXY="*"` を全ホップで設定し、環境変数 `HTTPS_PROXY` / `ALL_PROXY` 経由による IP 固定すり抜けを防止
 - `stream=True` + `iter_content()` で受信中に `max_bytes` 超過を中断
 
 ## テスト

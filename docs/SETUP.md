@@ -399,8 +399,8 @@ timeoutMs = 30000
 | `uvPath` | `uv` バイナリの場所。PATH 上にあれば `'uv'` でよい | `"uv"` |
 | `impersonate` | 偽装する TLS フィンガープリント (`chrome` / `firefox135` / `safari18_0` 等) | `"chrome"` |
 | `timeoutMs` | spawn 起動またはデーモン往復の合計タイムアウト (ms) | `30000` |
-| `daemonUrl` | 常駐デーモン (`uv run fetch-daemon`) の HTTP(S) URL (`socketPath` と排他) | （省略時は従来の `spawn`） |
-| `socketPath` | 常駐デーモンの Unix ドメインソケットパス (`daemonUrl` と排他。内部で got の `http://unix:<path>:/fetch` へ変換) | （省略時は従来の `spawn`） |
+| `daemonUrl` | 常駐デーモン (`uv run fetch-daemon`) の loopback HTTP URL（`http:` かつ `127.0.0.0/8` / `::1` / `localhost` のみ。TLS 非対応のため `https:` 不可、`socketPath` と排他） | （省略時は従来の `spawn`） |
+| `socketPath` | 常駐デーモンの Unix ドメインソケットパス（`daemonUrl` と排他、`:` を含められない。内部で got の `http://unix:<path>:/fetch` へ変換） | （省略時は従来の `spawn`） |
 | `daemonSecret` | デーモン v2 HMAC-SHA256 シークレット。env `SUMMALY_CURL_CFFI_SECRET` が優先（デーモン側は `SUMMALY_DAEMON_SECRET`） | （任意） |
 
 > `categories` / `domains` キーは廃止されており、`config.toml` に残っていると起動時エラーになります ([DEPRECATED.md](../DEPRECATED.md))。hedged race では `enabled = true` かつ対象が `https:` の URL に対して自動で候補に入ります。
@@ -419,7 +419,7 @@ uv sync
 # `uv run fetch https://www.yodobashi.com/product/100000001003176109/` で動作確認
 ```
 
-常駐デーモンモードを使う場合は `docs/deploy-examples/summaly-curl-cffi.service.example` を参考に `uv run fetch-daemon --unix-socket /run/summaly/curl-cffi.sock` を起動します（`SUMMALY_DAEMON_SECRET` を設定すると v2 HMAC-SHA256 + 5 分窓 nonce リプレイ防止が必須になります）。デーモン設定時は起動時に `GET /health` で疎通確認を行います。
+常駐デーモンモードを使う場合は `docs/deploy-examples/summaly-curl-cffi.service.example` を参考に `uv run fetch-daemon --unix-socket /run/summaly/curl-cffi.sock` を起動します（`SUMMALY_DAEMON_SECRET` を設定すると v2 HMAC-SHA256 + 5 分窓 nonce リプレイ防止が必須になります）。**loopback 以外の `--host` にバインドする場合は `SUMMALY_DAEMON_SECRET` が必須**で、未設定なら起動を拒否します（loopback TCP で未設定の場合は警告を 1 回出力）。デーモン設定時は起動時に `GET /health` で疎通確認を行います。
 
 ### セキュリティ
 

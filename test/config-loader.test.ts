@@ -469,12 +469,43 @@ describe('parseTomlConfigString — [scraping.curl_cffi] (phase12.5, phase16.3 �
 		`)).toThrow(/mutually exclusive/);
 	});
 
-	test('daemonUrl が http(s) 以外なら RangeError', () => {
+	test('daemonUrl が http 以外や loopback 以外なら RangeError', () => {
 		expect(() => parseTomlConfigString(`
 			[scraping.curl_cffi]
 			enabled = true
 			daemonUrl = "unix:///run/summaly/curl-cffi.sock"
-		`)).toThrow(/valid http\(s\) URL/);
+		`)).toThrow(/http: scheme/);
+
+		expect(() => parseTomlConfigString(`
+			[scraping.curl_cffi]
+			enabled = true
+			daemonUrl = "https://127.0.0.1:8788"
+		`)).toThrow(/http: scheme/);
+
+		for (const bad of ['http://example.com:8788', 'http://0.0.0.0:8788', 'http://192.168.1.1:8788']) {
+			expect(() => parseTomlConfigString(`
+				[scraping.curl_cffi]
+				enabled = true
+				daemonUrl = "${bad}"
+			`)).toThrow(/loopback host/);
+		}
+
+		for (const ok of ['http://localhost:8788', 'http://[::1]:8788', 'http://127.0.1.1:8788']) {
+			const cfg = parseTomlConfigString(`
+				[scraping.curl_cffi]
+				enabled = true
+				daemonUrl = "${ok}"
+			`);
+			expect(cfg.summaly.curlCffiFallback?.daemonUrl).toBe(ok);
+		}
+	});
+
+	test('socketPath に ":" が含まれるなら RangeError', () => {
+		expect(() => parseTomlConfigString(`
+			[scraping.curl_cffi]
+			enabled = true
+			socketPath = "/run/summaly/curl:cffi.sock"
+		`)).toThrow(/must not contain ":"/);
 	});
 });
 

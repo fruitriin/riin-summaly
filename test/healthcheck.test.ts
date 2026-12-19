@@ -423,6 +423,30 @@ describe('runConfigHealthchecks / checkCurlCffiDaemonHealth — curl_cffi daemon
 			socketPath: '/path/to/curl-cffi.sock',
 		};
 		expect(() => runConfigHealthchecks(cfgSockPlaceholder)).toThrow(/socketPath が placeholder/);
+
+		const cfgSecretDots = emptyConfig();
+		cfgSecretDots.summaly.curlCffiFallback = {
+			enabled: true,
+			projectDir: '',
+			uvPath: 'uv',
+			impersonate: 'chrome',
+			timeoutMs: 5000,
+			daemonUrl: 'http://127.0.0.1:8788',
+			daemonSecret: '...',
+		};
+		expect(() => runConfigHealthchecks(cfgSecretDots)).toThrow(/daemonSecret が placeholder/);
+
+		const cfgSecretAngle = emptyConfig();
+		cfgSecretAngle.summaly.curlCffiFallback = {
+			enabled: true,
+			projectDir: '',
+			uvPath: 'uv',
+			impersonate: 'chrome',
+			timeoutMs: 5000,
+			socketPath: '/run/summaly/curl-cffi.sock',
+			daemonSecret: '<your-daemon-secret>',
+		};
+		expect(() => runConfigHealthchecks(cfgSecretAngle)).toThrow(/daemonSecret が placeholder/);
 	});
 
 	test('TCP および UDS の /health が 200 { ok: true } なら通過', async () => {

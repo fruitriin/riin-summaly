@@ -7,6 +7,7 @@
  */
 
 import { readFileSync } from 'node:fs';
+import ipaddr from 'ipaddr.js';
 import { parse as parseToml } from 'smol-toml';
 import type { SummalyOptions } from '../src/index.js';
 import { DEFAULT_FALLBACK_RETRY_CATEGORIES } from '../src/utils/got.js';
@@ -354,6 +355,16 @@ function parseProxySection(rawProxy: Toml, out: SummalyOptions): void {
 	};
 }
 
+function isLoopbackDaemonHost(hostname: string): boolean {
+	const normalized = hostname.toLowerCase();
+	if (normalized === 'localhost') return true;
+	const stripped = normalized.startsWith('[') && normalized.endsWith(']')
+		? normalized.slice(1, -1)
+		: normalized;
+	if (!ipaddr.isValid(stripped)) return false;
+	return ipaddr.parse(stripped).range() === 'loopback';
+}
+
 /**
  * `[scraping.curl_cffi]` セクションを処理し、`SummalyOptions.curlCffiFallback` にマップする。
  */
@@ -370,15 +381,24 @@ function parseCurlCffiSection(rawCurlCffi: Toml, out: SummalyOptions): void {
 	if (daemonUrl !== undefined && socketPath !== undefined) {
 		throw new RangeError('config: `scraping.curl_cffi.daemonUrl` and `socketPath` are mutually exclusive');
 	}
+	if (socketPath !== undefined && socketPath.includes(':')) {
+		throw new RangeError('config: `scraping.curl_cffi.socketPath` must not contain ":"');
+	}
 	if (daemonUrl !== undefined) {
 		let parsedDaemonUrl: URL;
 		try {
 			parsedDaemonUrl = new URL(daemonUrl.replace(/<[^>]+>/g, 'placeholder'));
 		} catch {
-			throw new RangeError('config: `scraping.curl_cffi.daemonUrl` must be a valid http(s) URL');
+			throw new RangeError('config: `scraping.curl_cffi.daemonUrl` must be a valid http URL (loopback only)');
 		}
-		if (parsedDaemonUrl.protocol !== 'https:' && parsedDaemonUrl.protocol !== 'http:') {
-			throw new RangeError('config: `scraping.curl_cffi.daemonUrl` must be a valid http(s) URL');
+		// デーモンは TLS 非対応のため http: のみ許可する
+		if (parsedDaemonUrl.protocol !== 'http:') {
+			throw new RangeError('config: `scraping.curl_cffi.daemonUrl` must use http: scheme (daemon does not support TLS)');
+		}
+		if (!/<[^>]+>/.test(daemonUrl) && !isLoopbackDaemonHost(parsedDaemonUrl.hostname)) {
+			throw new RangeError(
+				'config: `scraping.curl_cffi.daemonUrl` must use loopback host (127.0.0.0/8, ::1, or localhost)',
+			);
 		}
 	}
 

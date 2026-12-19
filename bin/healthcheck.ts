@@ -90,6 +90,13 @@ function checkCurlCffi(config: ParsedConfig): void {
 			+ `  対処: fetch-daemon の Unix ドメインソケットパス (例: /run/summaly/curl-cffi.sock) を設定してください`,
 		);
 	}
+	if (cfg.daemonSecret !== undefined && (cfg.daemonSecret === '...' || PLACEHOLDER_PATTERN.test(cfg.daemonSecret))) {
+		throw new Error(
+			`config: scraping.curl_cffi.daemonSecret が placeholder のままです\n`
+			+ `  対処: env SUMMALY_CURL_CFFI_SECRET にデーモン側 SUMMALY_DAEMON_SECRET と同じ値を設定するか、`
+			+ `未認証運用なら daemonSecret を削除してください`,
+		);
+	}
 	// デーモンモード時は起動時の uv spawn 検証をスキップし、checkCurlCffiDaemonHealth() で疎通確認する
 	if (hasDaemonUrl || hasSocketPath) return;
 

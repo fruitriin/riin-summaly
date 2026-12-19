@@ -149,8 +149,17 @@ export async function viaCurlCffi(
 
 	const overrideHeaders = pickOverrideHeaders(args.headers);
 	const useDaemon = (cfg.daemonUrl != null && cfg.daemonUrl !== '') || (cfg.socketPath != null && cfg.socketPath !== '');
+	const effectiveTimeoutMs = Math.min(cfg.timeoutMs, args.operationTimeout ?? cfg.timeoutMs);
 	const cliResult = useDaemon
-		? await viaCurlCffiDaemon(args.url, cfg, responseTimeoutSec, maxBytes, overrideHeaders, externalSignal)
+		? await viaCurlCffiDaemon(
+			args.url,
+			cfg,
+			responseTimeoutSec,
+			maxBytes,
+			overrideHeaders,
+			externalSignal,
+			effectiveTimeoutMs,
+		)
 		: await runCurlCffiCli(args.url, cfg, responseTimeoutSec, maxBytes, overrideHeaders, externalSignal);
 
 	if ('error' in cliResult) {
@@ -383,16 +392,21 @@ export async function viaCurlCffiDaemon(
 	maxBytes: number,
 	overrideHeaders: Record<string, string> = {},
 	externalSignal?: AbortSignal,
+	effectiveTimeoutMs?: number,
 ): Promise<CurlCffiCliResponse> {
 	if (externalSignal?.aborted) {
 		throw new HedgeAbortedError('curl_cffi daemon aborted by external signal');
 	}
 
+	// Node 側の中断時刻を超えてデーモンが取得を続けスロットを占有しないよう timeout を揃える
+	const requestTimeoutMs = Math.min(cfg.timeoutMs, effectiveTimeoutMs ?? cfg.timeoutMs);
+	const daemonTimeoutSec = Math.max(0.1, Math.min(responseTimeoutSec, requestTimeoutMs / 1000));
+
 	const endpoint = buildDaemonEndpoint(cfg, '/fetch');
 	const rawBody = JSON.stringify({
 		url,
 		impersonate: cfg.impersonate,
-		timeout: responseTimeoutSec,
+		timeout: daemonTimeoutSec,
 		max_bytes: maxBytes,
 		headers: overrideHeaders,
 	});
@@ -422,7 +436,7 @@ export async function viaCurlCffiDaemon(
 				retry: { limit: 0 },
 				followRedirect: false,
 				throwHttpErrors: false,
-				timeout: { request: cfg.timeoutMs },
+				timeout: { request: requestTimeoutMs },
 				signal: ac.signal,
 			});
 			const chunks: Buffer[] = [];
