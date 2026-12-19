@@ -11,12 +11,17 @@
  */
 
 import { describe, expect, test, beforeEach, afterEach } from 'vitest';
+import { createHash, createHmac } from 'node:crypto';
+import http, { type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { mkdtempSync, writeFileSync, chmodSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
 	viaCurlCffi,
 	pickOverrideHeaders,
+	signDaemonRequest,
+	buildDaemonEndpoint,
 	type CurlCffiFallbackConfig,
 } from '@/utils/curl-cffi-fetch.js';
 import { StatusError } from '@/utils/status-error.js';
@@ -352,7 +357,190 @@ describe('pickOverrideHeaders (allowlist フィルタ)', () => {
 	});
 });
 
-// phase18.1: `getResponseWithCurlCffiFallback` (cascade) は廃止。
+describe('viaCurlCffi (常駐デーモン HTTP / UDS モード)', () => {
+	let servers: Server[] = [];
+	let sockDir: string;
+
+	beforeEach(() => {
+		sockDir = mkdtempSync(path.join(tmpdir(), 'cf-'));
+	});
+
+	afterEach(async () => {
+		for (const s of servers) {
+			await new Promise<void>(resolve => s.close(() => resolve()));
+		}
+		servers = [];
+		rmSync(sockDir, { recursive: true, force: true });
+	});
+
+	function listenTcp(handler: http.RequestListener): Promise<string> {
+		const server = http.createServer(handler);
+		servers.push(server);
+		return new Promise((resolve) => {
+			server.listen(0, '127.0.0.1', () => {
+				const addr = server.address() as AddressInfo;
+				resolve(`http://127.0.0.1:${addr.port}`);
+			});
+		});
+	}
+
+	function listenUnix(handler: http.RequestListener): Promise<string> {
+		const sockPath = path.join(sockDir, 'd.sock');
+		const server = http.createServer(handler);
+		servers.push(server);
+		return new Promise((resolve) => {
+			server.listen(sockPath, () => resolve(sockPath));
+		});
+	}
+
+	function readBody(req: http.IncomingMessage): Promise<string> {
+		return new Promise((resolve) => {
+			const chunks: Buffer[] = [];
+			req.on('data', (c: Buffer) => chunks.push(c));
+			req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+		});
+	}
+
+	test('buildDaemonEndpoint は socketPath を got 形式の http://unix:<path>:/fetch に変換する', () => {
+		expect(buildDaemonEndpoint({ socketPath: '/run/summaly/curl-cffi.sock' }, '/fetch')).toEqual({
+			url: 'http://unix:/run/summaly/curl-cffi.sock:/fetch',
+			enableUnixSockets: true,
+		});
+		expect(buildDaemonEndpoint({ daemonUrl: 'http://127.0.0.1:8788/' }, '/health')).toEqual({
+			url: 'http://127.0.0.1:8788/health',
+			enableUnixSockets: false,
+		});
+	});
+
+	test('TCP デーモン経由で 200 HTML を取得し v2 HMAC 署名検証が通る', async () => {
+		const secret = 'daemon-hmac-secret';
+		const seenNonces = new Set<string>();
+		let lastBody = '';
+		const daemonUrl = await listenTcp(async (req, res) => {
+			const raw = await readBody(req);
+			lastBody = raw;
+			const ts = String(req.headers['x-summaly-ts'] ?? '');
+			const nonce = String(req.headers['x-summaly-nonce'] ?? '');
+			const sig = String(req.headers['x-summaly-sig'] ?? '');
+			const bodyHash = createHash('sha256').update(raw, 'utf8').digest('hex');
+			const expected = createHmac('sha256', secret)
+				.update(`POST\n/fetch\n${ts}\n${nonce}\n${bodyHash}`, 'utf8')
+				.digest('hex');
+			if (sig !== expected || seenNonces.has(nonce)) {
+				res.writeHead(403, { 'content-type': 'application/json' });
+				res.end(JSON.stringify({ error: 'unauthorized', category: 'other' }));
+				return;
+			}
+			seenNonces.add(nonce);
+			res.writeHead(200, { 'content-type': 'application/json' });
+			res.end(JSON.stringify({
+				status: 200,
+				final_url: 'https://example.com/final',
+				content_type: 'text/html; charset=utf-8',
+				headers: { 'content-type': 'text/html; charset=utf-8' },
+				body: '<html><title>Daemon OK</title></html>',
+			}));
+		});
+
+		const cfg = makeConfig({
+			uvPath: '/nonexistent/should-not-spawn',
+			daemonUrl,
+			daemonSecret: secret,
+		});
+		const res = await viaCurlCffi(makeArgs({ url: 'https://example.com/start' }), cfg);
+		expect(res.statusCode).toBe(200);
+		expect(res.url).toBe('https://example.com/final');
+		expect(res.body).toContain('Daemon OK');
+		expect(JSON.parse(lastBody)).toMatchObject({
+			url: 'https://example.com/start',
+			impersonate: 'chrome120',
+			headers: { 'user-agent': 'SummalyBot' },
+		});
+
+		// nonce 再送と body 改ざんは 403 で拒否される
+		const signed = signDaemonRequest('POST', '/fetch', lastBody, secret, Date.now(), 'fixed-nonce');
+		const postRaw = async (body: string, hdrs: Record<string, string>) => new Promise<number>((resolve) => {
+			const r = http.request(`${daemonUrl}/fetch`, {
+				method: 'POST',
+				headers: { 'content-type': 'application/json', ...hdrs },
+			}, (resp) => {
+				resp.resume();
+				resp.on('end', () => resolve(resp.statusCode ?? 0));
+			});
+			r.end(body);
+		});
+		expect(await postRaw(lastBody, signed)).toBe(200);
+		expect(await postRaw(lastBody, signed)).toBe(403);
+		const fresh = signDaemonRequest('POST', '/fetch', lastBody, secret, Date.now(), 'tamper-nonce');
+		expect(await postRaw(JSON.stringify({ url: 'https://evil.example/' }), fresh)).toBe(403);
+	});
+
+	test('Unix ドメインソケット経由で 200 HTML を取得できる', async () => {
+		const socketPath = await listenUnix(async (req, res) => {
+			await readBody(req);
+			res.writeHead(200, { 'content-type': 'application/json' });
+			res.end(JSON.stringify({
+				status: 200,
+				final_url: 'https://example.com/uds',
+				content_type: 'text/html',
+				headers: { 'content-type': 'text/html' },
+				body: '<html><title>UDS OK</title></html>',
+			}));
+		});
+		const res = await viaCurlCffi(
+			makeArgs({ url: 'https://example.com/uds' }),
+			makeConfig({ uvPath: '/nonexistent/should-not-spawn', socketPath }),
+		);
+		expect(res.statusCode).toBe(200);
+		expect(res.body).toContain('UDS OK');
+	});
+
+	test('実行中に externalSignal で abort されると HedgeAbortedError を throw する', async () => {
+		const daemonUrl = await listenTcp((_req, res) => {
+			setTimeout(() => {
+				if (!res.writableEnded) {
+					res.writeHead(200, { 'content-type': 'application/json' });
+					res.end(JSON.stringify({ status: 200, final_url: '', content_type: 'text/html', headers: {}, body: '' }));
+				}
+			}, 2000);
+		});
+		const ac = new AbortController();
+		setTimeout(() => ac.abort(), 30);
+		await expect(viaCurlCffi(makeArgs(), makeConfig({ daemonUrl, timeoutMs: 5000 }), ac.signal))
+			.rejects.toBeInstanceOf(HedgeAbortedError);
+	});
+
+	test('503 overloaded・ssrf_blocked・maxSize 超過を適切にエラー変換する', async () => {
+		const url503 = await listenTcp((_req, res) => {
+			res.writeHead(503, { 'content-type': 'application/json' });
+			res.end(JSON.stringify({ error: 'too many concurrent requests', category: 'overloaded' }));
+		});
+		await expect(viaCurlCffi(makeArgs(), makeConfig({ daemonUrl: url503 })))
+			.rejects.toThrow(/overloaded \(503\)/);
+
+		const urlSsrf = await listenTcp((_req, res) => {
+			res.writeHead(200, { 'content-type': 'application/json' });
+			res.end(JSON.stringify({ error: 'private IP rejected: 127.0.0.1', category: 'ssrf_blocked' }));
+		});
+		await expect(viaCurlCffi(makeArgs(), makeConfig({ daemonUrl: urlSsrf })))
+			.rejects.toThrow(/Private IP rejected/);
+
+		const urlBig = await listenTcp((_req, res) => {
+			res.writeHead(200, { 'content-type': 'application/json' });
+			res.end(JSON.stringify({
+				status: 200,
+				final_url: 'https://example.com/big',
+				content_type: 'text/html',
+				headers: { 'content-type': 'text/html' },
+				body: 'x'.repeat(20000),
+			}));
+		});
+		await expect(viaCurlCffi(makeArgs({ contentLengthLimit: 1000 }), makeConfig({ daemonUrl: urlBig })))
+			.rejects.toThrow(/maxSize exceeded/);
+	});
+});
+
+// `getResponseWithCurlCffiFallback` (cascade) は廃止済み。
 // gating ロジック (enabled / categories / domains / protocol) は phase18 hedge race の `fetchByStrategy`
 // で `enabled` + `https:` のみに簡素化された。`fetchByStrategy` 自体のテストは hedged-fetch.test.ts に集約。
 // `viaCurlCffi` 直接呼びの挙動 (HTTP-level の挙動) は本ファイルの「viaCurlCffi (spawn 経由 ...)」 describe で確認済み。

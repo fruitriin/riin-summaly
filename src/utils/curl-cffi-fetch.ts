@@ -14,7 +14,8 @@
  */
 
 import { spawn, type ChildProcess } from 'node:child_process';
-import * as Got from 'got';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
+import got, * as Got from 'got';
 import { StatusError } from '@/utils/status-error.js';
 import {
 	type GotOptions,
@@ -35,16 +36,78 @@ export interface CurlCffiFallbackConfig {
 	enabled: boolean;
 	/** uv バイナリのパス。PATH 上にあれば `'uv'` で OK、無ければ絶対パス指定 */
 	uvPath: string;
-	/** `tools/curl-cffi-fetcher/` のパス (絶対 or process.cwd() 相対) */
+	/** `tools/curl-cffi-fetcher/` のパス (絶対 or process.cwd() 相対)。デーモン指定時は省略可 */
 	projectDir: string;
-	/** 偽装する TLS フィンガープリント (`chrome120` / `firefox120` / `safari17_0` 等) */
+	/** 偽装する TLS フィンガープリント (`chrome` / `firefox135` / `safari18_0` 等) */
 	impersonate: string;
-	/** 1 リクエスト全体のタイムアウト (ミリ秒)。spawn 起動 + curl_cffi 完走の合計 */
+	/** 1 リクエスト全体のタイムアウト (ミリ秒)。spawn 起動またはデーモン往復の合計 */
 	timeoutMs: number;
+	/** 常駐デーモンの TCP URL (`http://127.0.0.1:8788` 等)。`socketPath` と排他 */
+	daemonUrl?: string;
+	/** 常駐デーモンの Unix ドメインソケットパス。`daemonUrl` と排他 */
+	socketPath?: string;
+	/** デーモン v2 HMAC-SHA256 認証シークレット。env `SUMMALY_CURL_CFFI_SECRET` が優先 */
+	daemonSecret?: string;
 }
 
 export const DEFAULT_CURL_CFFI_TIMEOUT_MS = 30000;
-export const DEFAULT_CURL_CFFI_IMPERSONATE = 'chrome120';
+export const DEFAULT_CURL_CFFI_IMPERSONATE = 'chrome';
+
+const DAEMON_SECRET_ENV = 'SUMMALY_CURL_CFFI_SECRET';
+
+/**
+ * デーモン v2 HMAC シークレットを解決する（環境変数 `SUMMALY_CURL_CFFI_SECRET` を優先）。
+ */
+export function resolveCurlCffiDaemonSecret(configSecret?: string): string | undefined {
+	const envSecret = process.env[DAEMON_SECRET_ENV]?.trim();
+	if (envSecret) return envSecret;
+	const trimmed = configSecret?.trim();
+	return trimmed ? trimmed : undefined;
+}
+
+/**
+ * デーモン専用 v2 HMAC-SHA256 署名ヘッダを生成する。
+ * 署名対象: `${method}\n${path}\n${ts}\n${nonce}\n${sha256Hex(rawBody)}`
+ */
+export function signDaemonRequest(
+	method: string,
+	path: string,
+	rawBody: string,
+	secret: string,
+	ts: number = Date.now(),
+	nonce: string = randomBytes(16).toString('hex'),
+): Record<string, string> {
+	const tsStr = String(ts);
+	const bodyHash = createHash('sha256').update(rawBody, 'utf8').digest('hex');
+	const canonical = `${method.toUpperCase()}\n${path}\n${tsStr}\n${nonce}\n${bodyHash}`;
+	const sig = createHmac('sha256', secret).update(canonical, 'utf8').digest('hex');
+	return {
+		'x-summaly-ts': tsStr,
+		'x-summaly-nonce': nonce,
+		'x-summaly-sig': sig,
+	};
+}
+
+/**
+ * got 向けのデーモン接続 URL と `enableUnixSockets` フラグを組み立てる。
+ * got は `unix://` スキーム非対応のため、`http://unix:${socketPath}:${path}` 形式に変換する。
+ */
+export function buildDaemonEndpoint(
+	cfg: Pick<CurlCffiFallbackConfig, 'daemonUrl' | 'socketPath'>,
+	endpointPath: '/fetch' | '/health',
+): { url: string; enableUnixSockets: boolean } {
+	if (cfg.socketPath != null && cfg.socketPath !== '') {
+		return {
+			url: `http://unix:${cfg.socketPath}:${endpointPath}`,
+			enableUnixSockets: true,
+		};
+	}
+	const base = (cfg.daemonUrl ?? '').replace(/\/+$/, '');
+	return {
+		url: `${base}${endpointPath}`,
+		enableUnixSockets: false,
+	};
+}
 
 /**
  * CLI レスポンスの JSON 形式 (`tools/curl-cffi-fetcher/src/curl_cffi_fetcher/fetch.py` の出力)。
@@ -85,7 +148,10 @@ export async function viaCurlCffi(
 	const responseTimeoutSec = (args.responseTimeout ?? DEFAULT_RESPONSE_TIMEOUT) / 1000;
 
 	const overrideHeaders = pickOverrideHeaders(args.headers);
-	const cliResult = await runCurlCffiCli(args.url, cfg, responseTimeoutSec, maxBytes, overrideHeaders, externalSignal);
+	const useDaemon = (cfg.daemonUrl != null && cfg.daemonUrl !== '') || (cfg.socketPath != null && cfg.socketPath !== '');
+	const cliResult = useDaemon
+		? await viaCurlCffiDaemon(args.url, cfg, responseTimeoutSec, maxBytes, overrideHeaders, externalSignal)
+		: await runCurlCffiCli(args.url, cfg, responseTimeoutSec, maxBytes, overrideHeaders, externalSignal);
 
 	if ('error' in cliResult) {
 		// CLI のエラー category を Node 側で適切に分類できる形に変換。
@@ -303,5 +369,118 @@ export async function runCurlCffiCli(
 		return JSON.parse(stdout) as CurlCffiCliResponse;
 	} catch (e) {
 		throw new Error(`curl_cffi: malformed JSON from CLI (exit ${exitCode ?? '?'}): ${e instanceof Error ? e.message : String(e)}`);
+	}
+}
+
+/**
+ * 常駐デーモン (`POST /fetch`) 経由で curl_cffi を実行し、`CurlCffiCliResponse` を返す。
+ * ストリーム受信で応答バイト上限を監視し、`externalSignal` の abort を `HedgeAbortedError` に変換する。
+ */
+export async function viaCurlCffiDaemon(
+	url: string,
+	cfg: CurlCffiFallbackConfig,
+	responseTimeoutSec: number,
+	maxBytes: number,
+	overrideHeaders: Record<string, string> = {},
+	externalSignal?: AbortSignal,
+): Promise<CurlCffiCliResponse> {
+	if (externalSignal?.aborted) {
+		throw new HedgeAbortedError('curl_cffi daemon aborted by external signal');
+	}
+
+	const endpoint = buildDaemonEndpoint(cfg, '/fetch');
+	const rawBody = JSON.stringify({
+		url,
+		impersonate: cfg.impersonate,
+		timeout: responseTimeoutSec,
+		max_bytes: maxBytes,
+		headers: overrideHeaders,
+	});
+	const secret = resolveCurlCffiDaemonSecret(cfg.daemonSecret);
+	const headers: Record<string, string> = {
+		'content-type': 'application/json',
+		...(secret ? signDaemonRequest('POST', '/fetch', rawBody, secret) : {}),
+	};
+
+	const maxResponseBytes = Math.max(maxBytes * 6 + 1024 * 1024, 16 * 1024 * 1024);
+	const ac = new AbortController();
+	const abortState = { external: false };
+	const onExternalAbort = () => {
+		abortState.external = true;
+		ac.abort();
+	};
+	if (externalSignal != null) {
+		externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+	}
+
+	try {
+		const { statusCode, rawResponse } = await new Promise<{ statusCode: number; rawResponse: string }>((resolve, reject) => {
+			const stream = got.stream.post(endpoint.url, {
+				body: rawBody,
+				headers,
+				enableUnixSockets: endpoint.enableUnixSockets,
+				retry: { limit: 0 },
+				followRedirect: false,
+				throwHttpErrors: false,
+				timeout: { request: cfg.timeoutMs },
+				signal: ac.signal,
+			});
+			const chunks: Buffer[] = [];
+			let totalBytes = 0;
+			let respStatus = 0;
+			let settled = false;
+			const settle = (fn: () => void) => {
+				if (settled) return;
+				settled = true;
+				fn();
+			};
+
+			stream.on('response', (res) => {
+				respStatus = res.statusCode;
+			});
+			stream.on('data', (chunk: Buffer) => {
+				if (settled) return;
+				totalBytes += chunk.byteLength;
+				if (totalBytes > maxResponseBytes) {
+					ac.abort();
+					settle(() => reject(new Error(`maxSize exceeded (${totalBytes} > ${maxResponseBytes}) on curl_cffi daemon response`)));
+					return;
+				}
+				chunks.push(chunk);
+			});
+			stream.on('error', (err) => {
+				settle(() => reject(err));
+			});
+			stream.on('end', () => {
+				settle(() => resolve({
+					statusCode: respStatus,
+					rawResponse: Buffer.concat(chunks, totalBytes).toString('utf8'),
+				}));
+			});
+		});
+
+		if (statusCode === 503) {
+			throw new Error('curl_cffi daemon overloaded (503)');
+		}
+		if (statusCode === 403) {
+			throw new Error('curl_cffi daemon authentication failed (403)');
+		}
+		if (statusCode >= 400) {
+			throw new Error(`curl_cffi daemon error (HTTP ${statusCode}): ${rawResponse.slice(0, 300)}`);
+		}
+		try {
+			return JSON.parse(rawResponse) as CurlCffiCliResponse;
+		} catch (e) {
+			throw new Error(`curl_cffi daemon: malformed JSON: ${e instanceof Error ? e.message : String(e)}`);
+		}
+	} catch (err) {
+		if (abortState.external || externalSignal?.aborted) {
+			throw new HedgeAbortedError('curl_cffi daemon aborted by external signal');
+		}
+		throw err;
+	} finally {
+		if (externalSignal != null) {
+			externalSignal.removeEventListener('abort', onExternalAbort);
+		}
 	}
 }

@@ -20,7 +20,7 @@ import Summaly from '../src/index.js';
 import { destroyDefaultAgents } from '../src/utils/agent.js';
 import { killActiveCurlCffiProcesses } from '../src/utils/curl-cffi-fetch.js';
 import { parseTomlConfig } from './config-loader.js';
-import { runConfigHealthchecks, checkProxyReachability } from './healthcheck.js';
+import { checkCurlCffiDaemonHealth, checkProxyReachability, runConfigHealthchecks } from './healthcheck.js';
 
 const configPath = process.argv[2] ?? process.env.SUMMALY_CONFIG_PATH ?? './config.toml';
 
@@ -37,6 +37,7 @@ try {
 try {
 	runConfigHealthchecks(cfg);
 	await checkProxyReachability(cfg);
+	await checkCurlCffiDaemonHealth(cfg);
 } catch (e) {
 	console.error(`[summaly-server] healthcheck failed:\n${e instanceof Error ? e.message : String(e)}`);
 	process.exit(1);

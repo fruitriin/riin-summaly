@@ -416,7 +416,7 @@ describe('parseTomlConfigString — [scraping.curl_cffi] (phase12.5, phase16.3 �
 		expect(cfg.summaly.curlCffiFallback).toBeDefined();
 		expect(cfg.summaly.curlCffiFallback?.projectDir).toBe('/path/to/curl-cffi-fetcher');
 		expect(cfg.summaly.curlCffiFallback?.uvPath).toBe('uv');
-		expect(cfg.summaly.curlCffiFallback?.impersonate).toBe('chrome120');
+		expect(cfg.summaly.curlCffiFallback?.impersonate).toBe('chrome');
 		// phase18.1: categories / domains 撤廃 (hedge race ですべての URL に対して並列発火)
 	});
 
@@ -428,6 +428,53 @@ describe('parseTomlConfigString — [scraping.curl_cffi] (phase12.5, phase16.3 �
 			[scraping.curl_cffi]
 			enabled = true
 		`)).toThrow(/scraping\.curl_cffi\.projectDir.*required/);
+	});
+
+	test('daemonUrl 指定時は projectDir 省略可で env シークレットが優先される', () => {
+		const prev = process.env.SUMMALY_CURL_CFFI_SECRET;
+		process.env.SUMMALY_CURL_CFFI_SECRET = 'env-secret';
+		try {
+			const cfg = parseTomlConfigString(`
+				[scraping.curl_cffi]
+				enabled = true
+				daemonUrl = "http://127.0.0.1:8788"
+				daemonSecret = "toml-secret"
+			`);
+			expect(cfg.summaly.curlCffiFallback?.daemonUrl).toBe('http://127.0.0.1:8788');
+			expect(cfg.summaly.curlCffiFallback?.socketPath).toBeUndefined();
+			expect(cfg.summaly.curlCffiFallback?.daemonSecret).toBe('env-secret');
+			expect(cfg.summaly.curlCffiFallback?.projectDir).toBe('');
+		} finally {
+			if (prev === undefined) delete process.env.SUMMALY_CURL_CFFI_SECRET;
+			else process.env.SUMMALY_CURL_CFFI_SECRET = prev;
+		}
+	});
+
+	test('socketPath 指定時は projectDir 省略可', () => {
+		const cfg = parseTomlConfigString(`
+			[scraping.curl_cffi]
+			enabled = true
+			socketPath = "/run/summaly/curl-cffi.sock"
+		`);
+		expect(cfg.summaly.curlCffiFallback?.socketPath).toBe('/run/summaly/curl-cffi.sock');
+		expect(cfg.summaly.curlCffiFallback?.daemonUrl).toBeUndefined();
+	});
+
+	test('daemonUrl と socketPath の同時指定は RangeError', () => {
+		expect(() => parseTomlConfigString(`
+			[scraping.curl_cffi]
+			enabled = true
+			daemonUrl = "http://127.0.0.1:8788"
+			socketPath = "/run/summaly/curl-cffi.sock"
+		`)).toThrow(/mutually exclusive/);
+	});
+
+	test('daemonUrl が http(s) 以外なら RangeError', () => {
+		expect(() => parseTomlConfigString(`
+			[scraping.curl_cffi]
+			enabled = true
+			daemonUrl = "unix:///run/summaly/curl-cffi.sock"
+		`)).toThrow(/valid http\(s\) URL/);
 	});
 });
 

@@ -11,7 +11,11 @@ import { parse as parseToml } from 'smol-toml';
 import type { SummalyOptions } from '../src/index.js';
 import { DEFAULT_FALLBACK_RETRY_CATEGORIES } from '../src/utils/got.js';
 import { DEFAULT_PROXY_TIMEOUT_MS, resolveProxySecret } from '../src/utils/proxy-fallback.js';
-import { DEFAULT_CURL_CFFI_IMPERSONATE, DEFAULT_CURL_CFFI_TIMEOUT_MS } from '../src/utils/curl-cffi-fetch.js';
+import {
+	DEFAULT_CURL_CFFI_IMPERSONATE,
+	DEFAULT_CURL_CFFI_TIMEOUT_MS,
+	resolveCurlCffiDaemonSecret,
+} from '../src/utils/curl-cffi-fetch.js';
 import { FACEBOOK_BOT_UA } from '../src/utils/user-agents.js';
 
 export interface ServerOptions {
@@ -128,7 +132,10 @@ const EMBED_KEYS = ['enabled', 'publicUrl', 'frameAncestors'] as const;
 const SCRAPING_KEYS = ['fallback', 'proxy', 'curl_cffi', 'strategy_cache'] as const;
 const SCRAPING_FALLBACK_KEYS = ['enabled', 'userAgent', 'hedgedThresholdMs', 'hedgeSuppressTtlMs'] as const;
 const SCRAPING_PROXY_KEYS = ['enabled', 'url', 'secret', 'timeoutMs', 'startupCheck'] as const;
-const SCRAPING_CURL_CFFI_KEYS = ['enabled', 'projectDir', 'uvPath', 'impersonate', 'timeoutMs'] as const;
+const SCRAPING_CURL_CFFI_KEYS = [
+	'enabled', 'projectDir', 'uvPath', 'impersonate', 'timeoutMs',
+	'daemonUrl', 'socketPath', 'daemonSecret',
+] as const;
 const SCRAPING_STRATEGY_CACHE_KEYS = [
 	'enabled', 'bootstrapPath', 'runtimePath', 'maxEntries', 'consecutiveFailureThreshold', 'compactionThreshold',
 ] as const;
@@ -358,19 +365,41 @@ function parseCurlCffiSection(rawCurlCffi: Toml, out: SummalyOptions): void {
 	const enabled = readBoolean(t, 'enabled', 'scraping.curl_cffi.enabled') ?? false;
 	if (!enabled) return;
 
-	if (t.projectDir === undefined) {
+	const daemonUrl = readNonEmptyString(t, 'daemonUrl', 'scraping.curl_cffi.daemonUrl');
+	const socketPath = readNonEmptyString(t, 'socketPath', 'scraping.curl_cffi.socketPath');
+	if (daemonUrl !== undefined && socketPath !== undefined) {
+		throw new RangeError('config: `scraping.curl_cffi.daemonUrl` and `socketPath` are mutually exclusive');
+	}
+	if (daemonUrl !== undefined) {
+		let parsedDaemonUrl: URL;
+		try {
+			parsedDaemonUrl = new URL(daemonUrl.replace(/<[^>]+>/g, 'placeholder'));
+		} catch {
+			throw new RangeError('config: `scraping.curl_cffi.daemonUrl` must be a valid http(s) URL');
+		}
+		if (parsedDaemonUrl.protocol !== 'https:' && parsedDaemonUrl.protocol !== 'http:') {
+			throw new RangeError('config: `scraping.curl_cffi.daemonUrl` must be a valid http(s) URL');
+		}
+	}
+
+	const hasDaemon = daemonUrl !== undefined || socketPath !== undefined;
+	if (!hasDaemon && t.projectDir === undefined) {
 		throw new RangeError('config: `scraping.curl_cffi.projectDir` is required when scraping.curl_cffi.enabled = true');
 	}
-	const projectDir = readNonEmptyString(
-		t,
-		'projectDir',
-		'scraping.curl_cffi.projectDir',
-		'config: `scraping.curl_cffi.projectDir` must not be empty',
-	)!;
+	const projectDir = t.projectDir !== undefined
+		? readNonEmptyString(
+			t,
+			'projectDir',
+			'scraping.curl_cffi.projectDir',
+			'config: `scraping.curl_cffi.projectDir` must not be empty',
+		)!
+		: '';
 
 	const uvPath = readNonEmptyString(t, 'uvPath', 'scraping.curl_cffi.uvPath') ?? 'uv';
 	const impersonate = readNonEmptyString(t, 'impersonate', 'scraping.curl_cffi.impersonate') ?? DEFAULT_CURL_CFFI_IMPERSONATE;
 	const timeoutMs = readPositiveInteger(t, 'timeoutMs', 'scraping.curl_cffi.timeoutMs') ?? DEFAULT_CURL_CFFI_TIMEOUT_MS;
+	const configDaemonSecret = readString(t, 'daemonSecret', 'scraping.curl_cffi.daemonSecret');
+	const daemonSecret = resolveCurlCffiDaemonSecret(configDaemonSecret);
 
 	out.curlCffiFallback = {
 		enabled: true,
@@ -378,6 +407,9 @@ function parseCurlCffiSection(rawCurlCffi: Toml, out: SummalyOptions): void {
 		projectDir,
 		impersonate,
 		timeoutMs,
+		...(daemonUrl !== undefined ? { daemonUrl } : {}),
+		...(socketPath !== undefined ? { socketPath } : {}),
+		...(daemonSecret !== undefined ? { daemonSecret } : {}),
 	};
 }
 

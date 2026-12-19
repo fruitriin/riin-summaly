@@ -3,11 +3,13 @@
  */
 
 import { describe, expect, test, beforeEach, afterEach, vi } from 'vitest';
+import http, { type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { mkdtempSync, rmSync, mkdirSync, writeFileSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Fastify, { type FastifyInstance } from 'fastify';
-import { runConfigHealthchecks, checkProxyReachability } from '../bin/healthcheck.js';
+import { checkCurlCffiDaemonHealth, checkProxyReachability, runConfigHealthchecks } from '../bin/healthcheck.js';
 import type { ParsedConfig } from '../bin/config-loader.js';
 
 function emptyConfig(): ParsedConfig {
@@ -368,5 +370,130 @@ describe('checkProxyReachability', () => {
 		await expect(checkProxyReachability(proxyConfig(baseUrl, { enabled: false }))).resolves.toBeUndefined();
 		expect(hits).toBe(0);
 		expect(stderrOutput).toBe('');
+	});
+});
+
+describe('runConfigHealthchecks / checkCurlCffiDaemonHealth — curl_cffi daemon', () => {
+	let servers: Server[] = [];
+	let sockDir: string;
+
+	beforeEach(() => {
+		sockDir = mkdtempSync(join(tmpdir(), 'hc-'));
+	});
+
+	afterEach(async () => {
+		for (const s of servers) {
+			await new Promise<void>(resolve => s.close(() => resolve()));
+		}
+		servers = [];
+		rmSync(sockDir, { recursive: true, force: true });
+	});
+
+	test('daemonUrl / socketPath の placeholder と排他違反を起動失敗で検出', () => {
+		const cfgBoth = emptyConfig();
+		cfgBoth.summaly.curlCffiFallback = {
+			enabled: true,
+			projectDir: '',
+			uvPath: 'uv',
+			impersonate: 'chrome',
+			timeoutMs: 5000,
+			daemonUrl: 'http://127.0.0.1:8788',
+			socketPath: '/run/summaly/curl-cffi.sock',
+		};
+		expect(() => runConfigHealthchecks(cfgBoth)).toThrow(/排他/);
+
+		const cfgUrlPlaceholder = emptyConfig();
+		cfgUrlPlaceholder.summaly.curlCffiFallback = {
+			enabled: true,
+			projectDir: '',
+			uvPath: 'uv',
+			impersonate: 'chrome',
+			timeoutMs: 5000,
+			daemonUrl: 'http://<host>:8788',
+		};
+		expect(() => runConfigHealthchecks(cfgUrlPlaceholder)).toThrow(/daemonUrl が placeholder/);
+
+		const cfgSockPlaceholder = emptyConfig();
+		cfgSockPlaceholder.summaly.curlCffiFallback = {
+			enabled: true,
+			projectDir: '',
+			uvPath: 'uv',
+			impersonate: 'chrome',
+			timeoutMs: 5000,
+			socketPath: '/path/to/curl-cffi.sock',
+		};
+		expect(() => runConfigHealthchecks(cfgSockPlaceholder)).toThrow(/socketPath が placeholder/);
+	});
+
+	test('TCP および UDS の /health が 200 { ok: true } なら通過', async () => {
+		const tcpServer = http.createServer((req, res) => {
+			if (req.url === '/health') {
+				res.writeHead(200, { 'content-type': 'application/json' });
+				res.end(JSON.stringify({ ok: true }));
+				return;
+			}
+			res.writeHead(404).end();
+		});
+		servers.push(tcpServer);
+		const daemonUrl = await new Promise<string>((resolve) => {
+			tcpServer.listen(0, '127.0.0.1', () => {
+				const addr = tcpServer.address() as AddressInfo;
+				resolve(`http://127.0.0.1:${addr.port}`);
+			});
+		});
+
+		const cfgTcp = emptyConfig();
+		cfgTcp.summaly.curlCffiFallback = {
+			enabled: true,
+			projectDir: '',
+			uvPath: 'uv',
+			impersonate: 'chrome',
+			timeoutMs: 5000,
+			daemonUrl,
+		};
+		await expect(checkCurlCffiDaemonHealth(cfgTcp)).resolves.toBeUndefined();
+
+		const sockPath = join(sockDir, 'd.sock');
+		const unixServer = http.createServer((_req, res) => {
+			res.writeHead(200, { 'content-type': 'application/json' });
+			res.end(JSON.stringify({ ok: true }));
+		});
+		servers.push(unixServer);
+		await new Promise<void>((resolve) => unixServer.listen(sockPath, () => resolve()));
+
+		const cfgUnix = emptyConfig();
+		cfgUnix.summaly.curlCffiFallback = {
+			enabled: true,
+			projectDir: '',
+			uvPath: 'uv',
+			impersonate: 'chrome',
+			timeoutMs: 5000,
+			socketPath: sockPath,
+		};
+		await expect(checkCurlCffiDaemonHealth(cfgUnix)).resolves.toBeUndefined();
+	});
+
+	test('/health が 500 または { ok: false } の場合は失敗', async () => {
+		const badServer = http.createServer((_req, res) => {
+			res.writeHead(500, { 'content-type': 'application/json' });
+			res.end(JSON.stringify({ ok: false }));
+		});
+		servers.push(badServer);
+		const daemonUrl = await new Promise<string>((resolve) => {
+			badServer.listen(0, '127.0.0.1', () => {
+				const addr = badServer.address() as AddressInfo;
+				resolve(`http://127.0.0.1:${addr.port}`);
+			});
+		});
+		const cfg = emptyConfig();
+		cfg.summaly.curlCffiFallback = {
+			enabled: true,
+			projectDir: '',
+			uvPath: 'uv',
+			impersonate: 'chrome',
+			timeoutMs: 5000,
+			daemonUrl,
+		};
+		await expect(checkCurlCffiDaemonHealth(cfg)).rejects.toThrow(/ヘルスチェック/);
 	});
 });

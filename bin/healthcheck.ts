@@ -19,6 +19,7 @@
 import { statSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import got from 'got';
+import { buildDaemonEndpoint } from '../src/utils/curl-cffi-fetch.js';
 import type { ParsedConfig } from './config-loader.js';
 
 /** placeholder と判定する文字列パターン (`<your>` / `<...>` / `<anything>` 形式) */
@@ -71,6 +72,26 @@ function checkProxy(config: ParsedConfig): void {
 function checkCurlCffi(config: ParsedConfig): void {
 	const cfg = config.summaly.curlCffiFallback;
 	if (cfg === undefined || !cfg.enabled) return;
+
+	const hasDaemonUrl = cfg.daemonUrl !== undefined && cfg.daemonUrl !== '';
+	const hasSocketPath = cfg.socketPath !== undefined && cfg.socketPath !== '';
+	if (hasDaemonUrl && hasSocketPath) {
+		throw new Error('config: scraping.curl_cffi.daemonUrl と socketPath は排他指定です');
+	}
+	if (hasDaemonUrl && PLACEHOLDER_PATTERN.test(cfg.daemonUrl as string)) {
+		throw new Error(
+			`config: scraping.curl_cffi.daemonUrl が placeholder のままです: ${cfg.daemonUrl}\n`
+			+ `  対処: fetch-daemon の待ち受け URL (例: http://127.0.0.1:8788) を設定してください`,
+		);
+	}
+	if (hasSocketPath && ((cfg.socketPath as string).includes('/path/to/') || PLACEHOLDER_PATTERN.test(cfg.socketPath as string))) {
+		throw new Error(
+			`config: scraping.curl_cffi.socketPath が placeholder のままです: ${cfg.socketPath}\n`
+			+ `  対処: fetch-daemon の Unix ドメインソケットパス (例: /run/summaly/curl-cffi.sock) を設定してください`,
+		);
+	}
+	// デーモンモード時は起動時の uv spawn 検証をスキップし、checkCurlCffiDaemonHealth() で疎通確認する
+	if (hasDaemonUrl || hasSocketPath) return;
 
 	// placeholder 検出 (config.example.toml の `/path/to/...` を吸収)
 	if (cfg.projectDir.includes('/path/to/') || PLACEHOLDER_PATTERN.test(cfg.projectDir)) {
@@ -254,4 +275,42 @@ export async function checkProxyReachability(
 		`[summaly][proxy] /health が HTTP ${res.statusCode} を返しましたが起動を継続します: ${healthUrl}\n`
 		+ `${guidance}\n`,
 	);
+}
+
+/**
+ * `curl_cffi` デーモンモード有効時に `GET /health` で疎通確認する。
+ * 未起動や異常応答時は起動時 fail-fast で対処手順を案内する。
+ */
+export async function checkCurlCffiDaemonHealth(config: ParsedConfig): Promise<void> {
+	const cfg = config.summaly.curlCffiFallback;
+	if (cfg === undefined || !cfg.enabled) return;
+	const hasDaemon = (cfg.daemonUrl !== undefined && cfg.daemonUrl !== '')
+		|| (cfg.socketPath !== undefined && cfg.socketPath !== '');
+	if (!hasDaemon) return;
+
+	const endpoint = buildDaemonEndpoint(cfg, '/health');
+	try {
+		const res = await got.get(endpoint.url, {
+			enableUnixSockets: endpoint.enableUnixSockets,
+			timeout: { request: 5000 },
+			retry: { limit: 0 },
+			followRedirect: false,
+			throwHttpErrors: false,
+		});
+		if (res.statusCode !== 200) {
+			throw new Error(`HTTP ${res.statusCode}`);
+		}
+		const body = JSON.parse(res.body) as { ok?: unknown };
+		if (body.ok !== true) {
+			throw new Error(`unexpected /health payload: ${res.body.slice(0, 200)}`);
+		}
+	} catch (e) {
+		const target = cfg.socketPath ?? cfg.daemonUrl ?? '';
+		throw new Error(
+			`config: scraping.curl_cffi デーモンのヘルスチェック (/health) に失敗しました: ${target}\n`
+			+ `  詳細: ${e instanceof Error ? e.message : String(e)}\n`
+			+ `  対処: tools/curl-cffi-fetcher/ で \`uv run fetch-daemon\` が起動しているか、`
+			+ `daemonUrl / socketPath が正しいか確認してください`,
+		);
+	}
 }
