@@ -1,25 +1,27 @@
 const DIRECTIVE_RE = /^\s*(?:eslint(?:-disable(?:-next-line|-line)?|-enable|-env)?\b|@ts-(?:check|expect-error|ignore|nocheck)\b)/;
 const DOC_PATH_LINK_RE = /(?:docs\/(?:plans|knowhow)|\.claude\/Progresses)\/[^\s`'")\]}>]+/g;
+const URL_RE = /https?:\/\/\S+/g;
 const PHASE_REF_RE = /\bphase(\d+(?:\.\d+)?)\b/gi;
 const JSDOC_TAG_RE = /^@(?:param|returns?|example|deprecated|see|throws|internal|type|template|typedef|property)\b/;
 const CODE_FENCE_RE = /^```/;
 
 const WORKLOG_PATTERNS = [
-	/\b(?:W|S|C|M|H|L)-\d+\b/,
+	/(?<![A-Za-z0-9-])(?:W|S|C|M|H|L)-\d{1,2}(?![A-Za-z0-9-])/,
 	/\bPR\s*#\d+/i,
 	/\breview\s+feedback\b/i,
 	/\bfollowup\s*#\d+/i,
 	/(?:code[- ]?review|security\s+review|レビュー)(?:指摘|対応|フィードバック|\s+[A-Z]-\d+)/i,
 	/\bStep\s+\d+[a-z]?\s*(?:前半|後半|で(?:追加|修正|導入|変更|削除|配備|同梱|実装|統合|対応|移行|廃止|新設|撤廃|defer)|の(?:設計修正|判断|対応)|完了|時点)/i,
-	/\bphase\d+(?:\.\d+)?(?:\s+Step\s+\d+[a-z]?)?\s*(?:で(?:追加|修正|導入|変更|削除|新設|廃止|撤廃|移行|対応|実装|統合|組み込み|解決|切り出し|強化)|の(?:追加|修正|導入|変更|削除|変更点)|変更\s*[:：])/i,
+	/\bphase\d+(?:\.\d+)?(?:\s+Step\s+\d+[a-z]?)?\s*(?:で(?:追加|修正|導入|変更|削除|新設|廃止|撤廃|移行|対応|実装|統合|組み込み|解決|切り出し|強化)|の(?:追加|修正|導入|変更|削除|変更点)|変更(?:\*\*)?\s*[:：])/i,
 ];
 
 const HISTORY_NARRATIVE_PATTERNS = [
-	/以前は[^\n。]*?(?:だが|だったが|していた|だった|ため)/,
+	/以前は[^\n。]{0,200}?(?:だが|だったが|していた|だった|ため)/,
 	/旧(?:仕様|実装|設計|方式|コード|挙動|カスケード|フラグ)\s*[:：→]?/,
 	/廃止済/,
 	/(?:から|→)\s*新(?:仕様|実装|方式)/,
 	/\bphase\d+(?:\.\d+)?\s*以降(?:は)?(?:不要|廃止|未使用|撤廃)/i,
+	/\bphase\d+(?:\.\d+)?(?:\s+Step\s+\d+[a-z]?)?\s*変更(?:\*\*)?\s*[:：]/i,
 ];
 
 function isDirectiveComment(comment) {
@@ -33,6 +35,7 @@ function stripDocPathLinks(text) {
 /**
  * ソース内の全コメントを「ブロック単位」にまとめる。
  * - `/* ... *\/` / `/** ... *\/` は単独ブロック（JSDoc は `kind: 'jsdoc'`）
+ * - 同じ行の直前にコードトークンがある行末 `// ...` は単独グループとし、次行の `//` ブロックとは結合しない
  * - 連続行の `// ...` は間にコードトークンを挟まない（空白・改行のみ）ときだけ 1 ブロックへ結合する
  */
 function groupComments(sourceCode) {
@@ -54,6 +57,19 @@ function groupComments(sourceCode) {
 		}
 
 		if (comment.type === 'Line') {
+			const tokenBefore = sourceCode.getTokenBefore(comment, { includeComments: false });
+			const isTrailingInline =
+				tokenBefore != null && tokenBefore.loc.end.line === comment.loc.start.line;
+			if (isTrailingInline) {
+				flushLineGroup();
+				groups.push({
+					kind: 'line',
+					comments: [comment],
+					text: comment.value,
+					loc: { start: comment.loc.start, end: comment.loc.end },
+				});
+				continue;
+			}
 			if (currentLineGroup != null) {
 				const prev = currentLineGroup.comments[currentLineGroup.comments.length - 1];
 				const isNextLine = comment.loc.start.line === prev.loc.end.line + 1;
@@ -207,7 +223,7 @@ const noMultiplePhaseRefsRule = {
 		return {
 			Program() {
 				for (const group of groupComments(sourceCode)) {
-					const cleaned = stripDocPathLinks(group.text);
+					const cleaned = stripDocPathLinks(group.text).replace(URL_RE, '');
 					const refs = new Set();
 					PHASE_REF_RE.lastIndex = 0;
 					let match = PHASE_REF_RE.exec(cleaned);

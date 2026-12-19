@@ -35,6 +35,8 @@ ruleTester.run(
 			'// 詳細は docs/plans/phase14-domain-strategy-cache.md 参照',
 			'// R-18 判定',
 			'// UTF-8 デコード',
+			'// H-264 コーデックでエンコードする',
+			'// foo-W-1-bar 識別子',
 			'// Step 1: URL をパースしてホスト名を検証する',
 			'/* 詳細は docs/knowhow/embed-endpoint-design.md 参照 */',
 		],
@@ -82,6 +84,7 @@ ruleTester.run(
 		valid: [
 			'// 現在の仕様では 10 MiB を上限とする',
 			'/** @deprecated 後方互換のため型のみ残置 */',
+			`// 以前は${'あ'.repeat(5000)}である`,
 		],
 		invalid: [
 			{
@@ -104,6 +107,10 @@ ruleTester.run(
 				code: '// phase18 以降は不要\nconst a = 1;',
 				errors: [{ messageId: 'history' }],
 			},
+			{
+				code: '// **phase21 変更**: 旧→新\nconst a = 1;',
+				errors: [{ messageId: 'history' }],
+			},
 		],
 	},
 );
@@ -116,6 +123,8 @@ ruleTester.run(
 			'// phase 参照なし',
 			'// (phase14) 同一 phase の再掲 (phase14)',
 			'// 設計索引 (phase14)\n// 詳細は docs/plans/phase13.1-syosetu-embed.md 参照',
+			'// https://example.com/phase1/phase2',
+			'// (phase14) 参照 https://example.com/phase18/notes',
 			'// (phase14)\n\n// (phase18)\nconst a = 1;',
 		],
 		invalid: [
@@ -137,6 +146,7 @@ ruleTester.run(
 	{
 		valid: [
 			`${repeatLineComments(15)}\nconst a = 1;`,
+			`const a = 1; // x\n${repeatLineComments(15)}\nconst b = 2;`,
 			Array.from({ length: 20 }, (_, i) => `const x${i} = ${i}; // inline`).join('\n'),
 			[
 				'/**',
