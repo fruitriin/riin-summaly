@@ -254,6 +254,10 @@ describe('categorizeError (phase11.2)', () => {
 		expect(categorizeError()).toBe('unknown');
 	});
 
+	test('HedgeAbortedError はメッセージに aborted を含んでも timeout ではなく unknown', () => {
+		expect(categorizeError('aborted by hedge race winner', 'HedgeAbortedError')).toBe('unknown');
+	});
+
 	test('statusCode 優先: errorMessage より statusCode の方が信頼できる', () => {
 		// メッセージは 200 OK だが statusCode が 503 の場合 (ありえない組み合わせだが優先順位確認)
 		expect(categorizeError('something went wrong', 'StatusError', 503)).toBe('origin_error');

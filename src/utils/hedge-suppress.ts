@@ -46,6 +46,10 @@ export class HedgeSuppressCache {
 
 	/** 全経路失敗を記録して抑制を開始する。既存エントリは delete → set で挿入順を最新化 (LRU) */
 	register(host: string, ttlMs: number, all429: boolean, now: number = Date.now()): void {
+		if (Number.isNaN(ttlMs) || ttlMs <= 0) {
+			this.map.delete(host);
+			return;
+		}
 		this.map.delete(host);
 		this.map.set(host, { suppressedUntil: now + ttlMs, all429 });
 		while (this.map.size > this.maxEntries) {

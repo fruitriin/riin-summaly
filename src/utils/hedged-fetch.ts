@@ -58,7 +58,7 @@ export interface HedgedRaceResult<T> {
 	outcomes: Partial<Record<DomainStrategy, HedgedOutcome>>;
 }
 
-export type HedgedOutcome = 'valid' | 'invalid' | 'error' | 'gate_failed';
+export type HedgedOutcome = 'valid' | 'invalid' | 'error' | 'gate_failed' | 'aborted';
 
 /**
  * `fetchByStrategy` の関数シグネチャ。
@@ -145,10 +145,10 @@ export async function hedgedRace<T>(
 	// (勝者は既に resolve 済みだが、signal の abort listener が後追いで発火して
 	// 副作用を起こすケースを防ぐ)
 	let winnerStrategy: DomainStrategy | undefined;
-	// champion が threshold 前に失敗したときの error を outer scope に保持。
-	// inFlight には challengers のみが入るため、全 reject 時の cause 集計で
-	// champion error が漏れないように後で補填する。
+	// champion が threshold 前に失敗・invalid で決着したときの情報を outer scope に保持。
+	// inFlight には challengers のみが入るため、全滅時に cause や thin response が漏れないように補填する。
 	let championError: unknown;
+	let championInvalidResult: T | undefined;
 
 	const launchStrategy = (strategy: DomainStrategy): Promise<Settled<T>> => {
 		const ac = new AbortController();
@@ -156,10 +156,16 @@ export async function hedgedRace<T>(
 		return fetchByStrategy(strategy, ac.signal)
 			.then((result) => {
 				latencyMs[strategy] = Date.now() - startTime;
+				if (result == null && outcomes[strategy] == null) {
+					outcomes[strategy] = 'gate_failed';
+				}
 				return { strategy, result, error: undefined };
 			})
 			.catch((error) => {
 				latencyMs[strategy] = Date.now() - startTime;
+				if (outcomes[strategy] == null) {
+					outcomes[strategy] = ac.signal.aborted ? 'aborted' : 'error';
+				}
 				return { strategy, result: null, error };
 			});
 	};
@@ -169,13 +175,17 @@ export async function hedgedRace<T>(
 	try {
 		const championPromise = launchStrategy(config.champion);
 
-		// threshold タイマ — champion 単独勝負のための時間窓
-		const thresholdPromise = new Promise<'__threshold__'>((resolve) => {
-			thresholdHandle = setTimeout(() => resolve('__threshold__'), Math.max(0, config.thresholdMs));
-		});
-
-		// race champion vs threshold
-		const first = await Promise.race([championPromise, thresholdPromise]);
+		let first: Settled<T> | '__threshold__';
+		if (config.thresholdMs <= 0 && config.challengers.length > 0) {
+			// thresholdMs <= 0 のときはタイマを張らず即座に champion + challengers を同時起動
+			first = '__threshold__';
+		} else {
+			// threshold タイマ — champion 単独勝負のための時間窓
+			const thresholdPromise = new Promise<'__threshold__'>((resolve) => {
+				thresholdHandle = setTimeout(() => resolve('__threshold__'), Math.max(0, config.thresholdMs));
+			});
+			first = await Promise.race([championPromise, thresholdPromise]);
+		}
 
 		if (first !== '__threshold__') {
 			// champion が threshold 前に決着 (成功 or 失敗)
@@ -193,6 +203,7 @@ export async function hedgedRace<T>(
 					};
 				}
 				outcomes[config.champion] = 'invalid';
+				championInvalidResult = first.result;
 			} else {
 				outcomes[config.champion] = first.error != null ? 'error' : 'gate_failed';
 				if (first.error != null) {
@@ -227,7 +238,12 @@ export async function hedgedRace<T>(
 				if (settled.error != null) throw settled.error;
 				if (settled.result == null) throw new Error('gate_failed');
 				const valid = await classifyValidity(settled.result, isValidResponse);
-				if (!valid) throw new Error('invalid');
+				if (!valid) {
+					if (outcomes[settled.strategy] == null) {
+						outcomes[settled.strategy] = 'invalid';
+					}
+					throw new Error('invalid');
+				}
 				return settled;
 			}),
 		);
@@ -238,27 +254,22 @@ export async function hedgedRace<T>(
 			const validResult = await Promise.any(wrappers);
 			outcomes[validResult.strategy] = 'valid';
 			winnerStrategy = validResult.strategy;
-			// 残り inflight を abort
+			// 残り inflight を abort し、未決着だった経路を aborted として記録
 			for (const [s, ac] of aborters) {
-				if (s !== validResult.strategy) ac.abort();
-			}
-			// 他経路の outcome を非同期に拾って outcomes に反映 (caller の log 用、await はしない)
-			void Promise.allSettled(inFlight).then((settledList) => {
-				for (const r of settledList) {
-					if (r.status !== 'fulfilled') continue;
-					const s = r.value.strategy;
-					if (outcomes[s] != null) continue;
-					outcomes[s] = r.value.error != null
-						? 'error'
-						: (r.value.result == null ? 'gate_failed' : 'invalid');
+				if (s !== validResult.strategy) {
+					if (outcomes[s] == null) {
+						outcomes[s] = 'aborted';
+					}
+					ac.abort();
 				}
-			});
+			}
+			// 返却時点の確定済み outcomes / latencyMs をスナップショットで返す（返却後の非同期 mutate によるログ競合を防ぐ）
 			return {
 				response: validResult.result as T,
 				winnerStrategy: validResult.strategy,
 				hedgeFired: fired,
-				latencyMs,
-				outcomes,
+				latencyMs: { ...latencyMs },
+				outcomes: { ...outcomes },
 			};
 		} catch {
 			// Promise.any が AggregateError で reject = 全経路が error / gate_failed / invalid
@@ -283,6 +294,18 @@ export async function hedgedRace<T>(
 				return {
 					response: winner.result as T,
 					winnerStrategy: winner.strategy,
+					hedgeFired: fired,
+					latencyMs,
+					outcomes,
+				};
+			}
+
+			// challengers がすべて error / gate_failed でも champion が thin response を返していればそれを採用
+			if (championInvalidResult !== undefined) {
+				winnerStrategy = config.champion;
+				return {
+					response: championInvalidResult,
+					winnerStrategy: config.champion,
 					hedgeFired: fired,
 					latencyMs,
 					outcomes,

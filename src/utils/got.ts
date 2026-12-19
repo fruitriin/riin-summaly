@@ -93,11 +93,38 @@ function isExternalAgentSet(): boolean {
 }
 
 /**
+ * `viaCurlCffi` 等で既に UTF-8 文字列へデコード済みであることを示す内部シンボル。
+ * `scpaping()` が二重のエンコーディング検出・変換をスキップするために使う。
+ */
+export const PREDECODED_UTF8 = Symbol('predecodedUtf8');
+
+/**
  * `setAgent` で外部 agent が設定されていればそれを返し、無ければ keep-alive デフォルト agent を返す。
  */
-function getEffectiveAgent(): Got.Agents {
+export function getEffectiveAgent(): Got.Agents {
 	if (isExternalAgentSet()) return agent;
 	return { http: defaultHttpAgent, https: defaultHttpsAgent };
+}
+
+/**
+ * レスポンスの接続先 IP が public unicast かを検証する。
+ * `SUMMALY_ALLOW_PRIVATE_IP=true` または外部 agent 設定時はバイパスする。
+ */
+export function assertPublicIpResponse(remoteIp: string | undefined): void {
+	const allowPrivateIp = process.env.SUMMALY_ALLOW_PRIVATE_IP === 'true' || isExternalAgentSet();
+	if (allowPrivateIp || remoteIp == null) return;
+	let ip: IPv4 | IPv6;
+	try {
+		ip = ipaddr.parse(remoteIp);
+	} catch {
+		throw new StatusError(`Invalid IP ${remoteIp}`, 500, 'Invalid IP');
+	}
+	if (ip.kind() === 'ipv6' && (ip as IPv6).isIPv4MappedAddress()) {
+		ip = (ip as IPv6).toIPv4Address();
+	}
+	if (ip.range() !== 'unicast') {
+		throw new StatusError(`Private IP rejected ${remoteIp}`, 400, 'Private IP Rejected');
+	}
 }
 
 export type GotOptions = {
@@ -433,8 +460,17 @@ export async function scpaping(
 		};
 	}
 
-	const encoding = detectEncoding(response.rawBody);
-	const body = toUtf8(response.rawBody, encoding);
+	let body: string;
+	if ((response as unknown as Record<symbol, unknown>)[PREDECODED_UTF8] === true) {
+		// curl_cffi 経路は CLI 側で既に UTF-8 デコード済みのため二重検出・二重変換をスキップ
+		body = response.body;
+	} else {
+		const contentType = typeof response.headers['content-type'] === 'string'
+			? response.headers['content-type']
+			: undefined;
+		const encoding = detectEncoding(response.rawBody, contentType);
+		body = toUtf8(response.rawBody, encoding);
+	}
 	const $ = cheerio.load(body);
 
 	return {
@@ -475,25 +511,39 @@ async function parsePdfTitle(rawBody: Uint8Array): Promise<{ title?: string }> {
 	}
 }
 
-export async function get(url: string) {
+export async function get(
+	url: string,
+	opts?: Pick<GeneralScrapingOptions, 'userAgent' | 'pinnedUserAgent' | 'responseTimeout' | 'operationTimeout'>,
+) {
+	const ua = opts?.pinnedUserAgent || opts?.userAgent;
 	const res = await getResponse({
 		url,
 		method: 'GET',
 		headers: {
 			'accept': '*/*',
+			...(ua ? { 'user-agent': ua } : {}),
 		},
+		responseTimeout: opts?.responseTimeout,
+		operationTimeout: opts?.operationTimeout,
 	});
 
 	return res.body;
 }
 
-export async function head(url: string) {
+export async function head(
+	url: string,
+	opts?: Pick<GeneralScrapingOptions, 'userAgent' | 'pinnedUserAgent' | 'responseTimeout' | 'operationTimeout'>,
+) {
+	const ua = opts?.pinnedUserAgent || opts?.userAgent;
 	return await getResponse({
 		url,
 		method: 'HEAD',
 		headers: {
 			'accept': '*/*',
+			...(ua ? { 'user-agent': ua } : {}),
 		},
+		responseTimeout: opts?.responseTimeout,
+		operationTimeout: opts?.operationTimeout,
 	});
 }
 
@@ -528,64 +578,54 @@ export async function getJson(
 }
 
 export async function getResponse(args: GotOptions, externalSignal?: AbortSignal) {
+	if (externalSignal?.aborted) {
+		throw new HedgeAbortedError();
+	}
+
 	const timeout = args.responseTimeout ?? DEFAULT_RESPONSE_TIMEOUT;
 	const operationTimeout = args.operationTimeout ?? DEFAULT_OPERATION_TIMEOUT;
 
 	const abort = new AbortController();
-	// 外部 signal (hedged race の勝者確定後 cancellation 等) を内部 controller にリンク。
-	// abort listener は once: true で leak しない。HedgeAbortedError 専用名で categorizeError 誤分類を防ぐ。
+	let onExternalAbort: (() => void) | undefined;
 	if (externalSignal != null) {
-		if (externalSignal.aborted) {
-			abort.abort(new HedgeAbortedError().message);
-		} else {
-			externalSignal.addEventListener('abort', () => {
-				abort.abort(new HedgeAbortedError().message);
-			}, { once: true });
+		onExternalAbort = () => {
+			abort.abort(new HedgeAbortedError());
+		};
+		externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+	}
+
+	let res: Got.Response<string>;
+	try {
+		const req = got<string>(args.url, {
+			method: args.method,
+			headers: args.headers,
+			body: args.body,
+			timeout: {
+				lookup: timeout,
+				connect: timeout,
+				secureConnect: timeout,
+				socket: timeout,	// read timeout
+				response: timeout,
+				send: timeout,
+				request: operationTimeout,	// whole operation timeout
+			},
+			followRedirect: args.followRedirects,
+			agent: getEffectiveAgent(),
+			http2: false,
+			retry: {
+				limit: 0,
+			},
+			signal: abort.signal,
+		});
+
+		res = await receiveResponse({ req, opts: args, abort });
+	} finally {
+		if (externalSignal != null && onExternalAbort != null) {
+			externalSignal.removeEventListener('abort', onExternalAbort);
 		}
 	}
 
-	const req = got<string>(args.url, {
-		method: args.method,
-		headers: args.headers,
-		body: args.body,
-		timeout: {
-			lookup: timeout,
-			connect: timeout,
-			secureConnect: timeout,
-			socket: timeout,	// read timeout
-			response: timeout,
-			send: timeout,
-			request: operationTimeout,	// whole operation timeout
-		},
-		followRedirect: args.followRedirects,
-		agent: getEffectiveAgent(),
-		http2: false,
-		retry: {
-			limit: 0,
-		},
-		signal: abort.signal,
-	});
-
-	const res = await receiveResponse({ req, opts: args, abort });
-
-	// SUMMALY_ALLOW_PRIVATE_IPはテスト用
-	// TODO: Try moving this to receiveResponse- ATM `got` doesn't provide a means
-	// to check the IP/response header data while streaming the response...
-	const allowPrivateIp = process.env.SUMMALY_ALLOW_PRIVATE_IP === 'true' || isExternalAgentSet();
-	if (!allowPrivateIp && res.ip != null) {
-		let ip: IPv4 | IPv6;
-		try {
-			ip = ipaddr.parse(res.ip);
-		} catch {
-			throw new StatusError(`Invalid IP ${res.ip}`, 500, 'Invalid IP');
-		}
-		if (ip.kind() === 'ipv6' && (ip as IPv6).isIPv4MappedAddress()) {
-			ip = (ip as IPv6).toIPv4Address();
-		}
-		if (ip.range() !== 'unicast') {
-			throw new StatusError(`Private IP rejected ${res.ip}`, 400, 'Private IP Rejected');
-		}
-	}
+	assertPublicIpResponse(res.ip);
 
 	// Check html
 	const contentType = res.headers['content-type'];
@@ -664,8 +704,13 @@ async function receiveResponse<T>(args: {
 	// 応答取得 with ステータスコードエラーの整形
 	const res = await req.catch(e => {
 		const abortReason = args.abort.signal.reason;
-		if (args.abort.signal.aborted && typeof abortReason === 'string' && abortReason.length > 0) {
-			throw new Error(abortReason);
+		if (args.abort.signal.aborted) {
+			if (abortReason instanceof Error) {
+				throw abortReason;
+			}
+			if (typeof abortReason === 'string' && abortReason.length > 0) {
+				throw new Error(abortReason);
+			}
 		}
 
 		if (e instanceof Got.HTTPError) {

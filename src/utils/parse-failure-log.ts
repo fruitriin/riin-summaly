@@ -160,6 +160,11 @@ export function categorizeError(
 	errorName?: string,
 	statusCode?: number,
 ): SummalyErrorCategory {
+	// hedged race の勝者確定後キャンセルは真の timeout ではないため、メッセージ内の "aborted" より先に除外
+	if (errorName === 'HedgeAbortedError') {
+		return 'unknown';
+	}
+
 	// 1. メッセージ内の高シグナルパターン（StatusError の statusCode より優先）
 	//    `Private IP rejected` / `Invalid IP` は内部で `StatusError(_, 400/500)` として投げられるので、
 	//    statusCode を先に見ると `bot_blocked` / `origin_error` と誤判定してしまう。意味重視で先にメッセージ判定する。

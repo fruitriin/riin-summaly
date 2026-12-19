@@ -62,6 +62,18 @@ describe('HedgeSuppressCache (unit)', () => {
 	test('デフォルト TTL 定数は 1 時間', () => {
 		expect(DEFAULT_HEDGE_SUPPRESS_TTL_MS).toBe(3_600_000);
 	});
+
+	test('ttlMs <= 0 や NaN は抑制登録せず、Infinity は無期限抑制として扱う', () => {
+		const cache = new HedgeSuppressCache();
+		const t0 = 1_000_000;
+		cache.register('zero.example', 0, false, t0);
+		cache.register('neg.example', -100, false, t0);
+		cache.register('nan.example', Number.NaN, false, t0);
+		expect(cache.size).toBe(0);
+
+		cache.register('inf.example', Number.POSITIVE_INFINITY, false, t0);
+		expect(cache.isSuppressed('inf.example', t0 + 1e12)).toBe(true);
+	});
 });
 
 describe('hedge 抑制の scpaping 統合', () => {

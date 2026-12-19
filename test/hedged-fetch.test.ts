@@ -285,6 +285,75 @@ describe('hedgedRace', () => {
 		expect(result.winnerStrategy).toBe('fallback_ua');
 	});
 
+	test('thresholdMs === 0 で champion と challengers を即時並列発火する', async () => {
+		const started: DomainStrategy[] = [];
+		const fetchFn: FetchStrategyFn<string> = async (strategy, signal) => {
+			started.push(strategy);
+			return makeFetchByStrategy({
+				default: { delayMs: 200, result: 'data:default', abortable: true },
+				proxy: { delayMs: 50, result: 'data:proxy', abortable: true },
+			})(strategy, signal);
+		};
+
+		const racePromise = hedgedRace(
+			{ champion: 'default', challengers: ['proxy'], thresholdMs: 0 },
+			fetchFn,
+			isValid,
+		);
+		await vi.advanceTimersByTimeAsync(100);
+		const result = await racePromise;
+
+		expect(started).toEqual(['default', 'proxy']);
+		expect(result.hedgeFired).toBe(true);
+		expect(result.winnerStrategy).toBe('proxy');
+	});
+
+	test('champion が thin/invalid で全 challenger が失敗したとき champion の結果をフォールバック返却する', async () => {
+		const fetchFn = makeFetchByStrategy({
+			default: { delayMs: 50, result: 'thin:champion-html' },
+			fallback_ua: { delayMs: 80, result: null, throwOn: true },
+			proxy: { delayMs: 90, result: null, throwOn: true },
+		});
+
+		const racePromise = hedgedRace(
+			{ champion: 'default', challengers: ['fallback_ua', 'proxy'], thresholdMs: 5000 },
+			fetchFn,
+			isValid,
+		);
+		await vi.advanceTimersByTimeAsync(200);
+		const result = await racePromise;
+
+		expect(result.hedgeFired).toBe(true);
+		expect(result.winnerStrategy).toBe('default');
+		expect(result.response).toBe('thin:champion-html');
+		expect(result.outcomes.default).toBe('invalid');
+		expect(result.outcomes.fallback_ua).toBe('error');
+		expect(result.outcomes.proxy).toBe('error');
+	});
+
+	test('勝者確定時のスナップショットに、先行して失敗した敗者 (error / gate_failed) と中断された経路 (aborted) の outcomes がすべて残る', async () => {
+		const fetchFn = makeFetchByStrategy({
+			default: { delayMs: 2000, result: 'data:slow', abortable: true },
+			proxy: { delayMs: 0, result: null }, // gate_failed
+			curl_cffi: { delayMs: 50, result: null, throwOn: true }, // error
+			fallback_ua: { delayMs: 120, result: 'data:winner', abortable: true }, // winner
+		});
+
+		const racePromise = hedgedRace(
+			{ champion: 'default', challengers: ['fallback_ua', 'proxy', 'curl_cffi'], thresholdMs: 0 },
+			fetchFn,
+			isValid,
+		);
+		await vi.advanceTimersByTimeAsync(200);
+		const result = await racePromise;
+
+		expect(result.winnerStrategy).toBe('fallback_ua');
+		expect(result.outcomes.fallback_ua).toBe('valid');
+		expect(result.outcomes.proxy).toBe('gate_failed');
+		expect(result.outcomes.curl_cffi).toBe('error');
+		expect(result.outcomes.default).toBe('aborted');
+	});
+
 	test('ALL_STRATEGIES export が DomainStrategy 全部を網羅', () => {
 		expect(ALL_STRATEGIES).toEqual(['default', 'fallback_ua', 'proxy', 'curl_cffi']);
 	});

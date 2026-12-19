@@ -9,6 +9,10 @@ export class StatusError extends Error {
 		this.name = 'StatusError';
 		this.statusCode = statusCode;
 		this.statusMessage = statusMessage;
-		this.isPermanentError = typeof this.statusCode === 'number' && this.statusCode >= 400 && this.statusCode < 500;
+		this.isPermanentError = typeof this.statusCode === 'number'
+			&& this.statusCode >= 400
+			&& this.statusCode < 500
+			&& this.statusCode !== 408
+			&& this.statusCode !== 429;
 	}
 }
