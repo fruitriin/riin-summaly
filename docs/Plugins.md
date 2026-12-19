@@ -27,6 +27,11 @@ summaly のプラグインシステムと、組み込みプラグインの仕様
   - [dmm (FANZA)](#dmm-fanza)
   - [google-drive](#google-drive)
   - [shazam](#shazam)
+  - [vimeo](#vimeo)
+  - [soundcloud](#soundcloud)
+  - [speakerdeck](#speakerdeck)
+  - [reddit](#reddit)
+  - [flickr](#flickr)
   - [syosetu (小説家になろう)](#syosetu-小説家になろう)
   - [kakuyomu (カクヨム)](#kakuyomu-カクヨム)
   - [nitori (ニトリネット)](#nitori-ニトリネット--default-disable-fail-mode-j)
@@ -322,6 +327,20 @@ interface SummalyPlugin {
 | Google フォト非対応 | `photos.google.com` は `X-Frame-Options: SAMEORIGIN` を返すため第三者サイト (Misskey) の iframe には**構造的に**表示できない (実機確認 2026-06-01)。本プラグインは Drive のみを扱う。将来 Playwright モード (phase15.1) 導入後に「`og:image` カバー画像を thumbnail に出す card 表示のみ (player なし)」で再検討する余地あり |
 | 運用要件 | 両 config example の `[plugins].allowed` に `"google-drive"` (アクティブ形式、NSFW ではない)。`[embed].enabled = true` + `publicUrl` 設定時は `renderEmbed` 経由の CSS scale ラッパーで描画され、未設定時は Drive `/preview` 直リンクへフォールバックする |
 
+### vimeo / soundcloud / speakerdeck / reddit / flickr
+
+実装: [src/plugins/vimeo.ts](../src/plugins/vimeo.ts) / [src/plugins/soundcloud.ts](../src/plugins/soundcloud.ts) / [src/plugins/speakerdeck.ts](../src/plugins/speakerdeck.ts) / [src/plugins/reddit.ts](../src/plugins/reddit.ts) / [src/plugins/flickr.ts](../src/plugins/flickr.ts)（共通ファクトリ `createOEmbedPlugin`）
+
+| プラグイン | マッチ | 取得元 oEmbed エンドポイント | player / 備考 |
+|:--|:--|:--|:--|
+| `vimeo` | `(www.)?vimeo.com/<id>`（`channels` / `groups` / `album` / `manage/videos` 含む） | `https://vimeo.com/api/oembed.json` | `type: video`、`allowedIframeHosts: ['player.vimeo.com']` |
+| `soundcloud` | `(www\|m.)?soundcloud.com/<user>/<track>`（予約・一覧パス除外） | `https://soundcloud.com/oembed?format=json` | `type: rich`、`allowedIframeHosts: ['w.soundcloud.com']`、`width: "100%"` は `null`（固定高さ） |
+| `speakerdeck` | `(www.)?speakerdeck.com/<user>/<deck>`（予約・一覧パス除外） | `https://speakerdeck.com/oembed.json` | `type: rich`、`allowedIframeHosts: ['speakerdeck.com']` |
+| `reddit` | `(www\|old.)?reddit.com/r/<sub>/comments/<id>` | `https://www.reddit.com/oembed` | `allowPlayer: false`（`blockquote` 型のためカード専用、`author_name` を `description` へ） |
+| `flickr` | `(www.)?flickr.com/photos/<user>/<id>` | `https://www.flickr.com/services/oembed/?format=json` | `allowPlayer: false`（`type: photo` のカード専用、高解像度 `url` を `thumbnail` へ） |
+
+いずれも `skipRedirectResolution = true` を宣言し、HTML 本体の取得を省略して 1 リクエストで処理します。`allowedIframeHosts` に一致しない iframe `src` は安全のため `null` として拒否します。
+
 ### shazam
 
 実装: [src/plugins/shazam.ts](../src/plugins/shazam.ts)
@@ -483,7 +502,7 @@ const myPlugin: SummalyPlugin = {
 | `BROWSER_UA` / `FACEBOOK_BOT_UA` / `TWITTER_BOT_UA` | [src/utils/user-agents.ts](../src/utils/user-agents.ts) | サイト固有プラグインで固定 UA を指定する定数群 |
 | `KNOWN_SHORT_HOSTS` | [src/utils/short-urls.ts](../src/utils/short-urls.ts) | Fastify モード（`followRedirects: false`）でも `resolveRedirect()` で HEAD/GET 解決する公式短縮 URL ホストの Set |
 | `PLAYER_ALLOW_OEMBED` | [src/utils/player-allow.ts](../src/utils/player-allow.ts) | oEmbed 系プラグインで共通利用する iframe `allow` の readonly safelist |
-| `buildSummaryFromOEmbedResponse` | [src/utils/oembed-plugin.ts](../src/utils/oembed-plugin.ts) | YouTube / Spotify 等 oEmbed レスポンスからの共通 Summary 構築ヘルパ |
+| `buildSummaryFromOEmbedResponse` / `createOEmbedPlugin` | [src/utils/oembed-plugin.ts](../src/utils/oembed-plugin.ts) | oEmbed レスポンスからの共通 Summary 構築ヘルパ（`allowPlayer: false`・`allowedIframeHosts` 対応）と宣言型プラグインファクトリ |
 | `composeEmbedPlayerUrl` | [src/utils/embed-player-url.ts](../src/utils/embed-player-url.ts) | `/embed?url=...` の player URL を組み立てる共通ヘルパ |
 | `applyNsfwCardSuppression` / `buildNsfwEmbedResult` | [src/utils/nsfw-card-suppress.ts](../src/utils/nsfw-card-suppress.ts) / [src/utils/nsfw-embed-html.ts](../src/utils/nsfw-embed-html.ts) | NSFW プラグイン共通の card 抑制 + embed フル表示ヘルパ |
 | `renderScaledIframeEmbed` | [src/utils/scaled-iframe-embed.ts](../src/utils/scaled-iframe-embed.ts) | 外部 iframe プレイヤーを CSS scale 縮小ラップする `/embed` HTML 生成 |

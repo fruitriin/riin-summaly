@@ -165,6 +165,11 @@ riin-summaly の独自軸として、URL 取得を **4 種類の経路** に整�
 | `nitori` ※ | `(www.)?nitori-net.jp/ec/product/<sku>/` | 公式 API + curl_cffi | 商品詳細を SAP Commerce OCC API (`/occ/v2/nitorinet/nitori/products/<sku>`) を curl_cffi (Chrome JA3 偽装) で直叩き。**※ datacenter IP 全般 block (fail mode J) のため Vultr 等の VPS からは救援不可**、家庭用 IP / library 直接利用者のみ動作。`[plugins].allowed` 既定でコメントアウト (phase15.4) |
 | `dmm` ※ | `dmm.co.jp` 全サブドメイン (`/age_check` 除く) | SNS Bot UA | DMM / FANZA は全サブドメインで年齢認証ゲートが `Vary: User-Agent` で挟まる。`facebookexternalhit/1.1` UA は allowlist されゲート素通しで OGP を返すため UA を固定して取得。`skipRedirectResolution = true` で HEAD probe による gate 書き換えを回避、`sensitive: true` 固定。**card は title 「【サイト名】ページ名」 / description 「【R-18】 内容を伏せています」 / thumbnail null で NSFW 抑制、embed iframe (`renderEmbed`) で作品サムネ・あらすじをフル表示** (phase15.3 → phase15.5)。NSFW 慣例で `[plugins].allowed` 既定でコメントアウト |
 | `google-drive` | `drive.google.com/file/d/<id>/...` | URL 直接組み立て + thumbnail/OGP | 共有ファイルの動画 / PDF / 画像 / Docs をインライン表示。**embed 有効時は Drive `/preview` iframe を CSS `cqi` scale で縮小ラップ** (内部 900px 描画 → カード幅に追従縮小、JS なし) して**スマホ幅でもコントロールが崩れない**ようにする、embed 無効時は `/preview` iframe 直。公開 thumbnail の pixel 寸法から **実アスペクト比を判定** (縦動画は縦長)、`/view` OGP から file 名を title 補完。`skipRedirectResolution = true`。**Google フォト (`photos.google.com`) は `X-Frame-Options: SAMEORIGIN` で iframe 不可のため非対応** (phase19.1) |
+| `vimeo` | `(www.)?vimeo.com/<id>` 等 | 公式 API | oEmbed API 直叩きで動画 player (`player.vimeo.com` 許可限定) とサムネイルを 1 リクエスト取得 |
+| `soundcloud` | `(www\|m.)?soundcloud.com/<user>/<track>` | 公式 API | oEmbed API 直叩きでプレーヤー (`w.soundcloud.com` 許可限定、100% 幅固定高さ) とアートワークを取得 |
+| `speakerdeck` | `(www.)?speakerdeck.com/<user>/<deck>` | 公式 API | oEmbed API 直叩きでスライドプレーヤー (`speakerdeck.com` 許可限定) を取得 |
+| `reddit` | `(www\|old.)?reddit.com/r/<sub>/comments/<id>` | 公式 API | oEmbed API 直叩きでカード情報のみ取得（`blockquote` 型のため player なし。本番 IP 確認待ち） |
+| `flickr` | `(www.)?flickr.com/photos/<user>/<id>` | 公式 API | oEmbed API 直叩きで写真カード情報（高解像度 `url` を thumbnail に採用、player なし）を取得 |
 
 各プラグインの詳細仕様、カスタムプラグインの書き方、共通ユーティリティは **[docs/Plugins.md](docs/Plugins.md)** にあります。
 

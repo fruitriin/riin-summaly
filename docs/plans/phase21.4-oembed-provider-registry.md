@@ -52,6 +52,19 @@ export interface OEmbedProviderSpec {
   1. **現行の汎用パス (`general()` + `<link type="application/json+oembed">` 自動検出)** での取得可否・`player` 生成有無・所要時間
   2. **公式 oEmbed エンドポイント直叩き** での認証不要性・安定応答・返却 JSON 構造・所要時間
 
+#### Step 1 実測結果（2026-12-20、家庭用回線・`SummalyBot/5.3.0` UA）
+
+| プロバイダ | 代表 URL | 汎用パス相当 (HTML) | oEmbed 直叩き | 判定・理由 |
+|:--|:--|:--|:--|:--|
+| Vimeo | `https://vimeo.com/76979871` | 200 / 418ms / 13.4KB（`<link oembed>` なし・`twitter:player` あり） | `vimeo.com/api/oembed.json` 200 / **27ms**（認証不要・`video`・`version: "1.0"`・`iframe src=https://player.vimeo.com/...`） | **採用**（約 15 倍短縮＋1 リクエスト化） |
+| SoundCloud | `https://soundcloud.com/forss/flickermood` | 200 / 591ms / 97.2KB（`<link oembed>` なし・`twitter:player` あり） | `soundcloud.com/oembed?format=json` 200 / **253ms**（認証不要・`rich`・`version: 1`・`width: "100%"`・`iframe src=https://w.soundcloud.com/player/...`、`m.soundcloud.com` も 200） | **採用**（約 2.3 倍短縮＋97KB HTML 回避） |
+| SpeakerDeck | `https://speakerdeck.com/marcoroth/sf-ruby-2026` | 200 / 557ms / 214KB（`<link oembed>` ありだが `version: 1` 数値＋`html` 末尾 `\n` で `getOEmbedPlayer` に弾かれ `player: null`、計約 740ms） | `speakerdeck.com/oembed.json` 200 / **182ms**（認証不要・`rich`・`iframe src=https://speakerdeck.com/player/...`、`thumbnail_url` なし） | **採用**（約 4 倍短縮＋214KB HTML 回避＋汎用パスで欠落するスライドプレーヤー救済） |
+| Reddit | `https://www.reddit.com/r/announcements/comments/93qnm5/we_had_a_security_incident_heres_what_you_need_to/` | 200 / 56ms / 8.5KB（`title: "Reddit"` のみ・OGP ゼロの JS スタブ） | `www.reddit.com/oembed` 200 / 669ms（認証不要・`rich`・`title` + `author_name`・`blockquote` 型、`old.reddit.com` / `reddit.com` も 200） | **採用（`allowPlayer: false` カード専用・本番 IP での確認が必要）**（HTML が OGP ゼロの JS スタブのため救済価値が高い。DC IP での oEmbed 通行可否は本番 IP での確認が必要） |
+| Flickr | `https://www.flickr.com/photos/bees/2362225867/` | 200 / 479ms / 496.7KB（`<link oembed>` を再取得して `type: "photo"` で破棄、計約 656ms） | `www.flickr.com/services/oembed/?format=json` 200 / **177ms**（認証不要・`photo`・`title` + `author_name` + 高解像度 `url` 1024×768 / `thumbnail_url` 150×150） | **採用（`allowPlayer: false` カード専用）**（約 3.7 倍短縮＋約 500KB HTML と無駄な 2 段目取得を回避） |
+| TikTok | `https://www.tiktok.com/@scout2015/video/6718335390845095173` | 200 / 558ms / 466KB（OGP なし） | `www.tiktok.com/oembed` 200 / 112ms（`video`・`autoplay=1` 強制 iframe だが `title` / `author_name` / `thumbnail_url` が全欠落） | **不採用**（タイトル・作者・サムネイルが欠落しカード品質が不十分） |
+
+> 補足: 個別プラグイン（`vimeo` / `soundcloud` / `speakerdeck` / `reddit` / `flickr`）として薄く定義し、共通ファクトリ `createOEmbedPlugin(spec)` で実装する。全 5 社の固定 favicon URL (`/favicon.ico`) は HEAD 200 を確認済み。
+
 ### Step 2: `createOEmbedPlugin(spec)` ファクトリと `oembed-plugin.ts` 拡張 (S〜M)
 - [ ] `src/utils/oembed-plugin.ts` に `allowedIframeHosts` 検証と `allowPlayer: false`（カード専用）モードを追加
 - [ ] `createOEmbedPlugin(spec)` を実装し、必要なら `youtube.ts` も同ファクトリへ寄せる（既存 export `buildSummaryFromOEmbed` は互換維持）
