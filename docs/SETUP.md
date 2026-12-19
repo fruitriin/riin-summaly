@@ -101,6 +101,8 @@ Fastify モード固有のオプション
 | **cacheErrorMaxAge** | `[summaly.cache] errorMaxAge` | *number* | エラーレスポンスの `Cache-Control` | `3600` (1 時間) |
 | **inMemoryCache** | `[summaly.cache] inMemory` | *boolean* | プロセス内 LRU キャッシュを有効化 | `false`（`config.example.toml` でもコメントアウトの `false`。本番サーバでは `true` 推奨） |
 | **inMemoryCacheMaxEntries** | `[summaly.cache] inMemoryMaxEntries` | *number* | LRU の最大エントリ数 | `1000` |
+| **sqliteCachePath** | `[summaly.cache] sqlitePath` | *string* | `node:sqlite` による永続 L2 キャッシュのファイルパス（オプトイン、Node.js 22.5+）。`inMemory = true` 併用推奨 | `undefined`（無効） |
+| **sqliteCacheMaxEntries** | `[summaly.cache] sqliteMaxEntries` | *number* | SQLite 永続キャッシュの最大エントリ数 | `50000` |
 | **inFlightDedup** | `[summaly.cache] inFlightDedup` | *boolean* | 同一 URL の並列リクエストを 1 本化（thundering herd 緩和） | `true` |
 | **useRange** | `[summaly] useRange` | *boolean* | `Range: bytes=0-N-1` で先頭領域だけ取得（帯域節約） | `true` |
 | **allowedPlugins** | `[plugins] allowed` | *string[]* | 利用許可するプラグイン名の配列 | `undefined` (全有効) |
@@ -113,12 +115,13 @@ Fastify モード固有のオプション
 キャッシュ戦略
 ----------------------------------------------------------------
 
-summaly のキャッシュ・流量制御は **4 段重ね** で考えるのが運用の基本:
+summaly のキャッシュ・流量制御は **5 段重ね** で考えるのが運用の基本:
 
 1. **`Cache-Control` ヘッダ（自動）** — 全レスポンスに `public, max-age=<cacheMaxAge>` が付く。前段の nginx `proxy_cache` / Cloudflare 等が尊重して再リクエストを減らす
 2. **in-flight dedup（`inFlightDedup: true` がデフォルト）** — 同一 URL に並列で来たリクエストを先頭リクエストの結果に集約し、origin への同時アクセスを 1 本化する（thundering herd 緩和）
 3. **インメモリ LRU キャッシュ（`inMemoryCache: true` でオプトイン）** — `Cache-Control` を解釈しない HTTP クライアント（Misskey の Got / node-fetch 等）でも summaly サーバ単独で重複アクセスを抑える
-4. **前段プロキシ / CDN（運用者が用意）** — nginx の `proxy_cache_path` + `proxy_cache_valid` で `Cache-Control` を尊重した永続キャッシュ
+4. **SQLite 永続 L2 キャッシュ（`sqlitePath` 指定でオプトイン）** — Node.js 22.5+ 標準の `node:sqlite` を使い、再起動後もキャッシュを維持する（追加 npm 依存なし）
+5. **前段プロキシ / CDN（運用者が用意）** — nginx の `proxy_cache_path` + `proxy_cache_valid` で `Cache-Control` を尊重した永続キャッシュ
 
 ### `Cache-Control`
 
@@ -153,7 +156,24 @@ summaly のキャッシュ・流量制御は **4 段重ね** で考えるのが�
 #### 注意点
 
 - **5xx エラーもキャッシュされる**: 上流が一時障害から復旧しても `cacheErrorMaxAge` までエラーが返り続けます。プロセス再起動するか `cacheErrorMaxAge` を短く設定して緩和
-- **プロセス再起動でキャッシュは消えます**。永続キャッシュは別実装（要望次第で Redis 等を将来検討）
+- **プロセス再起動でメモリ上のキャッシュは消えます**。再起動後も維持したい場合は後述の `[summaly.cache].sqlitePath`（SQLite 永続 L2 キャッシュ）を有効化してください
+
+### SQLite 永続キャッシュ（L2、オプトイン）
+
+```toml
+[summaly.cache]
+inMemory = true
+sqlitePath = "/var/cache/summaly/cache.sqlite"
+sqliteMaxEntries = 50000
+```
+
+Node.js 22.5+ 標準の `node:sqlite` (`DatabaseSync`) を使った軽量なディスク永続キャッシュ（追加 npm 依存ゼロ）です。`sqlitePath` 未設定時は `node:sqlite` を動的 import すらせず、ファイルも一切作成しません。
+
+- **2 層構成（併用推奨）**: 読み取りは `L1 (inMemory LRU) → in-flight dedup → L2 (SQLite) → origin` の順で、L1 HIT 時は SQLite に一切触りません。L2 HIT 時は残り TTL で L1 へ書き戻し、`X-Cache: HIT` を返します。`inMemory = false` で `sqlitePath` 単独動作も可能ですが、毎リクエストの同期 SQLite 読み出しを避けるため `inMemory = true` 併用を推奨します
+- **キー・TTL・プライバシー**: L1 と同じ `buildCacheKey()` / `stripTrackingParams()` を共有し、トラッキングパラメータ除去済みの `Summary.url` を格納します。成功は `maxAge`、エラーは `errorMaxAge` の TTL を `expires_at` として保持します（`0` 指定時は格納せず `no-store`）
+- **遅延バッチ書き込みとシャットダウン**: `set`・`accessed_at` 更新・期限切れ削除・追い出しは短いデバウンス（既定 75ms）で 1 トランザクションにまとめて flush し、Fastify の `onClose`（`shutdown()` 時の `app.close()`）で同期 flush してから `db.close()` します。**`SIGKILL` や電源断などのハードクラッシュ時に直近数十 ms の未 flush 書き込みが失われることは、キャッシュの性質上許容します**
+- **容量管理と障害時フォールバック**: `sqliteMaxEntries`（既定 `50000`）を超えると定期的に期限切れ行を削除し、`accessed_at` の古い順から追い出します。DB 破損やディスク I/O エラー時は stderr に 1 回だけ警告を出して無効化し、リクエスト処理は継続します
+- **ファイル権限**: キャッシュには過去にプレビューされた URL が含まれるため、1 プロセス 1 ファイル運用を前提とし、ファイル権限 `chmod 600`（および親ディレクトリの適切な制限）を推奨します
 
 ### in-flight dedup
 

@@ -41,6 +41,8 @@ port = 3000
 # inMemory = false                         # デフォルト false。本番サーバでは true を推奨
 # inMemoryMaxEntries = 1000              # LRU の最大エントリ数 (正整数。1 エントリ数 KB 想定)
 # inFlightDedup = true                     # 同一 URL の並列リクエストを 1 本化 (thundering herd 緩和)
+# sqlitePath = "/var/cache/summaly/cache.sqlite"  # 省略時は無効 (node:sqlite 未ロード)。inMemory = true との併用を推奨
+# sqliteMaxEntries = 50000               # SQLite 永続キャッシュの最大エントリ数 (正整数)
 
 [summaly.pdf]
 # PDF レスポンスのタイトル取得 (オプトイン)。値を明示すれば env SUMMALY_ENABLE_PDF より優先される。
