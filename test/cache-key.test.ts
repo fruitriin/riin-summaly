@@ -18,6 +18,21 @@ describe('cache-key (phase21.2)', () => {
 			expect(stripTrackingParams(input)).toBe('https://example.com/page?b=2&a=1#frag');
 		});
 
+		test('トラッキングパラメータ除外時に残パラメータの生表記（flag / / / ~* / %20）を書き換えない', () => {
+			expect(stripTrackingParams('https://example.com/?flag&utm_source=x'))
+				.toBe('https://example.com/?flag');
+			expect(stripTrackingParams('https://example.com/?path=/a/b&fbclid=1'))
+				.toBe('https://example.com/?path=/a/b');
+			expect(stripTrackingParams('https://example.com/?q=a~b*c&gclid=1'))
+				.toBe('https://example.com/?q=a~b*c');
+			expect(stripTrackingParams('https://example.com/?q=hello%20world&utm_source=x'))
+				.toBe('https://example.com/?q=hello%20world');
+			expect(stripTrackingParams('https://example.com/?q=hello+world&utm_source=x'))
+				.toBe('https://example.com/?q=hello+world');
+			expect(stripTrackingParams('https://example.com/?%75tm_source=x&id=1'))
+				.toBe('https://example.com/?id=1');
+		});
+
 		test('YouTube / Spotify のホスト限定パラメータのみ除去し v 等を保持する', () => {
 			expect(stripTrackingParams('https://www.youtube.com/watch?v=abc123&si=xyz&feature=share&pp=1'))
 				.toBe('https://www.youtube.com/watch?v=abc123');

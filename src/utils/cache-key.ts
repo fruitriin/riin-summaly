@@ -73,9 +73,20 @@ function deleteTrackingParams(url: URL): boolean {
 	return removed;
 }
 
+function decodeQueryKey(rawKey: string): string {
+	const withSpaces = rawKey.replace(/\+/g, ' ');
+	try {
+		return decodeURIComponent(withSpaces);
+	} catch {
+		return rawKey;
+	}
+}
+
 /**
- * URL からトラッキングクエリパラメータのみを除去する（残パラメータの順序と `#hash` は維持）。
- * 1 件も該当しなければ不要な再エンコードを避けて元文字列をそのまま返す。
+ * URL からトラッキングクエリパラメータのみを除去する。
+ * `URLSearchParams` で再シリアライズすると残りのパラメータの表記まで変わってしまうため、
+ * 生のクエリ文字列を `&` で分割して非該当要素をそのまま連結し、`#hash` も維持する。
+ * 1 件も該当しなければ元文字列をそのまま返す。
  */
 export function stripTrackingParams(rawUrl: string): string {
 	let parsed: URL;
@@ -84,10 +95,38 @@ export function stripTrackingParams(rawUrl: string): string {
 	} catch {
 		return rawUrl;
 	}
-	if (!deleteTrackingParams(parsed)) {
+	if (!parsed.search) {
 		return rawUrl;
 	}
-	return parsed.href;
+	const hashIndex = rawUrl.indexOf('#');
+	const beforeHash = hashIndex === -1 ? rawUrl : rawUrl.slice(0, hashIndex);
+	const hash = hashIndex === -1 ? '' : rawUrl.slice(hashIndex);
+	const queryIndex = beforeHash.indexOf('?');
+	if (queryIndex === -1) {
+		return rawUrl;
+	}
+	const base = beforeHash.slice(0, queryIndex);
+	const rawQuery = beforeHash.slice(queryIndex + 1);
+	const kept: string[] = [];
+	let removed = false;
+	for (const part of rawQuery.split('&')) {
+		if (part === '') {
+			continue;
+		}
+		const eqIndex = part.indexOf('=');
+		const rawKey = eqIndex === -1 ? part : part.slice(0, eqIndex);
+		if (isTrackingParam(parsed.hostname, decodeQueryKey(rawKey))) {
+			removed = true;
+		} else {
+			kept.push(part);
+		}
+	}
+	if (!removed) {
+		return rawUrl;
+	}
+	return kept.length > 0
+		? `${base}?${kept.join('&')}${hash}`
+		: `${base}${hash}`;
 }
 
 function normalizeParsedUrlForCacheKey(parsed: URL): string {
@@ -100,6 +139,7 @@ function normalizeParsedUrlForCacheKey(parsed: URL): string {
 /**
  * キャッシュキー生成用に URL を正規化する。
  * フラグメント除去・トラッキングパラメータ除外・残クエリのキーソートを行う。
+ * `URLSearchParams.sort()` により `?flag` と `?flag=`、`+` と `%20` は同一キーとして扱う。
  * 不正 URL は throw せずそのまま返す。
  */
 export function normalizeUrlForCacheKey(rawUrl: string): string {
