@@ -64,18 +64,18 @@ Node.js 22.5+ には外部依存・ネイティブビルド不要の `node:sqlit
 ## 実装ステップ
 
 ### Step 1: `src/utils/sqlite-cache.ts` 実装 (S〜M)
-- [ ] `SqliteSummaryCache` クラス実装（`get` 時の `expires_at` 検査、遅延バッチ `set` / `accessed_at` / `prune`、`flush()`、`close()`、動的 import、WAL、エラー時グレースフルデグレード）
+- [x] `SqliteSummaryCache` クラス実装（`get` 時の `expires_at` 検査、遅延バッチ `set` / `accessed_at` / `prune`、`flush()`、`close()`、動的 import、WAL、エラー時グレースフルデグレード）
 
 ### Step 2: `src/index.ts`・`bin/config-loader.ts`・`bin/summaly-server.ts` 統合 (S〜M)
-- [ ] Fastify プラグイン内で L1 (LRU) → L2 (SQLite) の 2 層ルックアップを統合（L2 HIT 時は残り TTL で L1 へ書き戻し、`X-Cache: HIT` を返す。`inMemory = false` 単独動作もサポート）
-- [ ] L2 の成功エントリに `cacheMaxAge`、エラーエントリに `cacheErrorMaxAge` の TTL を適用
-- [ ] Fastify `onClose` フックで `flush()` → `close()` を確実に実行
-- [ ] `bin/config-loader.ts` に `sqlitePath` / `sqliteMaxEntries` を追加（`expectKnownKeys` 反映）
+- [x] Fastify プラグイン内で L1 (LRU) → L2 (SQLite) の 2 層ルックアップを統合（L2 HIT 時は残り TTL で L1 へ書き戻し、`X-Cache: HIT` を返す。`inMemory = false` 単独動作もサポート）
+- [x] L2 の成功エントリに `cacheMaxAge`、エラーエントリに `cacheErrorMaxAge` の TTL を適用
+- [x] Fastify `onClose` フックで `flush()` → `close()` を確実に実行
+- [x] `bin/config-loader.ts` に `sqlitePath` / `sqliteMaxEntries` を追加（`expectKnownKeys` 反映）
 
 ### Step 3: テスト・ドキュメント・品質ゲート (S)
-- [ ] `test/sqlite-cache.test.ts` 追加（永続化・再オープン後の HIT・`expires_at` 失効・error エントリの `cacheErrorMaxAge` TTL・遅延バッチ flush・`maxEntries` 追い出し・DB 破損/書き込み不可時のフォールバック）
-- [ ] `test/index.test.ts` に Fastify 再起動シミュレーション（別インスタンスで同 `sqlitePath` を開いて `X-Cache: HIT`、`inMemory: false` + `sqlitePath` 単独動作）テストを追加
-- [ ] `config.example.toml` / `docs/SETUP.md` / `CHANGELOG.md` 更新・全検証通過
+- [x] `test/sqlite-cache.test.ts` 追加（永続化・再オープン後の HIT・`expires_at` 失効・error エントリの `cacheErrorMaxAge` TTL・遅延バッチ flush・`maxEntries` 追い出し・DB 破損/書き込み不可時のフォールバック）
+- [x] `test/index.test.ts` に Fastify 再起動シミュレーション（別インスタンスで同 `sqlitePath` を開いて `X-Cache: HIT`、`inMemory: false` + `sqlitePath` 単独動作）テストを追加
+- [x] `config.example.toml` / `docs/SETUP.md` / `CHANGELOG.md` 更新・全検証通過
 
 ## 検証
 
@@ -85,3 +85,16 @@ Node.js 22.5+ には外部依存・ネイティブビルド不要の `node:sqlit
 ## サイズ見積もり
 
 M（1 セッションで完結可能）
+
+## 実装完了状況
+
+2026-12-20 に完了した。Antigravity が実装し、Claude Code がレビューと取り込みを担当した。検証結果は 933 件成功・1 件スキップである。
+
+- `SqliteSummaryCache`（`src/utils/sqlite-cache.ts`）を追加した。`node:sqlite` の動的 import、WAL、遅延バッチ書き込み、`onClose` での同期 flush を備え、`sqlitePath` が未設定なら DB を開かない
+- レビュー（r1）の指摘 5 件を r2 で修正した
+  - High: `setup()` が例外を投げると `done` が呼ばれず、Promise の reject が未処理のまま残っていた。オプション検証を `open()` の前に移し、`setup()` を try/catch で囲んで、例外時は `close()` してから `done(e)` を呼ぶ
+  - Medium: 親ディレクトリを 0700、DB 本体と `-wal` / `-shm` を 0600 に制限する（キャッシュに URL とプレビュー内容が残るため）
+  - Medium: `busy_timeout` を 3000 ms から 500 ms に下げた。同期 API なので、待つあいだイベントループが止まる。1 プロセス 1 ファイルの運用を前提にし、SETUP.md に書いた
+  - Medium: `PRAGMA user_version` でスキーマのバージョンを確かめ、一致しなければ表を作り直す
+  - Low: healthcheck が `sqlitePath` の placeholder を起動時に検出する
+- 方針からの変更はない
