@@ -179,6 +179,14 @@ hedged race に勝ちえた。hedged race は HTTP 層で成否を判定する�
 
 **DMM ケースの注意点**: 全サブドメインで `Vary: User-Agent` ベースの age_check が挟まるため、HEAD probe (`SummalyBot` UA で送信) が必ず gate URL に書き換わる → 対策 1 (`skipRedirectResolution = true`) が **必須**。対策 3 単独だと `summaly()` 入口の resolveRedirect 段で URL が age_check に書き換わって `test()` がマッチしなくなる失敗パターンになる。一方 nintendo-store は HEAD probe が SummalyBot UA でも 200 を返してくれるため対策 1 不要。**サイトの redirect 挙動 (HEAD vs GET / UA 別の挙動) を事前に curl 検証して必要な対策の組み合わせを決定する** こと。
 
+### X (twitter): 第三者 API に頼る前に bot UA を比べる (phase20.6)
+
+X は `SummalyBot` UA には OGP を返さず、`Twitterbot/1.0` / `Discordbot/2.0` UA には本文と画像入りの OGP を返す。
+内部 CDN が 403 になったとき、最初は第三者の変換 API (FxTwitter / vxTwitter) へ切り替えたが、UA の固定だけで足りたので取りやめた。
+
+- **第三者 API を採用する前に、主要な SNS bot の UA で本家を比べる**。本家で足りれば、閲覧対象の ID とサーバの IP を第三者に渡さずに済む
+- **センシティブ判定の有無は、実際にセンシティブな投稿で確かめる**。普通の投稿には印が付かないので「判定できない」と誤解しやすい。X は該当する投稿にだけ `<meta name="rating" content="adult">` を付け、画像もアバターに差し替える
+
 ## NSFW 系サイトの「card 抑制 + embed フル表示」二層構造 (phase15.5 → phase15.6 で汎用化)
 
 age-gate を突破して preview 取得が動くようになっても、サイトによっては **og:image (作品サムネ) や og:description (作品あらすじ) が直球すぎて URL preview に流すと露骨** という二次問題が起こる (例: DMM/FANZA の AV / 同人カテゴリは作品サムネが完全に R-18、あらすじも直接的)。

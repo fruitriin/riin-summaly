@@ -1,6 +1,6 @@
 # Phase 6.1 — twitter (X) プラグイン取り込み
 
-> 状態: **完了 (2026-05-05)**
+> 状態: **完了 (2026-05-05)**。取得元は [phase20.6](phase20.6-twitter-x-ogp.md) で置き換え済み
 > 種別: 機能拡張 / プラグイン移植
 > サイズ: **S**
 > 依存: [phase2.1](phase2.1-plugin-infrastructure.md)、[phase2.2](phase2.2-mei23-non-plugin.md)（`medias[]`）、[phase3.1](phase3.1-plugin-oembed.md)、[phase3.2](phase3.2-plugin-dom.md)（プラグインパターン確立後）
