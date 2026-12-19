@@ -2,11 +2,11 @@ import pluginMisskey from '@misskey-dev/eslint-plugin';
 import tsParser from '@typescript-eslint/parser';
 import { commentHygienePlugin } from './scripts/eslint-plugin-comment-hygiene.mjs';
 
-const COMMENT_HYGIENE_WARN_RULES = {
-	'comment-hygiene/no-worklog-markers': 'warn',
-	'comment-hygiene/no-history-narrative': 'warn',
-	'comment-hygiene/no-multiple-phase-refs': 'warn',
-	'comment-hygiene/max-block-lines': 'warn',
+const COMMENT_HYGIENE_ERROR_RULES = {
+	'comment-hygiene/no-worklog-markers': 'error',
+	'comment-hygiene/no-history-narrative': 'error',
+	'comment-hygiene/no-multiple-phase-refs': 'error',
+	'comment-hygiene/max-block-lines': 'error',
 };
 
 //@ts-check
@@ -48,7 +48,7 @@ export default [ // eslint-disable-line import/no-default-export
 		rules: {
 			// 空文字でもフォールバックしたいので無効
 			'@typescript-eslint/prefer-nullish-coalescing': 'off',
-			...COMMENT_HYGIENE_WARN_RULES,
+			...COMMENT_HYGIENE_ERROR_RULES,
 		},
 	},
 	{
@@ -64,7 +64,7 @@ export default [ // eslint-disable-line import/no-default-export
 			},
 		},
 		rules: {
-			...COMMENT_HYGIENE_WARN_RULES,
+			...COMMENT_HYGIENE_ERROR_RULES,
 		},
 	},
 	{
