@@ -15,13 +15,15 @@
  * `cd tools/curl-cffi-fetcher && uv sync` で依存解決しておく必要がある。
  */
 
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import * as Got from 'got';
 import { StatusError } from '@/utils/status-error.js';
 import {
 	type GotOptions,
 	DEFAULT_RESPONSE_TIMEOUT,
 	DEFAULT_MAX_RESPONSE_SIZE,
+	HedgeAbortedError,
+	PREDECODED_UTF8,
 } from '@/utils/got.js';
 
 /**
@@ -136,6 +138,7 @@ export async function viaCurlCffi(
 	}
 
 	return {
+		[PREDECODED_UTF8]: true,
 		body: cliResult.body,
 		rawBody,
 		headers: cliResult.headers,
@@ -175,6 +178,34 @@ export function pickOverrideHeaders(headers: GotOptions['headers']): Record<stri
 	return out;
 }
 
+const activeChildProcesses = new Set<ChildProcess>();
+
+function killProcessTree(proc: ChildProcess): void {
+	if (proc.pid != null && process.platform !== 'win32') {
+		try {
+			// detached: true で生成したプロセスグループごと終了し、uv 配下の python 子プロセス孤児化を防ぐ
+			process.kill(-proc.pid, 'SIGKILL');
+			return;
+		} catch {
+			// 既に終了済み・権限不足等は直接 kill にフォールバック
+		}
+	}
+	try {
+		proc.kill('SIGKILL');
+	} catch { /* already exited */ }
+}
+
+/**
+ * 実行中の全 curl_cffi 子プロセスツリーを強制終了する（サーバの graceful shutdown 用）。
+ * `detached: true` で別プロセスグループに置いているため、SIGINT / SIGTERM 時に明示的に片付ける。
+ */
+export function killActiveCurlCffiProcesses(): void {
+	for (const proc of activeChildProcesses) {
+		killProcessTree(proc);
+	}
+	activeChildProcesses.clear();
+}
+
 /**
  * `uv run fetch <url>` を spawn で起動し、stdout JSON をパースして返す。
  * timeoutMs を超えたら SIGKILL で強制終了する。テストで mock 可能なよう関数として export。
@@ -187,6 +218,10 @@ export async function runCurlCffiCli(
 	overrideHeaders: Record<string, string> = {},
 	externalSignal?: AbortSignal,
 ): Promise<CurlCffiCliResponse> {
+	if (externalSignal?.aborted) {
+		throw new HedgeAbortedError('curl_cffi aborted by external signal');
+	}
+
 	const argv = [
 		'run',
 		'fetch',
@@ -203,22 +238,25 @@ export async function runCurlCffiCli(
 		argv.push('--header', `${name}:${value}`);
 	}
 
+	// JSON エスケープによる膨張（制御文字の `\u00xx` は最大 6 倍）を考慮しつつ、異常出力による OOM を防ぐ stdout 上限
+	const maxStdoutBytes = Math.max(maxBytes * 6 + 1024 * 1024, 16 * 1024 * 1024);
+
 	const { stdout, exitCode } = await new Promise<{ stdout: string; exitCode: number | null }>((resolve, reject) => {
 		const proc = spawn(cfg.uvPath, argv, {
 			cwd: cfg.projectDir,
 			stdio: ['ignore', 'pipe', 'pipe'],
+			detached: process.platform !== 'win32',
 		});
-		let stdoutBuf = '';
-		proc.stdout.on('data', (chunk: Buffer) => {
-			stdoutBuf += chunk.toString('utf8');
-		});
-		proc.stderr.on('data', () => { /* drop */ });
+		activeChildProcesses.add(proc);
+		const stdoutChunks: Buffer[] = [];
+		let stdoutTotalBytes = 0;
 
 		let externalAbortListener: (() => void) | undefined;
 		let settled = false;
 		const settle = (fn: () => void) => {
 			if (settled) return;
 			settled = true;
+			activeChildProcesses.delete(proc);
 			clearTimeout(killTimer);
 			if (externalAbortListener != null && externalSignal != null) {
 				externalSignal.removeEventListener('abort', externalAbortListener);
@@ -226,31 +264,38 @@ export async function runCurlCffiCli(
 			fn();
 		};
 
+		proc.stdout.on('data', (chunk: Buffer) => {
+			if (settled) return;
+			stdoutTotalBytes += chunk.byteLength;
+			if (stdoutTotalBytes > maxStdoutBytes) {
+				killProcessTree(proc);
+				settle(() => reject(new Error(`maxSize exceeded (${stdoutTotalBytes} > ${maxStdoutBytes}) on curl_cffi stdout`)));
+				return;
+			}
+			stdoutChunks.push(chunk);
+		});
+		proc.stderr.on('data', () => { /* drop */ });
+
 		const killTimer = setTimeout(() => {
-			proc.kill('SIGKILL');
+			killProcessTree(proc);
 			settle(() => reject(new Error(`curl_cffi spawn timeout (${cfg.timeoutMs}ms)`)));
 		}, cfg.timeoutMs);
 
-		// 外部 signal (hedge race の勝者確定後 cancellation) で subprocess を SIGKILL。
-		// listener は settle 内で removeEventListener (leak 防止)。
+		// 外部 signal (hedge race の勝者確定後 cancellation) でプロセスグループごと SIGKILL。
 		if (externalSignal != null) {
-			if (externalSignal.aborted) {
-				proc.kill('SIGKILL');
-				settle(() => reject(new Error('curl_cffi aborted by external signal')));
-			} else {
-				externalAbortListener = () => {
-					proc.kill('SIGKILL');
-					settle(() => reject(new Error('curl_cffi aborted by external signal')));
-				};
-				externalSignal.addEventListener('abort', externalAbortListener);
-			}
+			externalAbortListener = () => {
+				killProcessTree(proc);
+				settle(() => reject(new HedgeAbortedError('curl_cffi aborted by external signal')));
+			};
+			externalSignal.addEventListener('abort', externalAbortListener, { once: true });
 		}
 
 		proc.on('error', (err) => {
 			settle(() => reject(new Error(`curl_cffi spawn failed (${err.message}). uv が未インストールか、projectDir が間違っている可能性`)));
 		});
-		proc.on('exit', (code) => {
-			settle(() => resolve({ stdout: stdoutBuf, exitCode: code }));
+		// 'exit' ではなく 'close' を待つことで stdout パイプのフラッシュ完了前に JSON が途切れるレースを防ぐ
+		proc.on('close', (code) => {
+			settle(() => resolve({ stdout: Buffer.concat(stdoutChunks, stdoutTotalBytes).toString('utf8'), exitCode: code }));
 		});
 	});
 

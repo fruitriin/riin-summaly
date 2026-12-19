@@ -20,7 +20,7 @@ import {
 	type CurlCffiFallbackConfig,
 } from '@/utils/curl-cffi-fetch.js';
 import { StatusError } from '@/utils/status-error.js';
-import type { GotOptions } from '@/utils/got.js';
+import { HedgeAbortedError, type GotOptions } from '@/utils/got.js';
 
 let tmpDir: string;
 let mockScript: string;
@@ -228,6 +228,72 @@ console.log(JSON.stringify({
 		expect(argv).not.toContain('range:');
 		expect(argv).not.toContain('content-type:');
 		expect(argv).not.toContain('x-custom:');
+	});
+
+	test('externalSignal が既に aborted の場合は spawn せず HedgeAbortedError を throw', async () => {
+		const ac = new AbortController();
+		ac.abort();
+		const cfg = makeConfig({ uvPath: '/nonexistent/should-not-spawn' });
+		await expect(viaCurlCffi(makeArgs(), cfg, ac.signal)).rejects.toBeInstanceOf(HedgeAbortedError);
+	});
+
+	test('実行中に externalSignal で abort されたら HedgeAbortedError で子プロセス終了', async () => {
+		writeMockCli(`#!/usr/bin/env node
+setTimeout(() => {}, 30000);
+`);
+		const ac = new AbortController();
+		setTimeout(() => ac.abort(), 50);
+		await expect(viaCurlCffi(makeArgs(), makeConfig({ timeoutMs: 10000 }), ac.signal))
+			.rejects.toBeInstanceOf(HedgeAbortedError);
+	});
+
+	test('timeoutMs 超過で子プロセスを SIGKILL して timeout エラー', async () => {
+		writeMockCli(`#!/usr/bin/env node
+setTimeout(() => {}, 30000);
+`);
+		await expect(viaCurlCffi(makeArgs(), makeConfig({ timeoutMs: 80 })))
+			.rejects.toThrow(/curl_cffi spawn timeout/);
+	});
+
+	test('CLI が ssrf_blocked エラー JSON を返したら Private IP rejected として throw', async () => {
+		writeMockCli(`#!/usr/bin/env node
+console.log(JSON.stringify({ error: 'non-public ip 100.64.0.1', category: 'ssrf_blocked' }));
+`);
+		await expect(viaCurlCffi(makeArgs(), makeConfig()))
+			.rejects.toThrow(/Private IP rejected/);
+	});
+
+	test('stdout が上限サイズを超過したら maxSize exceeded で中断', async () => {
+		writeMockCli(`#!/usr/bin/env node
+process.stdout.write(JSON.stringify({
+	status: 200,
+	final_url: 'https://example.com/big',
+	content_type: 'text/html',
+	headers: { 'content-type': 'text/html' },
+	body: 'x'.repeat(200000),
+}));
+`);
+		// maxBytes = 1000 → stdout 上限 = 1000 + 64 KiB = 66536 bytes → 200KB 出力は超過で即中断
+		await expect(viaCurlCffi(makeArgs({ contentLengthLimit: 1000 }), makeConfig()))
+			.rejects.toThrow(/maxSize exceeded/);
+	});
+
+	test('マルチバイト UTF-8 が stdout チャンク境界で分割されても文字化けしない', async () => {
+		writeMockCli(`#!/usr/bin/env node
+const payload = Buffer.from(JSON.stringify({
+	status: 200,
+	final_url: 'https://example.com/jp',
+	content_type: 'text/html; charset=utf-8',
+	headers: { 'content-type': 'text/html; charset=utf-8' },
+	body: '<html><title>日本語絵文字テスト🎉🚀</title></html>',
+}), 'utf8');
+// 1 バイトずつ書いて UTF-8 マルチバイト文字を強制的にチャンク分割
+for (let i = 0; i < payload.length; i += 2) {
+	process.stdout.write(payload.subarray(i, i + 2));
+}
+`);
+		const res = await viaCurlCffi(makeArgs(), makeConfig());
+		expect(res.body).toContain('日本語絵文字テスト🎉🚀');
 	});
 });
 

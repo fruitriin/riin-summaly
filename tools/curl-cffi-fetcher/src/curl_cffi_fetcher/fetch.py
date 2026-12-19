@@ -43,7 +43,7 @@ import os
 import socket
 import sys
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 try:
     from curl_cffi import requests  # type: ignore[import-not-found]
@@ -59,31 +59,29 @@ DEFAULT_MAX_BYTES = 5 * 1024 * 1024
 
 
 def _is_public_ip(ip_str: str) -> bool:
-    """IP が public unicast かを判定 (private / loopback / link-local / multicast / reserved を拒否)。
+    """IP が public unicast かを判定 (private / loopback / link-local / multicast / reserved / CGNAT を拒否)。
 
-    Node 側 got.ts の `ipaddr.js` `range() === 'unicast'` 判定と意味的に一致させる。
-    `is_global` は IPv4-mapped IPv6 等の corner case で `False` になる可能性があるため、
-    個別の `is_*` フラグを or で繋いで「public でない条件」を網羅する。
+    Node 側 got.ts の `ipaddr.js` `range() === 'unicast'` 判定と一致させる。
+    IPv4-mapped IPv6 (::ffff:127.0.0.1 / ::ffff:100.64.0.1 等) は IPv4 に展開してから判定する。
     """
     try:
         ip = ipaddress.ip_address(ip_str)
     except ValueError:
         return False
-    if ip.is_private:
-        return False
-    if ip.is_loopback:
-        return False
-    if ip.is_link_local:
-        return False
-    if ip.is_multicast:
-        return False
-    if ip.is_reserved:
-        return False
-    if ip.is_unspecified:
-        return False
-    # IPv6 の IPv4-mapped (::ffff:127.0.0.1 等) は IPv4 に展開して再評価
+    # IPv6 の IPv4-mapped は IPv4 に展開して再評価
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         return _is_public_ip(str(ip.ipv4_mapped))
+    if not ip.is_global:
+        return False
+    if (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    ):
+        return False
     return True
 
 
@@ -95,11 +93,10 @@ def assert_public_ip(url: str) -> None:
 
     `SUMMALY_ALLOW_PRIVATE_IP=true` の環境変数でバイパス可能 (Node 側既存仕様と一致、テスト用)。
 
-    NOTE (セキュリティ・TOCTOU 構造的限界):
-    `getaddrinfo` → `requests.get` の間に DNS TTL 経過で IP が変わる DNS rebinding 攻撃が
-    原理上成立する。redirect 後の最終 URL は本関数で再検証しているが、redirect 中の per-hop 検証は
-    curl_cffi の API 制約 (Python レイヤに per-redirect callback 公開なし) で実装困難。
-    完全な per-connection 検証には curl の `CURLOPT_OPENSOCKETFUNCTION` 相当のフックが必要。
+    NOTE (セキュリティ・DNS rebinding の TOCTOU 構造的限界):
+    各リダイレクトホップの送信前に `assert_public_ip()` で名前解決結果を検証しているが、
+    `getaddrinfo` → `session.get` の間に DNS TTL 経過で IP が変わる DNS rebinding 攻撃は
+    原理上残る。根本対策には `CURLOPT_RESOLVE` で検証済み IP を接続先へ固定する対応が必要。
     許容リスク: 個人運用 Misskey 相当の脅威モデルでは攻撃者が DNS を制御している前提が
     現実的でないため、現状の防御で十分と判断。
     """
@@ -129,6 +126,43 @@ def assert_public_ip(url: str) -> None:
             raise PermissionError(f"private IP rejected: {host} resolved to {ip_str}")
 
 
+MAX_REDIRECTS = 5
+REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+
+
+class _RedirectLimitError(Exception):
+    """リダイレクト上限超過（CLI 出力では network カテゴリとして扱う）。"""
+
+
+def _extract_charset(content_type: str) -> str | None:
+    for part in content_type.split(";")[1:]:
+        k, sep, v = part.partition("=")
+        if sep and k.strip().lower() == "charset":
+            charset = v.strip().strip('"').strip("'")
+            if charset:
+                return charset
+    return None
+
+
+def _decode_body(body_bytes: bytes, content_type: str, fallback_encoding: str | None) -> str:
+    charset = _extract_charset(content_type)
+    if charset:
+        try:
+            return body_bytes.decode(charset, errors="replace")
+        except LookupError:
+            pass
+    try:
+        return body_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    if fallback_encoding:
+        try:
+            return body_bytes.decode(fallback_encoding, errors="replace")
+        except LookupError:
+            pass
+    return body_bytes.decode("latin-1", errors="replace")
+
+
 def fetch(
     url: str,
     impersonate: str,
@@ -138,44 +172,80 @@ def fetch(
 ) -> dict[str, Any]:
     """curl_cffi で URL を取得して dict を返す。例外は呼び出し側でハンドル。
 
-    `extra_headers` は impersonate が生成するブラウザ風ヘッダを **個別に上書き** する用途。
-    特に `Accept: application/json` 等の API 取得時のコンテンツネゴシエーション制御に必須
-    (impersonate デフォルトの `Accept: text/html,...` だとサーバが HTML / XHTML を返してしまう)。
-
-    SSRF 防御: 取得前に名前解決して private IP 等を拒否 (`assert_public_ip`)。
-    redirect 後の最終 URL についても再検証 (DNS rebinding / open redirect → SSRF 防御)。
+    SSRF 防御:
+    - `allow_redirects=False` で手動リダイレクトループ (最大 5 hop) を回し、毎 hop 送信前に
+      `https:` スキーム + `assert_public_ip()` を検証する (blind SSRF / HTTP downgrade 防止)
+    - `stream=True` + `iter_content()` で受信中に `max_bytes` 超過を即中断する (OOM 防止)
     """
-    assert_public_ip(url)
-    response = requests.get(
-        url,
-        impersonate=impersonate,  # type: ignore[arg-type]
-        timeout=timeout,
-        allow_redirects=True,
-        max_redirects=5,
-        headers=extra_headers or None,
-    )
-    # redirect 後の最終 URL を再検証 (open redirect → private IP への迂回攻撃を防ぐ)
-    final_url = str(response.url)
-    if final_url != url:
-        assert_public_ip(final_url)
-    body_bytes: bytes = response.content or b""
-    if len(body_bytes) > max_bytes:
-        return {
-            "error": f"body too large ({len(body_bytes)} > {max_bytes})",
-            "category": "content_too_large",
-        }
-    # encoding は curl_cffi が Content-Type / chardet で自動判定。それでも decode 失敗なら latin-1 で
-    try:
-        body = response.text
-    except UnicodeDecodeError:
-        body = body_bytes.decode("latin-1", errors="replace")
-    return {
-        "status": response.status_code,
-        "final_url": str(response.url),
-        "content_type": response.headers.get("content-type") or response.headers.get("Content-Type") or "",
-        "headers": dict(response.headers),
-        "body": body,
-    }
+    current_url = url
+    headers = extra_headers or None
+
+    # リダイレクトをまたいで Set-Cookie と TLS セッションを引き継ぐため、
+    # ループの外で単一の Session を作成して全ホップで再利用する。
+    with requests.Session(impersonate=impersonate) as session:  # type: ignore[arg-type]
+        response = None
+        for hop in range(MAX_REDIRECTS + 1):
+            parsed = urlparse(current_url)
+            if parsed.scheme != "https" or not parsed.hostname:
+                raise PermissionError(f"https only (rejected URL: {current_url})")
+            assert_public_ip(current_url)
+
+            response = session.get(
+                current_url,
+                timeout=timeout,
+                allow_redirects=False,
+                stream=True,
+                headers=headers,
+            )
+
+            if response.status_code in REDIRECT_STATUSES:
+                location = response.headers.get("location") or response.headers.get("Location")
+                if location:
+                    response.close()
+                    if hop >= MAX_REDIRECTS:
+                        raise _RedirectLimitError(f"Redirected {MAX_REDIRECTS} times. Aborting.")
+                    current_url = urljoin(current_url, location)
+                    continue
+            break
+
+        assert response is not None
+        try:
+            content_length_raw = response.headers.get("content-length") or response.headers.get("Content-Length")
+            if content_length_raw is not None:
+                try:
+                    if int(content_length_raw) > max_bytes:
+                        return {
+                            "error": f"body too large ({content_length_raw} > {max_bytes})",
+                            "category": "content_too_large",
+                        }
+                except ValueError:
+                    pass
+
+            chunks: list[bytes] = []
+            total = 0
+            for chunk in response.iter_content(chunk_size=65536):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > max_bytes:
+                    return {
+                        "error": f"body too large ({total} > {max_bytes})",
+                        "category": "content_too_large",
+                    }
+                chunks.append(chunk)
+
+            body_bytes = b"".join(chunks)
+            content_type = response.headers.get("content-type") or response.headers.get("Content-Type") or ""
+            body = _decode_body(body_bytes, content_type, getattr(response, "encoding", None))
+            return {
+                "status": response.status_code,
+                "final_url": current_url,
+                "content_type": content_type,
+                "headers": dict(response.headers),
+                "body": body,
+            }
+        finally:
+            response.close()
 
 
 def main() -> None:
@@ -199,7 +269,8 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    if not args.url.startswith("https://"):
+    parsed_initial = urlparse(args.url)
+    if parsed_initial.scheme != "https" or not parsed_initial.hostname:
         json.dump({"error": "https only", "category": "invalid_url"}, sys.stdout)
         sys.exit(2)
 
@@ -225,6 +296,9 @@ def main() -> None:
         # category を `ssrf_blocked` で返す
         json.dump({"error": str(e), "category": "ssrf_blocked"}, sys.stdout)
         sys.exit(5)
+    except _RedirectLimitError as e:
+        json.dump({"error": str(e), "category": "network"}, sys.stdout)
+        sys.exit(3)
     except requests.errors.RequestsError as e:  # type: ignore[attr-defined]
         msg = str(e)
         category = "network"
