@@ -46,6 +46,7 @@ enabled = false
 # 省略時 UA は `facebookexternalhit/1.1`。
 enabled = true
 # hedgedThresholdMs = 5000  # champion 単独猶予期間。経過したら challenger 並列発火 (default 5000ms)
+# hedgeSuppressTtlMs = 3600000  # 全経路失敗 host の challenger 抑制 TTL (phase20.3、default 1h)
 
 [plugins]
 allowed = [
@@ -63,6 +64,7 @@ allowed = [
   "syosetu",
   "kakuyomu",
   "google-drive",
+  "shazam",
   # nitori プラグインは fail mode J (datacenter IP 全般 block) で本番では救援不可。
   # 家庭用 IP / 一般 ISP からの利用なら有効化する余地あり。Playwright 統合 (phase15.1) 完了後に再評価。
   # "nitori",

@@ -56,6 +56,14 @@ export const sampleGroups: SampleGroup[] = [
 		],
 	},
 	{
+		name: 'shazam',
+		description: 'facebookexternalhit UA で /track/<id> → /song/... の解決を追う',
+		urls: [
+			{ label: 'Shazam track (V6)', url: 'https://www.shazam.com/track/844360542?referrer=share', note: 'SummalyBot UA だと別の曲 (DtMF) が出ていた' },
+			{ label: 'Shazam track (川本真琴)', url: 'https://www.shazam.com/track/603669573?referrer=share' },
+		],
+	},
+	{
 		name: 'wikipedia',
 		description: 'MediaWiki API から intro 抽出',
 		urls: [

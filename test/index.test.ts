@@ -26,6 +26,7 @@ import { PLAYER_ALLOW_OEMBED } from '@/utils/player-allow.js';
 import { sanitizeUrl } from '@/utils/sanitize-url.js';
 import { detectEncoding, toUtf8 } from '@/utils/encoding.js';
 import { destroyDefaultAgents } from '@/utils/agent.js';
+import { resetHedgeSuppressCache } from '@/utils/hedge-suppress.js';
 import * as iconv from 'iconv-lite';
 import Encoding from 'encoding-japanese';
 
@@ -59,6 +60,9 @@ function skippableTest(name: string, fn: () => void) {
 /* tests below */
 afterEach(async () => {
 	process.env.SUMMALY_ALLOW_PRIVATE_IP = 'false';
+	// hedge 抑制キャッシュ (phase20.3) はモジュールシングルトンのため、全経路失敗するテストが
+	// 'localhost' を抑制登録すると後続テストの challenger fan-out 期待が崩れる。毎テスト後にリセット
+	resetHedgeSuppressCache();
 	if (app != null) {
 		await app.close();
 		app = null;
@@ -1254,6 +1258,56 @@ describe('local tests', () => {
 				expect(t('https://www.nintendo.com/jp/')).toBe(false);  // 旧サイト、別構造
 				expect(t('https://nintendo.com/')).toBe(false);
 				expect(t('https://store-jp.nintendo.com.evil.example/')).toBe(false);
+			});
+
+			test('shazam プラグインが /track/<id> にだけマッチする (phase20.2)', () => {
+				const sz = builtinPlugins.find(p => p.name === 'shazam');
+				expect(sz).toBeDefined();
+				const t = (s: string) => sz!.test(new URL(s));
+
+				expect(t('https://www.shazam.com/track/844360542?referrer=share')).toBe(true);
+				expect(t('https://www.shazam.com/ja-jp/track/844360542')).toBe(true);
+				expect(t('https://shazam.com/track/603669573')).toBe(true);
+
+				// マッチしないべき URL
+				expect(t('https://www.shazam.com/song/1847215347/waninatte-odorou')).toBe(false);  // /song/ は汎用パスで取れる
+				expect(t('https://www.shazam.com/track/abc')).toBe(false);
+				expect(t('https://www.shazam.com.evil.example/track/1')).toBe(false);
+			});
+
+			test('shazam buildTrackUrl は lang をロケール接頭辞にし、クエリを落とす (phase20.2)', async () => {
+				const { buildTrackUrl } = await import('@/plugins/shazam.js');
+				const u = (s: string) => new URL(s);
+
+				expect(buildTrackUrl(u('https://www.shazam.com/track/1?referrer=share'))).toBe('https://www.shazam.com/track/1');
+				expect(buildTrackUrl(u('https://www.shazam.com/track/1'), 'ja-JP')).toBe('https://www.shazam.com/ja-jp/track/1');
+				// URL に既にあるロケールを優先
+				expect(buildTrackUrl(u('https://www.shazam.com/ko-kr/track/1'), 'ja-JP')).toBe('https://www.shazam.com/ko-kr/track/1');
+				// URL 側の接頭辞が不正なら lang にフォールバック
+				expect(buildTrackUrl(u('https://www.shazam.com/foo/track/1'), 'ja-JP')).toBe('https://www.shazam.com/ja-jp/track/1');
+				// lang の形式が不正 (Accept-Language の q 値付き等) なら接頭辞なし
+				expect(buildTrackUrl(u('https://www.shazam.com/track/1'), 'ja,en;q=0.9')).toBe('https://www.shazam.com/track/1');
+			});
+
+			test('shazam プラグインの summarize() は facebookexternalhit UA で /track/ のリダイレクトを追う (phase20.2)', async () => {
+				app = fastify();
+				// Shazam 本番の再現: SNS bot UA にだけ /song/ への 307 を返し、それ以外の UA には ID と無関係な固定ページを返す
+				app.get('/ja-jp/track/844360542', (req, reply) => {
+					if (String(req.headers['user-agent']).startsWith('facebookexternalhit/')) {
+						return reply.redirect('/ja-jp/song/1847215347/x', 307);
+					}
+					return reply.type('text/html').send('<html><head><meta property="og:title" content="DtMF - Bad Bunny"></head></html>');
+				});
+				app.get('/ja-jp/song/1847215347/x', (_req, reply) =>
+					reply.type('text/html').send('<html><head><meta property="og:title" content="WAになっておどろう - V6"></head></html>'));
+				app.head('/favicon.ico', (_req, reply) => reply.status(404).send());
+				await app.listen({ port });
+				process.env.SUMMALY_ALLOW_PRIVATE_IP = 'true';
+
+				const shazam = await import('@/plugins/shazam.js');
+				const summary = await shazam.summarize(new URL(`${host}/track/844360542?referrer=share`), { lang: 'ja-JP' });
+
+				expect(summary?.title).toBe('WAになっておどろう - V6');
 			});
 
 			test('yodobashi プラグインが yodobashi.com にマッチする (phase12.4)', () => {
@@ -3506,6 +3560,78 @@ describe('local tests', () => {
 		// phase18 で `fallbackRetryCategories` は廃止 (Step 4 で TOML キーも削除予定)。
 		// hedge race ですべての retryable error で並列発火するため categorize 制御は不要。
 		// 旧テスト「fallbackRetryCategories で発火カテゴリを限定できる」は本フェーズで削除。
+	});
+
+	describe('pinnedUserAgent: サイトの都合で UA を固定する (phase20.5)', () => {
+		const PINNED = 'facebookexternalhit/1.1';
+		const OPERATOR_FALLBACK = 'Mozilla/5.0 (operator fallback)';
+
+		/**
+		 * SNS bot UA にだけ正しいページを返し、それ以外の UA には別のページを即座に 200 で返すサイト
+		 * (shazam / dmm / なろう R-18 の再現)。正しいページは遅らせ、間違ったページが先に返る状況を作る。
+		 */
+		async function listenUaGatedSite(seenUas: string[]): Promise<void> {
+			app = fastify();
+			app.get('/page', async (req, reply) => {
+				const ua = String(req.headers['user-agent']);
+				seenUas.push(ua);
+				reply.type('text/html');
+				if (ua.startsWith('facebookexternalhit/')) {
+					await new Promise(r => setTimeout(r, 300));
+					return reply.send('<html><head><title>Correct</title></head></html>');
+				}
+				return reply.send('<html><head><title>Wrong</title></head></html>');
+			});
+			await app.listen({ port });
+			process.env.SUMMALY_ALLOW_PRIVATE_IP = 'true';
+		}
+
+		test('pinnedUserAgent を指定すると fallback_ua 経路が発火せず、間違ったページが hedge race に勝たない', async () => {
+			const seenUas: string[] = [];
+			await listenUaGatedSite(seenUas);
+			const { scpaping } = await import('@/utils/got.js');
+
+			const res = await scpaping(`${host}/page`, {
+				pinnedUserAgent: PINNED,
+				fallbackUserAgent: OPERATOR_FALLBACK,
+				hedgedThresholdMs: 0, // challenger を即時並列発火
+			});
+
+			expect(res.$('title').text()).toBe('Correct');
+			expect(seenUas).not.toContain(OPERATOR_FALLBACK);
+		});
+
+		test('(対照) userAgent の上書きだけでは、運用者の fallback UA で取った間違ったページが勝ちうる', async () => {
+			const seenUas: string[] = [];
+			await listenUaGatedSite(seenUas);
+			const { scpaping } = await import('@/utils/got.js');
+
+			const res = await scpaping(`${host}/page`, {
+				userAgent: PINNED,
+				fallbackUserAgent: OPERATOR_FALLBACK,
+				hedgedThresholdMs: 0,
+			});
+
+			expect(res.$('title').text()).toBe('Wrong');
+			expect(seenUas).toContain(OPERATOR_FALLBACK);
+		});
+
+		test('pinnedUserAgent は userAgent より優先される。空文字列は未指定として扱う', async () => {
+			const { getGotOptions } = await import('@/utils/got.js');
+			const ua = (o: Parameters<typeof getGotOptions>[1]) => getGotOptions('https://example.com/', o).headers?.['user-agent'];
+
+			expect(ua({ userAgent: 'Operator/1.0', pinnedUserAgent: PINNED })).toBe(PINNED);
+			expect(ua({ userAgent: 'Operator/1.0', pinnedUserAgent: '' })).toBe('Operator/1.0');
+			expect(ua({ userAgent: 'Operator/1.0' })).toBe('Operator/1.0');
+		});
+
+		test('buildFallbackConfig は pinnedUserAgent があると undefined を返す', async () => {
+			const { buildFallbackConfig } = await import('@/utils/got.js');
+
+			expect(buildFallbackConfig({ fallbackUserAgent: OPERATOR_FALLBACK, pinnedUserAgent: PINNED })).toBeUndefined();
+			expect(buildFallbackConfig({ fallbackUserAgent: OPERATOR_FALLBACK, pinnedUserAgent: '' })?.userAgent).toBe(OPERATOR_FALLBACK);
+			expect(buildFallbackConfig({ fallbackUserAgent: OPERATOR_FALLBACK })?.userAgent).toBe(OPERATOR_FALLBACK);
+		});
 	});
 
 	describe('DOM 後処理系プラグイン (phase3.2)', () => {

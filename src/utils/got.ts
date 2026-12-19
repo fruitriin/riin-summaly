@@ -14,6 +14,7 @@ import {
 	HedgedRaceAllFailedError,
 	type FetchStrategyFn,
 } from '@/utils/hedged-fetch.js';
+import { getHedgeSuppressCache, DEFAULT_HEDGE_SUPPRESS_TTL_MS } from '@/utils/hedge-suppress.js';
 
 /**
  * Hedged race の champion 単独猶予期間 (phase18)。
@@ -135,11 +136,6 @@ export const DEFAULT_MAX_RESPONSE_SIZE = 10 * 1024 * 1024;
 // このデフォルトはそれと併用する想定。自己同定 (`SummalyBot/<ver>` + URL) は維持。
 // URL は riin-summaly fork のリポジトリを指す（運用者が問い合わせ可能な場所）。
 export const DEFAULT_BOT_UA = `Mozilla/5.0 (compatible; SummalyBot/${_VERSION_}; +https://github.com/fruitriin/riin-summaly)`;
-// SummalyBot 文字列を含まないフォールバック UA。bot block で 1 回目が `connection_dropped` /
-// `bot_blocked` カテゴリに該当する場合に使う。`facebookexternalhit` を採用しているのは
-// share link を発行している多くのサイトが OGP 取得用途として明示的に許可しているため。
-// 倫理的に気になる場合は config で差し替え可能。
-export const DEFAULT_FALLBACK_UA = 'facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)';
 
 export function getGotOptions(url: string, opts?: GeneralScrapingOptions): Omit<GotOptions, 'method'> {
 	const maxSize = opts?.contentLengthLimit ?? DEFAULT_MAX_RESPONSE_SIZE;
@@ -156,7 +152,7 @@ export function getGotOptions(url: string, opts?: GeneralScrapingOptions): Omit<
 		url,
 		headers: {
 			'accept': accept,
-			'user-agent': opts?.userAgent ?? DEFAULT_BOT_UA,
+			'user-agent': opts?.pinnedUserAgent ? opts.pinnedUserAgent : (opts?.userAgent ?? DEFAULT_BOT_UA),
 			'accept-language': opts?.lang ?? undefined,
 			// useRange: true のときは Range ヘッダで先頭領域だけ取得する。
 			// サーバが Range をサポートしていなければ 200 OK でフルボディが返るため
@@ -308,7 +304,20 @@ async function fetchResponse(
 
 	// phase18 hedged race: champion 即起動 + threshold 経過 or 失敗で challengers 並列発火
 	const champion: DomainStrategy = hit?.entry.strategy ?? 'default';
-	const challengers = ALL_STRATEGIES.filter((s) => s !== champion);
+
+	// phase20.3 hedge 負の学習: 全経路失敗の実績がある host は TTL の間 challenger fan-out を
+	// 抑制する (champion のみ発火 = phase18 以前の単発リクエスト相当。復活は champion 成功で即検知)
+	const suppressCache = getHedgeSuppressCache();
+	let suppressHost: string | undefined;
+	try {
+		const hostname = new URL(args.url).hostname;
+		// 空 hostname (`data:` 等の非 http(s) スキーム) を suppression key にしない
+		// (sanitizeUrlForLog / pathKeysOf の既存慣例と同じガード)
+		if (hostname !== '') suppressHost = hostname;
+	} catch { /* URL parse 失敗時は抑制機構をバイパス (取得自体は下流で失敗する) */ }
+	const suppressed = suppressHost != null && suppressCache.isSuppressed(suppressHost);
+
+	const challengers = suppressed ? [] : ALL_STRATEGIES.filter((s) => s !== champion);
 	const thresholdMs = opts?.hedgedThresholdMs ?? DEFAULT_HEDGED_THRESHOLD_MS;
 
 	const fetcher: FetchStrategyFn<Got.Response<string>> = (strategy, signal) =>
@@ -326,6 +335,11 @@ async function fetchResponse(
 			recState.hedgeFired = result.hedgeFired;
 			recState.hedgeOutcomes = result.outcomes;
 			recState.hedgeLatencyMs = result.latencyMs;
+		}
+
+		// 取得成功 = host は生きている。抑制エントリがあれば即解除 (復活の自動検知)
+		if (suppressHost != null) {
+			suppressCache.clear(suppressHost);
 		}
 
 		return result.response;
@@ -355,6 +369,27 @@ async function fetchResponse(
 			);
 			if (allGateFailed && recState != null) {
 				recState.gateFailedNeutral = true;
+			}
+
+			// phase20.3 hedge 負の学習: challenger まで実際に発火して全経路失敗した場合のみ抑制登録。
+			// - `err.hedgeFired && !suppressed`: 抑制中は challengers=[] のため hedgeFired は false になり
+			//   両条件は同値のはず (defense-in-depth で両方書く)。抑制中の champion 単独失敗で TTL を
+			//   延長しない (sliding 化すると「後から一部経路だけ復活」を TTL 失効後の 1 burst で
+			//   再発見できなくなる) ことをどちらか一方の regress からも守る
+			// - `!allGateFailed`: config 不備の中立状態は host の生死と無関係
+			if (err.hedgeFired && !suppressed && !allGateFailed && suppressHost != null) {
+				const all429 = err.causes.length > 0 && err.causes.every((c) =>
+					c.error instanceof Error && /^\s*429/.test(c.error.message),
+				);
+				suppressCache.register(
+					suppressHost,
+					opts?.hedgeSuppressTtlMs ?? DEFAULT_HEDGE_SUPPRESS_TTL_MS,
+					all429,
+				);
+				if (recState != null) {
+					recState.hedgeSuppressRegistered = true;
+					recState.hedgeSuppressAll429 = all429;
+				}
 			}
 			const championCause = err.causes.find((c) => c.strategy === champion);
 			if (championCause != null && championCause.error instanceof Error) {
@@ -597,8 +632,12 @@ export const DEFAULT_FALLBACK_RETRY_CATEGORIES: SummalyErrorCategory[] = [
 /**
  * `GeneralScrapingOptions` の `fallbackUserAgent` / `fallbackRetryCategories` から
  * `FallbackUaConfig` を組み立てる。`fallbackUserAgent` 未指定 / 空文字列なら `undefined`。
+ *
+ * `pinnedUserAgent` があるときも `undefined` を返し、`fallback_ua` 経路をゲート不通過にする
+ * (phase20.5)。UA を差し替えると、サイトが別のページを 200 で返して hedged race に勝ちうるため。
  */
 export function buildFallbackConfig(opts?: GeneralScrapingOptions): FallbackUaConfig | undefined {
+	if (opts?.pinnedUserAgent) return undefined;
 	const ua = opts?.fallbackUserAgent;
 	if (ua == null || ua === '') return undefined;
 	return {

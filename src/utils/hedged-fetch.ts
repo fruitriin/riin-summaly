@@ -209,6 +209,9 @@ export async function hedgedRace<T>(
 		// それ以外は threshold 経過 → champion 継続 + challengers 並列発火
 
 		// hedge fire
+		// challenger が 0 件 (hedge 抑制中の champion 単独 race 等、phase20.3) のときは
+		// fan-out が実際には起きていないため hedgeFired = false として報告する
+		const fired = config.challengers.length > 0;
 		const challengerPromises = config.challengers.map(launchStrategy);
 		const inFlight: Array<Promise<Settled<T>>> = first === '__threshold__'
 			? [championPromise, ...challengerPromises]
@@ -253,7 +256,7 @@ export async function hedgedRace<T>(
 			return {
 				response: validResult.result as T,
 				winnerStrategy: validResult.strategy,
-				hedgeFired: true,
+				hedgeFired: fired,
 				latencyMs,
 				outcomes,
 			};
@@ -280,7 +283,7 @@ export async function hedgedRace<T>(
 				return {
 					response: winner.result as T,
 					winnerStrategy: winner.strategy,
-					hedgeFired: true,
+					hedgeFired: fired,
 					latencyMs,
 					outcomes,
 				};
@@ -296,7 +299,7 @@ export async function hedgedRace<T>(
 			}
 			// hedge 情報 (hedgeFired / outcomes / latencyMs) を error に載せて catch 側に伝える。
 			// hedge fire しているケース (= 全 challenger fail で error 集約) でも本番診断が可能。
-			const hedgeInfo = { hedgeFired: true, outcomes: { ...outcomes }, latencyMs: { ...latencyMs } };
+			const hedgeInfo = { hedgeFired: fired, outcomes: { ...outcomes }, latencyMs: { ...latencyMs } };
 			if (causes.length === 0) {
 				// 全 gate_failed (= config 上使える経路がなかった、champion も即時 gate_failed だった)
 				throw new HedgedRaceAllFailedError(

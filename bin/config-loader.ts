@@ -10,7 +10,7 @@
 import { readFileSync } from 'node:fs';
 import { parse as parseToml } from 'smol-toml';
 import type { SummalyOptions } from '../src/index.js';
-import { DEFAULT_FALLBACK_UA } from '../src/utils/got.js';
+import { FACEBOOK_BOT_UA } from '../src/utils/user-agents.js';
 
 export interface ServerOptions {
 	host?: string;
@@ -247,7 +247,7 @@ function parseScrapingSection(rawScraping: Toml, out: SummalyOptions): void {
 	parseStrategyCacheSection(rawScraping['strategy_cache'], out);
 }
 
-const SCRAPING_FALLBACK_KEYS = ['enabled', 'userAgent', 'hedgedThresholdMs'] as const;
+const SCRAPING_FALLBACK_KEYS = ['enabled', 'userAgent', 'hedgedThresholdMs', 'hedgeSuppressTtlMs'] as const;
 function parseScrapingFallbackSection(fallback: Toml, out: SummalyOptions): void {
 	if (fallback === undefined) return;
 	if (!isObject(fallback)) {
@@ -265,14 +265,26 @@ function parseScrapingFallbackSection(fallback: Toml, out: SummalyOptions): void
 		out.hedgedThresholdMs = ms;
 	}
 
+	// phase20.3: `hedgeSuppressTtlMs` (default 3,600,000 = 1h) — hedge 負の学習の抑制 TTL。
+	// hedgedThresholdMs と同じく `enabled` とは独立して機能 (常時有効)
+	if (fallback.hedgeSuppressTtlMs !== undefined) {
+		expectType(fallback.hedgeSuppressTtlMs, 'number', 'scraping.fallback.hedgeSuppressTtlMs');
+		const ttl = fallback.hedgeSuppressTtlMs as number;
+		if (!Number.isFinite(ttl) || ttl < 0) {
+			throw new RangeError('config: `scraping.fallback.hedgeSuppressTtlMs` must be a non-negative number');
+		}
+		out.hedgeSuppressTtlMs = ttl;
+	}
+
 	let enabled = true;
 	if (fallback.enabled !== undefined) {
 		expectType(fallback.enabled, 'boolean', 'scraping.fallback.enabled');
 		enabled = fallback.enabled as boolean;
 	}
 	if (!enabled) return;
-	// `userAgent` 省略時は `DEFAULT_FALLBACK_UA` (`facebookexternalhit/1.1`) を採用。
-	// phase18 hedge race では fallback_ua も並列発火対象の経路として機能する。
+	// `userAgent` 省略時は Facebook bot の UA を採用する。SummalyBot 文字列を含まず、OGP 共有用に
+	// 多くのサイトが明示的に許可しているため。fallback_ua 経路は hedge race で、先頭が失敗するか
+	// 閾値 (default 5 秒) を超えたときに並列で走る。運用者は `userAgent` で差し替えられる。
 	if (fallback.userAgent !== undefined) {
 		expectType(fallback.userAgent, 'string', 'scraping.fallback.userAgent');
 		const ua = (fallback.userAgent as string).trim();
@@ -281,7 +293,7 @@ function parseScrapingFallbackSection(fallback: Toml, out: SummalyOptions): void
 		}
 		out.fallbackUserAgent = ua;
 	} else {
-		out.fallbackUserAgent = DEFAULT_FALLBACK_UA;
+		out.fallbackUserAgent = FACEBOOK_BOT_UA;
 	}
 	// `categories` は TOML キーを持たずコード側 default 固定。
 	// phase18: hedge race ではすべての retryable error で並列発火するため、`fallbackRetryCategories` の

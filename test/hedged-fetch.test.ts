@@ -195,6 +195,9 @@ describe('hedgedRace', () => {
 		await vi.advanceTimersByTimeAsync(100);
 		const err = await captured;
 		expect(err).toBeInstanceOf(HedgedRaceAllFailedError);
+		// challenger 0 件 = fan-out が実際には起きていないので hedgeFired は false (phase20.3)。
+		// hedge 抑制中の champion 単独失敗が「hedge race fired」ログに誤って乗らないための契約
+		expect((err as HedgedRaceAllFailedError).hedgeFired).toBe(false);
 	});
 
 	test('勝者確定後、残り inflight が abort される (signal 観測)', async () => {

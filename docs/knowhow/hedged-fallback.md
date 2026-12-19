@@ -140,3 +140,30 @@ if (championError != null && !causes.some((c) => c.strategy === config.champion)
 ### 4. 元 error をそのまま throw する (wrapper で `new Error` に置き換えない)
 
 `Promise.any` 用の wrapper で `if (settled.error != null) throw new Error('error')` のように generic error に置き換えると、`StatusError` 等の statusCode 情報が失われ、`categorizeError` で `unknown` 分類される。`throw settled.error` で元 error をそのまま伝搬するのが正しい。
+
+### 5. hedge 負の学習 (勝者なし抑制キャッシュ) — phase20.3
+
+本番 256h の実測で hedge fire の 79% が全経路失敗 (= 無駄弾 3〜4 万件) だったため、
+「全経路失敗した host」を in-memory 短 TTL (default 1h) で記憶して challenger fan-out を抑制する
+`HedgeSuppressCache` (`src/utils/hedge-suppress.ts`) を追加した。設計原則:
+
+- **champion は抑制中も常に発火** (復活検知経路。最悪でも phase18 以前の単発リクエスト相当)
+- champion 成功で即解除、抑制中の失敗では **TTL を延長しない** (sliding 化すると「後から一部経路だけ
+  復活」を再発見できない。TTL 失効ごとに 1 burst だけ hedge を許す)
+- rate limit サイト (skeb.jp の全経路 429) には hedge 4 連射が 429 を自ら悪化させる逆効果構造だった。
+  抑制はレピュテーション保護でもある
+
+### 6. `hedgeFired` は「challenger が実発火したか」の契約 (phase20.3)
+
+`hedgedRace` の `hedgeFired` は `challengers.length > 0` のときのみ true。抑制中の champion 単独 race
+(challengers=[]) が「hedge race fired」ログや抑制再登録の判定に誤って乗らないための契約で、
+`test/hedged-fetch.test.ts` の「challenger プールが空」テストで固定している。
+
+### 7. モジュールシングルトン状態を足すときはテスト間汚染をセットで設計する (phase20.3)
+
+抑制キャッシュはモジュールシングルトンのため、テストで 'localhost' が抑制登録されると
+**後続テストの challenger fan-out 期待 (requestCount 等) が崩れる**。新しいシングルトン状態を
+導入するときは (1) `resetX()` 関数を必ず用意し、(2) `summaly()` / `scpaping` を通す全統合テスト
+ファイルの afterEach に配置する、をセットで行う (`setActiveCache(undefined)` と同じ運用)。
+また `hedgedThresholdMs: 0` は threshold が champion 決着より先に来て `isFinalError` の
+hedge skip 経路を通らなくなるため、final error を検証するテストではデフォルト閾値を使う。

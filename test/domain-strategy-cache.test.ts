@@ -10,6 +10,7 @@ import {
 	pathKeysOf,
 	DomainStrategyCache,
 	getDefaultBootstrapPath,
+	HOST_PROMOTION_THRESHOLD,
 	type DomainStrategyEntry,
 } from '@/utils/domain-strategy-cache.js';
 
@@ -210,6 +211,108 @@ describe('DomainStrategyCache (in-memory のみ)', () => {
 
 	test('constructor: compactionThreshold < 1 で RangeError', () => {
 		expect(() => new DomainStrategyCache({ compactionThreshold: 0 })).toThrow(RangeError);
+	});
+});
+
+describe('host レベル昇格 (phase20.4)', () => {
+	// redd.it 型: pathKey が個別 ID を含み、リンクごとに cache miss になるサイトの救援
+
+	test('異なる pathKey × N 勝 (非 default) で host エントリに昇格し、未知リンクが host hit する', () => {
+		const cache = new DomainStrategyCache();
+		cache.recordSuccess('redd.it/aaa', 'proxy');
+		cache.recordSuccess('redd.it/bbb', 'proxy');
+		expect(cache.lookup('https://redd.it/zzz')).toBeUndefined(); // 2 勝ではまだ
+		cache.recordSuccess('redd.it/ccc', 'proxy');
+
+		const hit = cache.lookup('https://redd.it/zzz'); // 学習に使っていない未知リンク
+		expect(hit?.hitKey).toBe('redd.it');
+		expect(hit?.entry.strategy).toBe('proxy');
+		expect(HOST_PROMOTION_THRESHOLD).toBe(3);
+	});
+
+	test('同一 pathKey の再勝利はカウントしない (異 pathKey の証拠のみ)', () => {
+		const cache = new DomainStrategyCache();
+		cache.recordSuccess('redd.it/aaa', 'proxy');
+		cache.recordSuccess('redd.it/aaa', 'proxy');
+		cache.recordSuccess('redd.it/aaa', 'proxy');
+		cache.recordSuccess('redd.it/bbb', 'proxy');
+		expect(cache.lookup('https://redd.it/zzz')).toBeUndefined(); // distinct は 2 つだけ
+	});
+
+	test('strategy が変わると昇格カウンタがリセットされる', () => {
+		const cache = new DomainStrategyCache();
+		cache.recordSuccess('redd.it/aaa', 'proxy');
+		cache.recordSuccess('redd.it/bbb', 'proxy');
+		cache.recordSuccess('redd.it/ccc', 'fallback_ua'); // リセット
+		cache.recordSuccess('redd.it/ddd', 'proxy'); // proxy カウンタは 1 から
+		cache.recordSuccess('redd.it/eee', 'proxy');
+		expect(cache.lookup('https://redd.it/zzz')).toBeUndefined();
+	});
+
+	test('default 勝利は昇格しない + カウンタをリセットする', () => {
+		const cache = new DomainStrategyCache();
+		cache.recordSuccess('example.com/a', 'default');
+		cache.recordSuccess('example.com/b', 'default');
+		cache.recordSuccess('example.com/c', 'default');
+		expect(cache.lookup('https://example.com/z')).toBeUndefined();
+
+		// default が時々成功する host は昇格の証拠を積ませない
+		cache.recordSuccess('mixed.example/a', 'proxy');
+		cache.recordSuccess('mixed.example/b', 'proxy');
+		cache.recordSuccess('mixed.example/c', 'default');
+		cache.recordSuccess('mixed.example/d', 'proxy');
+		expect(cache.lookup('https://mixed.example/z')).toBeUndefined();
+	});
+
+	test('既に host エントリがある場合は上書きしない (bootstrap 由来エントリの保護)', () => {
+		const cache = new DomainStrategyCache();
+		cache.recordSuccess('yodobashi.com', 'curl_cffi'); // bootstrap 相当の host エントリ
+		cache.recordSuccess('yodobashi.com/product/a', 'proxy');
+		cache.recordSuccess('yodobashi.com/product/b', 'proxy');
+		cache.recordSuccess('yodobashi.com/product/c', 'proxy');
+
+		// host エントリは curl_cffi のまま (specific 側の proxy 勝利では上書きされない)
+		const hit = cache.lookup('https://yodobashi.com/');
+		expect(hit?.entry.strategy).toBe('curl_cffi');
+	});
+
+	test('昇格した host エントリも N 連続失敗で破棄される (既存 invalidate 機構に乗る)', () => {
+		const cache = new DomainStrategyCache(); // consecutiveFailureThreshold default 3
+		cache.recordSuccess('redd.it/aaa', 'proxy');
+		cache.recordSuccess('redd.it/bbb', 'proxy');
+		cache.recordSuccess('redd.it/ccc', 'proxy');
+		expect(cache.lookup('https://redd.it/zzz')?.hitKey).toBe('redd.it');
+
+		cache.recordFailure('redd.it');
+		cache.recordFailure('redd.it');
+		cache.recordFailure('redd.it');
+		expect(cache.lookup('https://redd.it/zzz')).toBeUndefined();
+
+		// 破棄後の再昇格は再び N 勝が必要 (tracker は昇格時に消えている)
+		cache.recordSuccess('redd.it/ddd', 'proxy');
+		expect(cache.lookup('https://redd.it/zzz')).toBeUndefined();
+	});
+
+	test('昇格エントリは runtime JSONL に永続化される', () => {
+		const dir = mkdtempSync(join(tmpdir(), 'summaly-dsc-promo-'));
+		try {
+			const path = join(dir, 'runtime.jsonl');
+			const cache = new DomainStrategyCache({ runtimePath: path });
+			cache.recordSuccess('redd.it/aaa', 'proxy');
+			cache.recordSuccess('redd.it/bbb', 'proxy');
+			cache.recordSuccess('redd.it/ccc', 'proxy');
+
+			const lines = readFileSync(path, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l) as DomainStrategyEntry);
+			const hostLine = lines.find((e) => e.pathKey === 'redd.it');
+			expect(hostLine).toBeDefined();
+			expect(hostLine?.strategy).toBe('proxy');
+
+			// 再ロードでも host エントリが復元される
+			const cache2 = new DomainStrategyCache({ runtimePath: path });
+			expect(cache2.lookup('https://redd.it/zzz')?.hitKey).toBe('redd.it');
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
 	});
 });
 

@@ -2,7 +2,7 @@
  * src/utils/parse-failure-log.ts の単体テスト (phase10.1)。
  */
 
-import { describe, expect, test, beforeEach, afterEach } from 'vitest';
+import { describe, expect, test, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -594,6 +594,29 @@ describe('ParseFailureLog 迂回候補ログ (phase11.6)', () => {
 		expect(entry.reason).toBe('throw');
 		expect(entry.category).toBe('bot_blocked');
 		expect(entry.errorName).toBe('StatusError');
+	});
+
+	test('cap 到達で stderr に 1 回だけ警告が出る (phase20.3)', () => {
+		// 本番で blocked JSONL が cap 到達後 3 週間 silent skip されていた事故の再発防止
+		const blockedPath = join(tmpDir, 'blocked-capped.jsonl');
+		const log = new ParseFailureLog({
+			maxGroups: 10,
+			samplesPerGroup: 5,
+			blockedJsonlPath: blockedPath,
+			blockedJsonlMaxBytes: 10, // 1 行も書けないサイズ = 最初の append で cap 越え扱い
+		});
+		const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+		try {
+			log.record('https://example.com/a', 'throw', '403 Forbidden', 'StatusError', 403);
+			log.record('https://example.com/b', 'throw', '403 Forbidden', 'StatusError', 403);
+			const capWarnings = stderrSpy.mock.calls.filter((c) => String(c[0]).includes('JSONL cap reached'));
+			expect(capWarnings).toHaveLength(1); // 2 回 skip しても警告は 1 回だけ
+			expect(String(capWarnings[0][0])).toContain(blockedPath);
+		} finally {
+			stderrSpy.mockRestore();
+		}
+		// cap により 1 行も書かれていない
+		expect(existsSync(blockedPath)).toBe(false);
 	});
 
 	test('throw + 非フィルタ対象 (parse_error) は candidate JSONL + in-memory', () => {

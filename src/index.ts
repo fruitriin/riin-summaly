@@ -265,6 +265,12 @@ export type SummalyOptions = {
 	hedgedThresholdMs?: number;
 
 	/**
+	 * hedge 負の学習 (phase20.3) の抑制 TTL (ms)。全経路失敗した host はこの期間
+	 * challenger fan-out を抑制し champion のみ発火する。デフォルト 3,600,000 (1 時間)。
+	 */
+	hedgeSuppressTtlMs?: number;
+
+	/**
 	 * @internal
 	 * 経路学習キャッシュ + hedge race の記録 context を伝達する mutable side-channel。
 	 * 通常 `summaly()` 内部で `{}` が割り当てられ、`scpaping()` レイヤが書き込み、`summaly()` が
@@ -555,6 +561,7 @@ export const summaly = async (url: string, options?: SummalyOptions): Promise<Su
 		proxyFallback: opts.proxyFallback,
 		curlCffiFallback: opts.curlCffiFallback,
 		hedgedThresholdMs: opts.hedgedThresholdMs,
+		hedgeSuppressTtlMs: opts.hedgeSuppressTtlMs,
 		_cacheRecording: cacheRecording,
 		_embedBaseUrl: opts.embedBaseUrl,
 	};
@@ -647,6 +654,10 @@ function logHedgeIfFired(
 			// 各 strategy の error message (本番診断必須、phase18.1)。outcomes: 'error' の strategy について
 			// 「なぜ」が分かるよう error.message を string で出力。
 			errors: recState.hedgeErrors,
+			// phase20.3 hedge 負の学習: この全経路失敗で抑制エントリを新規登録した / 全経路 429 だった。
+			// undefined のフィールドは pino が出力しないため、登録時のみログに現れる
+			suppress_registered: recState.hedgeSuppressRegistered,
+			suppress_all_429: recState.hedgeSuppressAll429,
 			url: sanitizeUrlForLog(url),
 		},
 		'hedge race fired',
@@ -967,6 +978,7 @@ export default function (fastify: FastifyInstance, options: SummalyOptions, done
 			proxyFallback: options.proxyFallback,
 			curlCffiFallback: options.curlCffiFallback,
 			hedgedThresholdMs: options.hedgedThresholdMs,
+			hedgeSuppressTtlMs: options.hedgeSuppressTtlMs,
 		};
 		let result;
 		try {
