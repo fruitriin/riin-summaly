@@ -9,6 +9,7 @@ Unix ドメインソケット (`--unix-socket`, chmod 600) または loopback TC
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import hashlib
 import hmac
 import http.server
@@ -22,22 +23,30 @@ import signal
 import socket
 import socketserver
 import stat
+import subprocess
 import sys
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 from urllib.parse import urlparse
+import urllib.request
 
 from curl_cffi_fetcher.fetch import (
     DEFAULT_IMPERSONATE,
     DEFAULT_MAX_BYTES,
     DEFAULT_TIMEOUT_SEC,
+    IPNetwork,
+    _is_public_ip,
     execute_fetch,
 )
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8788
 DEFAULT_MAX_CONCURRENCY = 16
+HOME_RELAY_DEFAULT_MAX_CONCURRENCY = 4
+HOME_RELAY_DEFAULT_RATE_LIMIT_PER_MIN = 60
+DEFAULT_DENY_REFRESH_INTERVAL_SEC = 300.0
+DEFAULT_LOCAL_NIC_REFRESH_INTERVAL_SEC = 15.0
 DEFAULT_MAX_CONNECTIONS_MULTIPLIER = 4
 DEFAULT_REQUEST_QUEUE_SIZE = 64
 DEFAULT_REQUEST_TIMEOUT_SEC = 10.0
@@ -49,6 +58,245 @@ AUTH_WINDOW_MS = 5 * 60 * 1000
 MAX_NONCE_CACHE_SIZE = 100_000
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _UMASK_LOCK = threading.Lock()
+_IFCONFIG_INET_RE = re.compile(r"\binet6?\s+([0-9a-fA-F:.]+)(?:%[A-Za-z0-9_.-]+)?(?:/\d+)?")
+
+
+def parse_deny_cidrs(raw: str | Sequence[str] | None) -> tuple[IPNetwork, ...]:
+    """カンマ区切り文字列または文字列配列から拒否 CIDR リストを解析する。"""
+    if raw is None:
+        return ()
+    tokens: list[str] = []
+    if isinstance(raw, str):
+        tokens.extend(raw.split(","))
+    else:
+        for item in raw:
+            tokens.extend(item.split(","))
+    networks: list[IPNetwork] = []
+    seen: set[IPNetwork] = set()
+    for tok in tokens:
+        cleaned = tok.strip()
+        if not cleaned:
+            continue
+        net = ipaddress.ip_network(cleaned, strict=False)
+        if net not in seen:
+            seen.add(net)
+            networks.append(net)
+    return tuple(networks)
+
+
+def _extract_addresses_from_text(text: str) -> list[str]:
+    found: list[str] = []
+    for match in _IFCONFIG_INET_RE.finditer(text):
+        found.append(match.group(1))
+    return found
+
+
+def detect_local_global_ips() -> list[str]:
+    """外部サービスへ問い合わせず、OS 情報から自ホストのグローバル IP 一覧を検出する。"""
+    candidates: list[str] = []
+    try:
+        with open("/proc/net/if_inet6", "r", encoding="utf-8") as fp:
+            for line in fp:
+                parts = line.split()
+                if parts and len(parts[0]) == 32:
+                    try:
+                        candidates.append(str(ipaddress.IPv6Address(int(parts[0], 16))))
+                    except ValueError:
+                        pass
+    except OSError:
+        pass
+
+    for cmd in (["ip", "-o", "addr", "show"], ["ifconfig"]):
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=2.0, check=False)
+            if proc.returncode == 0 and proc.stdout:
+                candidates.extend(_extract_addresses_from_text(proc.stdout))
+                break
+        except (OSError, subprocess.SubprocessError):
+            continue
+
+    if not candidates:
+        try:
+            for _af, _socktype, _proto, _canon, sockaddr in socket.getaddrinfo(socket.gethostname(), None):
+                candidates.append(str(sockaddr[0]).split("%", 1)[0])
+        except OSError:
+            pass
+
+    result: list[str] = []
+    seen: set[str] = set()
+    for addr in candidates:
+        if addr in seen or not _is_public_ip(addr):
+            continue
+        seen.add(addr)
+        result.append(addr)
+    return result
+
+
+def fetch_wan_ip_from_url(url: str, timeout: float = 5.0) -> str | None:
+    """オプトイン指定された HTTPS エンドポイントから WAN IP を取得する。"""
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise ValueError(f"wan-ip-url must use https: scheme: {url!r}")
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 — https 限定検証済み
+            text = resp.read(256).decode("ascii", errors="ignore").strip()
+    except OSError as e:
+        sys.stderr.write(f"[curl-cffi-daemon] WARNING: failed to detect WAN IP from {url}: {e}\n")
+        sys.stderr.flush()
+        return None
+    if not _is_public_ip(text):
+        sys.stderr.write(f"[curl-cffi-daemon] WARNING: ignored non-public WAN IP value from {url}: {text!r}\n")
+        sys.stderr.flush()
+        return None
+    return text
+
+
+class HomeNetworkDenyList:
+    """静的 CIDR + ローカル NIC プレフィックス + 任意 WAN IP を定期更新して保持する拒否リスト。"""
+
+    def __init__(
+        self,
+        *,
+        static_networks: Sequence[IPNetwork] = (),
+        detect_local_nic: bool = False,
+        ipv6_prefix_len: int = 64,
+        wan_ip_url: str | None = None,
+        refresh_interval_sec: float = DEFAULT_DENY_REFRESH_INTERVAL_SEC,
+        local_nic_refresh_sec: float = DEFAULT_LOCAL_NIC_REFRESH_INTERVAL_SEC,
+        local_ip_provider: Callable[[], Sequence[str]] | None = None,
+        wan_ip_provider: Callable[[], str | None] | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if ipv6_prefix_len < 32 or ipv6_prefix_len > 128:
+            raise ValueError(f"ipv6_prefix_len must be between 32 and 128, got {ipv6_prefix_len}")
+        if wan_ip_url is not None and wan_ip_url != "":
+            parsed = urlparse(wan_ip_url)
+            if parsed.scheme != "https" or not parsed.hostname:
+                raise ValueError(f"wan-ip-url must use https: scheme: {wan_ip_url!r}")
+        if refresh_interval_sec < 0 or not math.isfinite(refresh_interval_sec):
+            raise ValueError("refresh_interval_sec must be a non-negative finite number")
+
+        self._static: tuple[IPNetwork, ...] = tuple(static_networks)
+        self._detect_local_nic = detect_local_nic
+        self._ipv6_prefix_len = ipv6_prefix_len
+        self._wan_ip_url = wan_ip_url or None
+        self._refresh_interval_sec = refresh_interval_sec
+        self._local_nic_refresh_sec = local_nic_refresh_sec
+        self._local_ip_provider = local_ip_provider or detect_local_global_ips
+        self._wan_ip_provider = wan_ip_provider
+        self._monotonic = monotonic
+
+        self._lock = threading.Lock()
+        self._local_networks: tuple[IPNetwork, ...] = ()
+        self._wan_networks: tuple[IPNetwork, ...] = ()
+        self._last_local_refresh: float | None = None
+        self._last_wan_refresh: float | None = None
+
+        self.refresh_local_nic(force=True)
+        self.refresh_wan_ip(force=True)
+
+    def _to_networks(self, ips: Sequence[str]) -> tuple[IPNetwork, ...]:
+        nets: list[IPNetwork] = []
+        seen: set[IPNetwork] = set()
+        for raw_ip in ips:
+            try:
+                ip = ipaddress.ip_address(raw_ip.strip())
+            except ValueError:
+                continue
+            if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+                ip = ip.ipv4_mapped
+            if not _is_public_ip(str(ip)):
+                continue
+            if isinstance(ip, ipaddress.IPv6Address):
+                net: IPNetwork = ipaddress.IPv6Network(f"{ip}/{self._ipv6_prefix_len}", strict=False)
+            else:
+                net = ipaddress.IPv4Network(f"{ip}/32", strict=False)
+            if net not in seen:
+                seen.add(net)
+                nets.append(net)
+        return tuple(nets)
+
+    def refresh_local_nic(self, force: bool = False) -> None:
+        if not self._detect_local_nic:
+            return
+        with self._lock:
+            now = self._monotonic()
+            if (
+                not force
+                and self._last_local_refresh is not None
+                and (now - self._last_local_refresh) < self._local_nic_refresh_sec
+            ):
+                return
+            self._last_local_refresh = now
+            ips = self._local_ip_provider()
+            self._local_networks = self._to_networks(ips)
+
+    def refresh_wan_ip(self, force: bool = False) -> None:
+        if self._wan_ip_url is None and self._wan_ip_provider is None:
+            return
+        with self._lock:
+            now = self._monotonic()
+            if (
+                not force
+                and self._last_wan_refresh is not None
+                and (now - self._last_wan_refresh) < self._refresh_interval_sec
+            ):
+                return
+            self._last_wan_refresh = now
+            detected = (
+                self._wan_ip_provider()
+                if self._wan_ip_provider is not None
+                else fetch_wan_ip_from_url(self._wan_ip_url or "")
+            )
+            if detected is not None:
+                new_nets = self._to_networks([detected])
+                # 一時失敗や不正値で既存の WAN 保護を落とさない
+                if new_nets:
+                    self._wan_networks = new_nets
+
+    def get_networks(self) -> tuple[IPNetwork, ...]:
+        self.refresh_local_nic()
+        self.refresh_wan_ip()
+        with self._lock:
+            merged: list[IPNetwork] = []
+            seen: set[IPNetwork] = set()
+            for net in (*self._static, *self._local_networks, *self._wan_networks):
+                if net not in seen:
+                    seen.add(net)
+                    merged.append(net)
+            return tuple(merged)
+
+
+class SlidingWindowRateLimiter:
+    """単一プロセスのスライディングウィンドウ型レートリミッタ（自宅回線保護用）。"""
+
+    def __init__(
+        self,
+        max_requests: int,
+        window_sec: float = 60.0,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if max_requests < 1:
+            raise ValueError("max_requests must be >= 1")
+        if window_sec <= 0 or not math.isfinite(window_sec):
+            raise ValueError("window_sec must be a positive finite number")
+        self._max_requests = max_requests
+        self._window_sec = window_sec
+        self._monotonic = monotonic
+        self._lock = threading.Lock()
+        self._timestamps: deque[float] = deque()
+
+    def allow(self) -> bool:
+        with self._lock:
+            now = self._monotonic()
+            cutoff = now - self._window_sec
+            while self._timestamps and self._timestamps[0] <= cutoff:
+                self._timestamps.popleft()
+            if len(self._timestamps) >= self._max_requests:
+                return False
+            self._timestamps.append(now)
+            return True
 
 
 def is_loopback_host(host: str) -> bool:
@@ -211,6 +459,7 @@ def _make_handler(
     max_concurrency: int,
     fetcher: Callable[..., tuple[dict[str, Any], int]],
     request_timeout: float = DEFAULT_REQUEST_TIMEOUT_SEC,
+    rate_limiter: SlidingWindowRateLimiter | None = None,
 ) -> type[http.server.BaseHTTPRequestHandler]:
     class DaemonRequestHandler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -295,6 +544,11 @@ def _make_handler(
                 params = _parse_fetch_payload(raw_body, default_impersonate)
             except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as e:
                 self._send_json(400, {"error": str(e), "category": "invalid_url"})
+                return
+
+            # 認証通過後にレート制限を判定し、未認証リクエストによる枠消費を防ぐ
+            if rate_limiter is not None and not rate_limiter.allow():
+                self._send_json(429, {"error": "rate limit exceeded", "category": "overloaded"})
                 return
 
             if not semaphore.acquire(blocking=False):
@@ -449,6 +703,11 @@ def create_daemon_server(
     request_timeout: float = DEFAULT_REQUEST_TIMEOUT_SEC,
     default_impersonate: str = DEFAULT_IMPERSONATE,
     secret: str | None = None,
+    require_auth: bool = False,
+    strict_public_ip: bool = False,
+    deny_list: HomeNetworkDenyList | None = None,
+    rate_limit_per_min: int = 0,
+    monotonic: Callable[[], float] = time.monotonic,
     fetcher: Callable[..., tuple[dict[str, Any], int]] = execute_fetch,
     now_ms: Callable[[], int] | None = None,
 ) -> http.server.HTTPServer:
@@ -462,6 +721,11 @@ def create_daemon_server(
         raise ValueError("max_connections must be >= 1")
     if request_timeout <= 0 or not math.isfinite(request_timeout):
         raise ValueError("request_timeout must be a positive finite number")
+    if rate_limit_per_min < 0:
+        raise ValueError("rate_limit_per_min must be >= 0")
+
+    if require_auth and not secret:
+        raise ValueError("SUMMALY_HOME_RELAY_SECRET or SUMMALY_DAEMON_SECRET is required")
 
     if not unix_socket:
         if not is_loopback_host(host):
@@ -475,6 +739,25 @@ def create_daemon_server(
             )
             sys.stderr.flush()
 
+    effective_fetcher = fetcher
+    if fetcher is execute_fetch and (strict_public_ip or deny_list is not None):
+        deny_provider = deny_list.get_networks if deny_list is not None else None
+
+        def _guarded_fetch(**kwargs: Any) -> tuple[dict[str, Any], int]:
+            return execute_fetch(
+                **kwargs,
+                strict_public_ip=strict_public_ip,
+                deny_networks_provider=deny_provider,
+            )
+
+        effective_fetcher = _guarded_fetch
+
+    rate_limiter = (
+        SlidingWindowRateLimiter(rate_limit_per_min, window_sec=60.0, monotonic=monotonic)
+        if rate_limit_per_min > 0
+        else None
+    )
+
     authenticator = DaemonAuthenticator(secret=secret, now_ms=now_ms)
     semaphore = threading.BoundedSemaphore(max_concurrency)
     handler_cls = _make_handler(
@@ -482,8 +765,9 @@ def create_daemon_server(
         semaphore=semaphore,
         default_impersonate=default_impersonate,
         max_concurrency=max_concurrency,
-        fetcher=fetcher,
+        fetcher=effective_fetcher,
         request_timeout=request_timeout,
+        rate_limiter=rate_limiter,
     )
     if unix_socket:
         return ThreadingUnixHTTPServer(unix_socket, handler_cls, max_connections=effective_max_connections)
@@ -498,24 +782,108 @@ def main() -> None:
     parser.add_argument(
         "--max-concurrency",
         type=int,
-        default=DEFAULT_MAX_CONCURRENCY,
-        help=f"同時実行数上限 (default: {DEFAULT_MAX_CONCURRENCY}、超過時は 503)",
+        default=None,
+        help=f"同時実行数上限 (既定: 通常 {DEFAULT_MAX_CONCURRENCY} / --home-relay {HOME_RELAY_DEFAULT_MAX_CONCURRENCY}、超過時は 503)",
     )
     parser.add_argument(
         "--impersonate",
         default=DEFAULT_IMPERSONATE,
         help=f"デフォルト impersonate target (default: {DEFAULT_IMPERSONATE})",
     )
+    parser.add_argument(
+        "--home-relay",
+        action="store_true",
+        help="自宅リレー向け安全プリセット (strict-public-ip / require-auth / deny-local-nic / 同時4 / 毎分60)",
+    )
+    parser.add_argument(
+        "--strict-public-ip",
+        action="store_true",
+        help="SUMMALY_ALLOW_PRIVATE_IP を無視して常に public IP 検証を強制する",
+    )
+    parser.add_argument(
+        "--require-auth",
+        action="store_true",
+        help="loopback / UDS でも HMAC シークレット未設定なら起動を拒否する",
+    )
+    parser.add_argument(
+        "--deny-cidrs",
+        default=os.environ.get("SUMMALY_DENY_CIDRS"),
+        help="追加で拒否する CIDR 一覧（カンマ区切り、環境変数 SUMMALY_DENY_CIDRS からも読込）",
+    )
+    parser.add_argument(
+        "--deny-local-nic",
+        action="store_true",
+        help="ローカル NIC のグローバル IPv4 / IPv6 プレフィックスを自動拒否する（外部通信なし）",
+    )
+    parser.add_argument(
+        "--ipv6-prefix-len",
+        type=int,
+        default=64,
+        help="--deny-local-nic 時に拒否するグローバル IPv6 プレフィックス長 (default: 64)",
+    )
+    parser.add_argument(
+        "--wan-ip-url",
+        default=None,
+        help="オプトイン: 自宅 WAN IP を定期検出する HTTPS URL（未指定なら外部問い合わせを行わない）",
+    )
+    parser.add_argument(
+        "--deny-refresh-interval",
+        type=float,
+        default=DEFAULT_DENY_REFRESH_INTERVAL_SEC,
+        help=f"--wan-ip-url の再検出間隔秒 (default: {DEFAULT_DENY_REFRESH_INTERVAL_SEC})",
+    )
+    parser.add_argument(
+        "--rate-limit-per-min",
+        type=int,
+        default=None,
+        help=f"毎分あたりの POST /fetch 上限 (0 で無制限、--home-relay 既定: {HOME_RELAY_DEFAULT_RATE_LIMIT_PER_MIN})",
+    )
     args = parser.parse_args()
 
-    secret = os.environ.get("SUMMALY_DAEMON_SECRET") or None
+    is_home_relay = bool(args.home_relay)
+    strict_public_ip = bool(args.strict_public_ip or is_home_relay)
+    require_auth = bool(args.require_auth or is_home_relay)
+    deny_local_nic = bool(args.deny_local_nic or is_home_relay)
+    effective_max_concurrency = (
+        args.max_concurrency
+        if args.max_concurrency is not None
+        else (HOME_RELAY_DEFAULT_MAX_CONCURRENCY if is_home_relay else DEFAULT_MAX_CONCURRENCY)
+    )
+    effective_rate_limit = (
+        args.rate_limit_per_min
+        if args.rate_limit_per_min is not None
+        else (HOME_RELAY_DEFAULT_RATE_LIMIT_PER_MIN if is_home_relay else 0)
+    )
+
+    static_deny = parse_deny_cidrs(args.deny_cidrs)
+    deny_list = (
+        HomeNetworkDenyList(
+            static_networks=static_deny,
+            detect_local_nic=deny_local_nic,
+            ipv6_prefix_len=args.ipv6_prefix_len,
+            wan_ip_url=args.wan_ip_url,
+            refresh_interval_sec=args.deny_refresh_interval,
+        )
+        if (static_deny or deny_local_nic or args.wan_ip_url)
+        else None
+    )
+
+    secret = (
+        (os.environ.get("SUMMALY_HOME_RELAY_SECRET") or os.environ.get("SUMMALY_DAEMON_SECRET") or None)
+        if is_home_relay
+        else (os.environ.get("SUMMALY_DAEMON_SECRET") or None)
+    )
     server = create_daemon_server(
         unix_socket=args.unix_socket,
         host=args.host,
         port=args.port,
-        max_concurrency=args.max_concurrency,
+        max_concurrency=effective_max_concurrency,
         default_impersonate=args.impersonate,
         secret=secret,
+        require_auth=require_auth,
+        strict_public_ip=strict_public_ip,
+        deny_list=deny_list,
+        rate_limit_per_min=effective_rate_limit,
     )
 
     def _handle_signal(_signum: int, _frame: Any) -> None:
@@ -526,7 +894,11 @@ def main() -> None:
 
     bind_desc = args.unix_socket if args.unix_socket else f"http://{args.host}:{args.port}"
     auth_desc = "enabled" if secret else "disabled"
-    sys.stderr.write(f"[curl-cffi-daemon] listening on {bind_desc} (hmac={auth_desc}, max={args.max_concurrency})\n")
+    sys.stderr.write(
+        f"[curl-cffi-daemon] listening on {bind_desc} "
+        f"(hmac={auth_desc}, max={effective_max_concurrency}, rpm={effective_rate_limit}, "
+        f"strict_public_ip={strict_public_ip})\n"
+    )
     sys.stderr.flush()
     try:
         server.serve_forever()

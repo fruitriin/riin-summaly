@@ -15,8 +15,10 @@ import os
 import socket
 import sys
 import time
-from typing import Any
+from typing import Any, Callable, Sequence
 from urllib.parse import urljoin, urlparse
+
+IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 
 try:
     from curl_cffi import CurlHttpVersion, CurlOpt, requests  # type: ignore[import-not-found]
@@ -82,13 +84,35 @@ def normalize_hostname_ascii(host: str) -> str:
         raise PermissionError(f"invalid hostname: {host!r}: {e}") from e
 
 
-def assert_public_ip(url: str) -> list[str] | None:
-    """URL のホストを名前解決し、全結果が public unicast であることを検証して IP 一覧を返す。
+def _matches_deny_networks(ip_str: str, deny_networks: Sequence[IPNetwork]) -> IPNetwork | None:
+    """IP が静的・動的な拒否 CIDR リストに一致するかを判定する（IPv4-mapped IPv6 を展開）。"""
+    if not deny_networks:
+        return None
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return None
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    for net in deny_networks:
+        if ip.version == net.version and ip in net:
+            return net
+    return None
 
-    `SUMMALY_ALLOW_PRIVATE_IP=true` 時や IP リテラル指定時は `CURLOPT_RESOLVE` 固定不要のため `None` を返す。
-    1 件でも非 public IP が含まれる場合は `PermissionError` を送出する。
+
+def assert_public_ip(
+    url: str,
+    *,
+    strict_public_ip: bool = False,
+    deny_networks: Sequence[IPNetwork] = (),
+) -> list[str] | None:
+    """URL のホストを名前解決し、全結果が public unicast かつ拒否リスト外であることを検証して IP 一覧を返す。
+
+    `strict_public_ip=True` では `SUMMALY_ALLOW_PRIVATE_IP` を常に無視する。
+    `SUMMALY_ALLOW_PRIVATE_IP=true`（非 strict 時）や IP リテラル指定時は `CURLOPT_RESOLVE` 固定不要のため `None` を返す。
+    1 件でも非 public IP または拒否 CIDR 一致が含まれる場合は `PermissionError` を送出する。
     """
-    if os.environ.get("SUMMALY_ALLOW_PRIVATE_IP", "").lower() == "true":
+    if not strict_public_ip and os.environ.get("SUMMALY_ALLOW_PRIVATE_IP", "").lower() == "true":
         return None
     host = urlparse(url).hostname
     if host is None or host == "":
@@ -98,6 +122,9 @@ def assert_public_ip(url: str) -> list[str] | None:
         ipaddress.ip_address(ascii_host)
         if not _is_public_ip(ascii_host):
             raise PermissionError(f"private IP rejected: {ascii_host}")
+        matched = _matches_deny_networks(ascii_host, deny_networks)
+        if matched is not None:
+            raise PermissionError(f"denied network rejected: {ascii_host} matched {matched}")
         return None
     except ValueError:
         pass
@@ -113,6 +140,9 @@ def assert_public_ip(url: str) -> list[str] | None:
         ip_str = str(sockaddr[0])
         if not _is_public_ip(ip_str):
             raise PermissionError(f"private IP rejected: {ascii_host} resolved to {ip_str}")
+        matched = _matches_deny_networks(ip_str, deny_networks)
+        if matched is not None:
+            raise PermissionError(f"denied network rejected: {ascii_host} resolved to {ip_str} (matched {matched})")
         if ip_str not in seen:
             seen.add(ip_str)
             resolved_ips.append(ip_str)
@@ -211,6 +241,10 @@ def fetch(
     max_bytes: int,
     extra_headers: dict[str, str] | None = None,
     http1_fallback: bool = True,
+    *,
+    strict_public_ip: bool = False,
+    deny_networks: Sequence[IPNetwork] = (),
+    deny_networks_provider: Callable[[], Sequence[IPNetwork]] | None = None,
 ) -> dict[str, Any]:
     """curl_cffi で URL を取得して結果 dict を返す。例外は呼び出し側で分類する。
 
@@ -233,7 +267,12 @@ def fetch(
             if parsed.scheme != "https" or not parsed.hostname:
                 raise PermissionError(f"https only (rejected URL: {current_url})")
             ascii_host = normalize_hostname_ascii(parsed.hostname)
-            resolved_ips = assert_public_ip(current_url)
+            active_deny = deny_networks_provider() if deny_networks_provider is not None else deny_networks
+            resolved_ips = assert_public_ip(
+                current_url,
+                strict_public_ip=strict_public_ip,
+                deny_networks=active_deny,
+            )
             curl_opts: dict[Any, Any] = {
                 CurlOpt.PROXY: "",
                 CurlOpt.NOPROXY: "*",
@@ -304,6 +343,10 @@ def execute_fetch(
     max_bytes: int = DEFAULT_MAX_BYTES,
     extra_headers: dict[str, str] | None = None,
     http1_fallback: bool = True,
+    *,
+    strict_public_ip: bool = False,
+    deny_networks: Sequence[IPNetwork] = (),
+    deny_networks_provider: Callable[[], Sequence[IPNetwork]] | None = None,
 ) -> tuple[dict[str, Any], int]:
     """URL 検証・取得・例外の JSON 変換を共通化する（戻り値は `(payload, cli_exit_code)`）。"""
     parsed_initial = urlparse(url)
@@ -318,6 +361,9 @@ def execute_fetch(
             max_bytes=max_bytes,
             extra_headers=extra_headers,
             http1_fallback=http1_fallback,
+            strict_public_ip=strict_public_ip,
+            deny_networks=deny_networks,
+            deny_networks_provider=deny_networks_provider,
         )
         return result, 0
     except PermissionError as e:

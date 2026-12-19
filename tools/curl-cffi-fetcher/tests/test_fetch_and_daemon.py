@@ -665,5 +665,198 @@ class TestDaemon(unittest.TestCase):
             self.assertFalse(os.path.exists(stale_sock))
 
 
+class TestHomeRelayGuards(unittest.TestCase):
+    def test_strict_public_ip_ignores_allow_private_env(self) -> None:
+        with patch.dict(os.environ, {"SUMMALY_ALLOW_PRIVATE_IP": "true"}):
+            with self.assertRaises(PermissionError):
+                fetch_mod.assert_public_ip("https://127.0.0.1/", strict_public_ip=True)
+            infos = [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("192.168.1.1", 0))]
+            with patch.object(socket, "getaddrinfo", return_value=infos):
+                with self.assertRaises(PermissionError):
+                    fetch_mod.assert_public_ip("https://router.example/", strict_public_ip=True)
+
+    def test_static_deny_cidrs_blocks_v4_v6_and_v4_mapped(self) -> None:
+        deny = daemon.parse_deny_cidrs("93.184.216.0/24, 2606:2800:220::/48")
+        with self.assertRaisesRegex(PermissionError, "denied network rejected"):
+            fetch_mod.assert_public_ip("https://93.184.216.42/", deny_networks=deny)
+        with self.assertRaisesRegex(PermissionError, "denied network rejected"):
+            fetch_mod.assert_public_ip("https://[2606:2800:220:1::9]/", deny_networks=deny)
+        with self.assertRaisesRegex(PermissionError, "denied network rejected"):
+            fetch_mod.assert_public_ip("https://[::ffff:93.184.216.7]/", deny_networks=deny)
+
+        # 一致しない public IP は通過する
+        self.assertIsNone(fetch_mod.assert_public_ip("https://1.1.1.1/", deny_networks=deny))
+
+        infos = [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("93.184.216.99", 0))]
+        with patch.object(socket, "getaddrinfo", return_value=infos):
+            payload, exit_code = fetch_mod.execute_fetch("https://hairpin.example/", deny_networks=deny)
+        self.assertEqual(exit_code, 5)
+        self.assertEqual(payload["category"], "ssrf_blocked")
+        self.assertIn("denied network rejected", payload["error"])
+
+    def test_home_network_deny_list_local_nic_ipv6_prefix_and_rotation(self) -> None:
+        now = [100.0]
+        nic_ips = [["2606:2800:220:1::10"]]
+
+        deny_list = daemon.HomeNetworkDenyList(
+            detect_local_nic=True,
+            ipv6_prefix_len=64,
+            local_nic_refresh_sec=15.0,
+            local_ip_provider=lambda: nic_ips[0],
+            monotonic=lambda: now[0],
+        )
+
+        # 同一 /64 プレフィックス内の別機器は拒否、別プレフィックスは許可
+        with self.assertRaisesRegex(PermissionError, "denied network rejected"):
+            fetch_mod.assert_public_ip(
+                "https://[2606:2800:220:1::99]/",
+                strict_public_ip=True,
+                deny_networks=deny_list.get_networks(),
+            )
+        self.assertIsNone(
+            fetch_mod.assert_public_ip(
+                "https://[2606:4700:4700::1111]/",
+                strict_public_ip=True,
+                deny_networks=deny_list.get_networks(),
+            )
+        )
+
+        # プレフィックス変化後、リフレッシュ間隔経過で新しい /64 を即座に拒否
+        nic_ips[0] = ["2606:2800:aaaa:bbbb::1"]
+        now[0] = 116.0
+        with self.assertRaisesRegex(PermissionError, "denied network rejected"):
+            fetch_mod.assert_public_ip(
+                "https://[2606:2800:aaaa:bbbb::42]/",
+                strict_public_ip=True,
+                deny_networks=deny_list.get_networks(),
+            )
+
+    def test_home_network_deny_list_wan_ip_opt_in_and_retention(self) -> None:
+        # 既定（wan_ip_url=None）では外部 HTTP 呼び出しを行わない
+        with patch.object(daemon, "fetch_wan_ip_from_url") as mock_fetch:
+            dl_default = daemon.HomeNetworkDenyList(detect_local_nic=False)
+            self.assertEqual(dl_default.get_networks(), ())
+            mock_fetch.assert_not_called()
+
+        # 非 https の wan_ip_url は拒否
+        with self.assertRaises(ValueError):
+            daemon.HomeNetworkDenyList(wan_ip_url="http://api.ipify.org/")
+
+        now = [0.0]
+        wan_seq: list[str | None] = ["93.184.216.42"]
+        deny_list = daemon.HomeNetworkDenyList(
+            detect_local_nic=False,
+            refresh_interval_sec=300.0,
+            wan_ip_provider=lambda: wan_seq[0],
+            monotonic=lambda: now[0],
+        )
+
+        # 初期 WAN IP は拒否
+        with self.assertRaisesRegex(PermissionError, "denied network rejected"):
+            fetch_mod.assert_public_ip("https://93.184.216.42/", deny_networks=deny_list.get_networks())
+
+        # 一時失敗 (None) でも直前の WAN IP 保護は落とさない
+        wan_seq[0] = None
+        now[0] = 301.0
+        with self.assertRaisesRegex(PermissionError, "denied network rejected"):
+            fetch_mod.assert_public_ip("https://93.184.216.42/", deny_networks=deny_list.get_networks())
+
+        # WAN IP ローテーション後は新 IP を拒否
+        wan_seq[0] = "1.0.0.1"
+        now[0] = 602.0
+        with self.assertRaisesRegex(PermissionError, "denied network rejected"):
+            fetch_mod.assert_public_ip("https://1.0.0.1/", deny_networks=deny_list.get_networks())
+
+    def test_redirect_hop_reevaluates_dynamic_deny_list(self) -> None:
+        nic_ips = [["2606:2800:220:1::1"]]
+        deny_list = daemon.HomeNetworkDenyList(
+            detect_local_nic=True,
+            ipv6_prefix_len=64,
+            local_nic_refresh_sec=0.0,
+            local_ip_provider=lambda: nic_ips[0],
+        )
+
+        def fake_getaddrinfo(host: str, _port: Any):
+            if host == "public.example":
+                return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("93.184.216.34", 0))]
+            if host == "home-v6.example":
+                return [(socket.AF_INET6, socket.SOCK_STREAM, 0, "", ("2606:2800:220:1::77", 0, 0, 0))]
+            raise AssertionError(f"unexpected host: {host}")
+
+        def handler(_session: FakeSession, call: dict[str, Any]) -> FakeResponse:
+            self.assertEqual(call["url"], "https://public.example/go")
+            return FakeResponse(302, headers={"location": "https://home-v6.example/admin"})
+
+        with (
+            patch.object(socket, "getaddrinfo", side_effect=fake_getaddrinfo),
+            patch.object(fetch_mod.requests, "Session", side_effect=lambda **_kw: FakeSession(handler)),
+        ):
+            payload, exit_code = fetch_mod.execute_fetch(
+                "https://public.example/go",
+                strict_public_ip=True,
+                deny_networks_provider=deny_list.get_networks,
+            )
+        self.assertEqual(exit_code, 5)
+        self.assertEqual(payload["category"], "ssrf_blocked")
+        self.assertIn("denied network rejected", payload["error"])
+
+    def test_require_auth_and_rate_limiter_on_daemon(self) -> None:
+        with self.assertRaises(ValueError):
+            daemon.create_daemon_server(host="127.0.0.1", port=0, secret=None, require_auth=True)
+
+        with tempfile.TemporaryDirectory(prefix="hr-") as tmpdir:
+            with self.assertRaises(ValueError):
+                daemon.create_daemon_server(unix_socket=os.path.join(tmpdir, "d.sock"), secret=None, require_auth=True)
+
+        secret = "home-relay-secret"
+        now_ms = int(time.time() * 1000)
+        mono = [0.0]
+        server = daemon.create_daemon_server(
+            host="127.0.0.1",
+            port=0,
+            secret=secret,
+            require_auth=True,
+            rate_limit_per_min=2,
+            monotonic=lambda: mono[0],
+            now_ms=lambda: now_ms,
+            fetcher=lambda **kw: (
+                {"status": 200, "final_url": kw["url"], "content_type": "text/html", "headers": {}, "body": "ok"},
+                0,
+            ),
+        )
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            def post_fetch(nonce: str, use_sig: bool = True) -> int:
+                raw = json.dumps({"url": "https://example.com/"}).encode("utf-8")
+                headers = {"Content-Type": "application/json"}
+                if use_sig:
+                    ts = str(now_ms)
+                    headers["X-Summaly-Ts"] = ts
+                    headers["X-Summaly-Nonce"] = nonce
+                    headers["X-Summaly-Sig"] = daemon.compute_v2_signature(secret, "POST", "/fetch", ts, nonce, raw)
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    conn.request("POST", "/fetch", body=raw, headers=headers)
+                    resp = conn.getresponse()
+                    resp.read()
+                    return resp.status
+                finally:
+                    conn.close()
+
+            # 未認証は 403 になりレート枠を消費しない
+            self.assertEqual(post_fetch("unauth", use_sig=False), 403)
+            self.assertEqual(post_fetch("n1"), 200)
+            self.assertEqual(post_fetch("n2"), 200)
+            self.assertEqual(post_fetch("n3"), 429)
+
+            mono[0] = 61.0
+            self.assertEqual(post_fetch("n4"), 200)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()
