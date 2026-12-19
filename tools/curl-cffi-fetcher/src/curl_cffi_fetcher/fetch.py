@@ -67,6 +67,21 @@ def _is_public_ip(ip_str: str) -> bool:
     return True
 
 
+def normalize_hostname_ascii(host: str) -> str:
+    """ホスト名を IDNA/punycode ASCII 小文字へ正規化する（IP リテラルはそのまま返す）。"""
+    try:
+        ipaddress.ip_address(host)
+        return host
+    except ValueError:
+        pass
+    if host.isascii():
+        return host.lower()
+    try:
+        return host.encode("idna").decode("ascii").lower()
+    except UnicodeError as e:
+        raise PermissionError(f"invalid hostname: {host!r}: {e}") from e
+
+
 def assert_public_ip(url: str) -> list[str] | None:
     """URL のホストを名前解決し、全結果が public unicast であることを検証して IP 一覧を返す。
 
@@ -78,25 +93,26 @@ def assert_public_ip(url: str) -> list[str] | None:
     host = urlparse(url).hostname
     if host is None or host == "":
         raise PermissionError("invalid URL: no hostname")
+    ascii_host = normalize_hostname_ascii(host)
     try:
-        ipaddress.ip_address(host)
-        if not _is_public_ip(host):
-            raise PermissionError(f"private IP rejected: {host}")
+        ipaddress.ip_address(ascii_host)
+        if not _is_public_ip(ascii_host):
+            raise PermissionError(f"private IP rejected: {ascii_host}")
         return None
     except ValueError:
         pass
     try:
-        infos = socket.getaddrinfo(host, None)
+        infos = socket.getaddrinfo(ascii_host, None)
     except socket.gaierror as e:
-        raise PermissionError(f"DNS resolution failed for {host}: {e}") from e
+        raise PermissionError(f"DNS resolution failed for {ascii_host}: {e}") from e
     if not infos:
-        raise PermissionError(f"DNS resolution returned no results for {host}")
+        raise PermissionError(f"DNS resolution returned no results for {ascii_host}")
     resolved_ips: list[str] = []
     seen: set[str] = set()
     for _af, _socktype, _proto, _canon, sockaddr in infos:
         ip_str = str(sockaddr[0])
         if not _is_public_ip(ip_str):
-            raise PermissionError(f"private IP rejected: {host} resolved to {ip_str}")
+            raise PermissionError(f"private IP rejected: {ascii_host} resolved to {ip_str}")
         if ip_str not in seen:
             seen.add(ip_str)
             resolved_ips.append(ip_str)
@@ -209,20 +225,25 @@ def fetch(
     used_http1_fallback = False
     http_version: Any = None
 
-    with requests.Session(impersonate=impersonate) as session:  # type: ignore[arg-type]
+    # 環境変数プロキシ経由だと RESOLVE 固定が効かないため trust_env=False と libcurl 側の無効化を併用する
+    with requests.Session(impersonate=impersonate, trust_env=False) as session:  # type: ignore[arg-type]
         hop = 0
         while hop <= MAX_REDIRECTS:
             parsed = urlparse(current_url)
             if parsed.scheme != "https" or not parsed.hostname:
                 raise PermissionError(f"https only (rejected URL: {current_url})")
+            ascii_host = normalize_hostname_ascii(parsed.hostname)
             resolved_ips = assert_public_ip(current_url)
+            curl_opts: dict[Any, Any] = {
+                CurlOpt.PROXY: "",
+                CurlOpt.NOPROXY: "*",
+            }
             if resolved_ips:
                 port = parsed.port or 443
-                resolve_entry = format_resolve_entry(parsed.hostname, port, resolved_ips)
+                resolve_entry = format_resolve_entry(ascii_host, port, resolved_ips)
                 # curl_cffi 0.15 の Session.get は curl_options 引数を受けず属性から読み取る
-                session.curl_options = {CurlOpt.RESOLVE: [resolve_entry]}
-            else:
-                session.curl_options = {}
+                curl_opts[CurlOpt.RESOLVE] = [resolve_entry]
+            session.curl_options = curl_opts
 
             remaining = deadline - time.monotonic()
             if remaining <= 0:

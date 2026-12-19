@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import http.client
+import io
 import json
 import os
 import socket
@@ -132,7 +133,10 @@ class TestAssertPublicIpAndResolve(unittest.TestCase):
             self.assertEqual(session.cookies.get("sid"), "abc")
             return FakeResponse(200, body=b"<html>done</html>")
 
-        def make_session(**_kwargs: Any) -> FakeSession:
+        session_kwargs: list[dict[str, Any]] = []
+
+        def make_session(**kwargs: Any) -> FakeSession:
+            session_kwargs.append(kwargs)
             s = FakeSession(handler)
             sessions_created.append(s)
             return s
@@ -146,10 +150,62 @@ class TestAssertPublicIpAndResolve(unittest.TestCase):
         self.assertEqual(res["status"], 200)
         self.assertEqual(res["final_url"], "https://next.example:8443/b")
         self.assertEqual(len(sessions_created), 1)
+        self.assertIs(session_kwargs[0].get("trust_env"), False)
         calls = sessions_created[0].calls
         self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0]["curl_options"][CurlOpt.PROXY], "")
+        self.assertEqual(calls[0]["curl_options"][CurlOpt.NOPROXY], "*")
         self.assertEqual(calls[0]["curl_options"][CurlOpt.RESOLVE], ["start.example:443:93.184.216.10"])
+        self.assertEqual(calls[1]["curl_options"][CurlOpt.PROXY], "")
+        self.assertEqual(calls[1]["curl_options"][CurlOpt.NOPROXY], "*")
         self.assertEqual(calls[1]["curl_options"][CurlOpt.RESOLVE], ["next.example:8443:93.184.216.20"])
+
+    def test_fetch_disables_proxy_even_for_ip_literal(self) -> None:
+        sessions_created: list[FakeSession] = []
+        session_kwargs: list[dict[str, Any]] = []
+
+        def make_session(**kwargs: Any) -> FakeSession:
+            session_kwargs.append(kwargs)
+            s = FakeSession(lambda _s, _c: FakeResponse(200, body=b"<html>ok</html>"))
+            sessions_created.append(s)
+            return s
+
+        with patch.object(fetch_mod.requests, "Session", side_effect=make_session):
+            res = fetch_mod.fetch("https://93.184.216.34/", "chrome", 10.0, 1024 * 1024)
+
+        self.assertEqual(res["status"], 200)
+        self.assertIs(session_kwargs[0].get("trust_env"), False)
+        opts = sessions_created[0].calls[0]["curl_options"]
+        self.assertEqual(opts[CurlOpt.PROXY], "")
+        self.assertEqual(opts[CurlOpt.NOPROXY], "*")
+        self.assertNotIn(CurlOpt.RESOLVE, opts)
+
+    def test_idn_hostname_normalized_to_punycode_for_dns_and_resolve(self) -> None:
+        seen_hosts: list[str] = []
+        sessions_created: list[FakeSession] = []
+
+        def fake_getaddrinfo(host: str, _port: Any):
+            seen_hosts.append(host)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("93.184.216.34", 0))]
+
+        def make_session(**kwargs: Any) -> FakeSession:
+            self.assertIs(kwargs.get("trust_env"), False)
+            s = FakeSession(lambda _s, _c: FakeResponse(200, body=b"<html>idn</html>"))
+            sessions_created.append(s)
+            return s
+
+        with (
+            patch.object(socket, "getaddrinfo", side_effect=fake_getaddrinfo),
+            patch.object(fetch_mod.requests, "Session", side_effect=make_session),
+        ):
+            res = fetch_mod.fetch("https://例え.jp/path", "chrome", 10.0, 1024 * 1024)
+
+        self.assertEqual(res["status"], 200)
+        self.assertEqual(seen_hosts, ["xn--r8jz45g.jp"])
+        self.assertEqual(
+            sessions_created[0].calls[0]["curl_options"][CurlOpt.RESOLVE],
+            ["xn--r8jz45g.jp:443:93.184.216.34"],
+        )
 
 
 class TestHttp1Fallback(unittest.TestCase):
@@ -291,6 +347,34 @@ class TestDaemon(unittest.TestCase):
             status, _ = send("POST", "/fetch", req_body, signed_headers(req_body, "nonce-3", ts=now_ms - 600_000))
             self.assertEqual(status, 403)
 
+            # Content-Type 不正 / 欠落 → 415、application/json; charset=utf-8 は許可
+            status, _ = send("POST", "/fetch", req_body, {"Content-Type": "text/plain"})
+            self.assertEqual(status, 415)
+            status, _ = send("POST", "/fetch", req_body, {})
+            self.assertEqual(status, 415)
+            hdrs_charset = signed_headers(req_body, "nonce-charset")
+            hdrs_charset["Content-Type"] = "application/json; charset=utf-8"
+            status, _ = send("POST", "/fetch", req_body, hdrs_charset)
+            self.assertEqual(status, 200)
+
+            # 非 ASCII 署名は TypeError ではなく 403
+            auth = daemon.DaemonAuthenticator(secret=secret, now_ms=lambda: now_ms)
+            ok, _reason = auth.verify(
+                "POST",
+                "/fetch",
+                {"X-Summaly-Ts": str(now_ms), "X-Summaly-Nonce": "non-ascii", "X-Summaly-Sig": "あ" * 64},
+                req_body,
+            )
+            self.assertFalse(ok)
+            bad_sig_hdrs = {
+                "Content-Type": "application/json",
+                "X-Summaly-Ts": str(now_ms),
+                "X-Summaly-Nonce": "non-ascii-http",
+                "X-Summaly-Sig": "\xe9" * 64,
+            }
+            status, _ = send("POST", "/fetch", req_body, bad_sig_hdrs)
+            self.assertEqual(status, 403)
+
             # 同時実行数上限超過 → 503
             slow_body = json.dumps({"url": "https://slow.example/"}).encode("utf-8")
             t_slow = threading.Thread(
@@ -304,6 +388,207 @@ class TestDaemon(unittest.TestCase):
             self.assertEqual(body["category"], "overloaded")
             gate.set()
             t_slow.join(timeout=2.0)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_auth_policy_non_loopback_and_loopback_warning(self) -> None:
+        for host in ["0.0.0.0", "192.168.1.10"]:
+            with self.assertRaises(ValueError):
+                daemon.create_daemon_server(host=host, port=0, secret=None)
+
+        # secret があれば非 loopback の検証を通過する（bind はテスト環境で失敗し得るので mock）
+        with patch.object(daemon, "_DaemonTCPServer") as mock_tcp:
+            daemon.create_daemon_server(host="0.0.0.0", port=8788, secret="real-secret")
+            mock_tcp.assert_called_once()
+
+        stderr_buf = io.StringIO()
+        with patch("sys.stderr", stderr_buf):
+            server = daemon.create_daemon_server(host="127.0.0.1", port=0, secret=None)
+            server.server_close()
+        self.assertIn("WARNING", stderr_buf.getvalue())
+        self.assertIn("SUMMALY_DAEMON_SECRET", stderr_buf.getvalue())
+
+    def test_max_bytes_clamped_to_10_mib(self) -> None:
+        seen_max_bytes: list[int] = []
+
+        def fake_fetcher(**kwargs: Any) -> tuple[dict[str, Any], int]:
+            seen_max_bytes.append(kwargs["max_bytes"])
+            return {"status": 200, "final_url": kwargs["url"], "content_type": "text/html", "headers": {}, "body": "ok"}, 0
+
+        server = daemon.create_daemon_server(host="127.0.0.1", port=0, secret="s", fetcher=fake_fetcher)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            now_ms = int(time.time() * 1000)
+            body = json.dumps({"url": "https://example.com/", "max_bytes": 20 * 1024 * 1024}).encode("utf-8")
+            ts = str(now_ms)
+            sig = daemon.compute_v2_signature("s", "POST", "/fetch", ts, "n1", body)
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.request(
+                    "POST",
+                    "/fetch",
+                    body=body,
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-Summaly-Ts": ts,
+                        "X-Summaly-Nonce": "n1",
+                        "X-Summaly-Sig": sig,
+                    },
+                )
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 200)
+            finally:
+                conn.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertEqual(seen_max_bytes, [10 * 1024 * 1024])
+
+    def test_request_timeout_closes_stalled_connection(self) -> None:
+        server = daemon.create_daemon_server(host="127.0.0.1", port=0, secret="s", request_timeout=0.15)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            sock = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+            sock.settimeout(1.5)
+            try:
+                sock.sendall(
+                    b"POST /fetch HTTP/1.1\r\n"
+                    b"Host: 127.0.0.1\r\n"
+                    b"Content-Type: application/json\r\n"
+                    b"Content-Length: 100\r\n\r\n"
+                )
+                start = time.monotonic()
+                data = sock.recv(1024)
+                elapsed = time.monotonic() - start
+                self.assertEqual(data, b"")
+                self.assertLess(elapsed, 1.0)
+            finally:
+                sock.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_connection_cap_rejects_excess_connections_without_blocking(self) -> None:
+        server = daemon.create_daemon_server(
+            host="127.0.0.1",
+            port=0,
+            max_concurrency=1,
+            max_connections=2,
+            request_timeout=2.0,
+            secret="s",
+        )
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        holders: list[socket.socket] = []
+        try:
+            for _ in range(2):
+                s = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+                s.sendall(
+                    b"POST /fetch HTTP/1.1\r\n"
+                    b"Host: 127.0.0.1\r\n"
+                    b"Content-Type: application/json\r\n"
+                    b"Content-Length: 100\r\n\r\n"
+                )
+                holders.append(s)
+            time.sleep(0.05)
+
+            excess = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+            excess.settimeout(1.0)
+            try:
+                excess.sendall(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                resp = excess.recv(1024)
+                self.assertIn(b"503 Service Unavailable", resp)
+            finally:
+                excess.close()
+
+            for s in holders:
+                s.close()
+            holders.clear()
+            time.sleep(0.05)
+
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.request("GET", "/health")
+                self.assertEqual(conn.getresponse().status, 200)
+            finally:
+                conn.close()
+        finally:
+            for s in holders:
+                s.close()
+            server.shutdown()
+            server.server_close()
+
+    def test_client_disconnect_discards_response_and_releases_slot(self) -> None:
+        entered = threading.Event()
+        gate = threading.Event()
+        calls = 0
+
+        def slow_fetcher(**kwargs: Any) -> tuple[dict[str, Any], int]:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                entered.set()
+                gate.wait(timeout=2.0)
+            return {"status": 200, "final_url": kwargs["url"], "content_type": "text/html", "headers": {}, "body": "ok"}, 0
+
+        server = daemon.create_daemon_server(
+            host="127.0.0.1",
+            port=0,
+            max_concurrency=1,
+            secret="s",
+            fetcher=slow_fetcher,
+        )
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            now_ms = int(time.time() * 1000)
+            body = json.dumps({"url": "https://example.com/"}).encode("utf-8")
+            ts = str(now_ms)
+            sig = daemon.compute_v2_signature("s", "POST", "/fetch", ts, "n-disc", body)
+            raw_req = (
+                f"POST /fetch HTTP/1.1\r\n"
+                f"Host: 127.0.0.1\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: {len(body)}\r\n"
+                f"X-Summaly-Ts: {ts}\r\n"
+                f"X-Summaly-Nonce: n-disc\r\n"
+                f"X-Summaly-Sig: {sig}\r\n\r\n"
+            ).encode("utf-8") + body
+
+            sock = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+            sock.sendall(raw_req)
+            self.assertTrue(entered.wait(timeout=2.0))
+            sock.close()
+            gate.set()
+            time.sleep(0.1)
+
+            # 切断後もスロットが解放され、次のリクエストが正常に通る
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                sig2 = daemon.compute_v2_signature("s", "POST", "/fetch", ts, "n-after", body)
+                conn.request(
+                    "POST",
+                    "/fetch",
+                    body=body,
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-Summaly-Ts": ts,
+                        "X-Summaly-Nonce": "n-after",
+                        "X-Summaly-Sig": sig2,
+                    },
+                )
+                self.assertEqual(conn.getresponse().status, 200)
+            finally:
+                conn.close()
+            self.assertEqual(calls, 2)
         finally:
             server.shutdown()
             server.server_close()
@@ -330,6 +615,54 @@ class TestDaemon(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
             self.assertFalse(os.path.exists(sock_path))
+
+    def test_unix_socket_hardening(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cf-") as tmpdir:
+            # group/world writable な親ディレクトリは拒否
+            for bad_mode in (0o775, 0o777):
+                bad_dir = os.path.join(tmpdir, f"dir-{oct(bad_mode)}")
+                os.mkdir(bad_dir)
+                os.chmod(bad_dir, bad_mode)
+                with self.assertRaises(PermissionError):
+                    daemon.create_daemon_server(unix_socket=os.path.join(bad_dir, "d.sock"))
+
+            # 別ユーザー所有の親ディレクトリは拒否
+            owned_dir = os.path.join(tmpdir, "other-owner")
+            os.mkdir(owned_dir, 0o700)
+            with patch.object(os, "geteuid", return_value=os.geteuid() + 1):
+                with self.assertRaises(PermissionError):
+                    daemon.create_daemon_server(unix_socket=os.path.join(owned_dir, "d.sock"))
+
+            # 稼働中のソケットは上書きせずエラー
+            active_sock = os.path.join(owned_dir, "active.sock")
+            server = daemon.create_daemon_server(unix_socket=active_sock)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with self.assertRaises(RuntimeError):
+                    daemon.create_daemon_server(unix_socket=active_sock)
+                conn = _UnixHTTPConnection(active_sock)
+                try:
+                    conn.request("GET", "/health")
+                    self.assertEqual(conn.getresponse().status, 200)
+                finally:
+                    conn.close()
+            finally:
+                server.shutdown()
+                server.server_close()
+
+            # 孤立した stale ソケットは削除して 0600 で再作成できる
+            stale_sock = os.path.join(owned_dir, "stale.sock")
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.bind(stale_sock)
+            s.close()
+            self.assertTrue(os.path.exists(stale_sock))
+            server2 = daemon.create_daemon_server(unix_socket=stale_sock)
+            try:
+                self.assertEqual(stat.S_IMODE(os.stat(stale_sock).st_mode), 0o600)
+            finally:
+                server2.server_close()
+            self.assertFalse(os.path.exists(stale_sock))
 
 
 if __name__ == "__main__":
