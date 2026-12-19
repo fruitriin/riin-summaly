@@ -1,5 +1,7 @@
 import * as cheerio from 'cheerio';
 import type Summary from '@/summary.js';
+import type { GeneralScrapingOptions } from '@/general.js';
+import { getJson } from '@/utils/got.js';
 import { PLAYER_ALLOW_OEMBED } from '@/utils/player-allow.js';
 
 function parsePositiveDimension(primary: string | undefined, fallback: unknown): number | null {
@@ -24,16 +26,60 @@ function parsePositiveDimension(primary: string | undefined, fallback: unknown):
 	return null;
 }
 
+function asNonEmptyString(value: unknown): string | null {
+	if (typeof value !== 'string') return null;
+	const trimmed = value.trim();
+	return trimmed.length > 0 ? trimmed : null;
+}
+
+function asHttpUrlString(value: unknown): string | null {
+	const candidate = asNonEmptyString(value);
+	if (candidate === null) return null;
+	try {
+		const parsed = new URL(candidate);
+		if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+		return candidate;
+	} catch {
+		return null;
+	}
+}
+
 export interface OEmbedSummaryOptions {
-	requiredType?: string;
+	requiredType?: 'video' | 'rich' | 'photo' | string;
 	icon: string;
 	defaultSitename: string;
 	useProviderName?: boolean;
+	allowPlayer?: boolean;
+	allowedIframeHosts?: readonly string[];
+}
+
+export interface OEmbedProviderSpec {
+	name: string;
+	hosts: readonly (string | RegExp)[];
+	pathPattern: RegExp;
+	endpoint: string;
+	icon: string;
+	defaultSitename: string;
+	requiredType?: 'video' | 'rich' | 'photo';
+	useProviderName?: boolean;
+	allowPlayer?: boolean;
+	allowedIframeHosts?: readonly string[];
+	skipRedirectResolution?: boolean;
+}
+
+export interface OEmbedPlugin {
+	name: string;
+	test: (url: URL) => boolean;
+	summarize: (url: URL, opts?: GeneralScrapingOptions) => Promise<Summary | null>;
+	buildSummaryFromOEmbed: (oEmbed: unknown) => Summary | null;
+	skipRedirectResolution?: true;
 }
 
 /**
- * oEmbed JSON レスポンス（YouTube / Spotify 等）から共通ロジックで `Summary` を組み立てる。
- * - 単一 `<iframe>` の `https:` `src` を厳格検証
+ * oEmbed JSON レスポンス（YouTube / Spotify / Vimeo 等）から共通ロジックで `Summary` を組み立てる。
+ * - `allowPlayer !== false`: 単一 `<iframe>` の `https:` `src` を検証（`allowedIframeHosts` 指定時はホスト完全一致も必須）
+ * - `allowPlayer === false`: `blockquote + script` 型や `photo` 型向けに `o.html` を解析せずカード用 `Summary` を返す
+ * - `type === 'photo'` では高解像度の `o.url` が有効な http(s) URL なら `thumbnail_url` より優先する
  * - `width`/`height` は 0 以下や `"152px"` / `"100%"` を適切に扱い、数値の `o.width`/`o.height` へフォールバック
  */
 export function buildSummaryFromOEmbedResponse(
@@ -43,6 +89,31 @@ export function buildSummaryFromOEmbedResponse(
 	if (typeof oEmbed !== 'object' || oEmbed === null) return null;
 	const o = oEmbed as Record<string, unknown>;
 	if (opts.requiredType !== undefined && o.type !== opts.requiredType) return null;
+
+	const title = asNonEmptyString(o.title);
+	const thumbnail = (o.type === 'photo' ? asHttpUrlString(o.url) : null) ?? asNonEmptyString(o.thumbnail_url);
+	const sitename = (opts.useProviderName ? asNonEmptyString(o.provider_name) : null) ?? opts.defaultSitename;
+
+	if (opts.allowPlayer === false) {
+		if (title === null && thumbnail === null) return null;
+		const description = asNonEmptyString(o.author_name);
+		return {
+			title,
+			icon: opts.icon,
+			description,
+			thumbnail,
+			player: {
+				url: null,
+				width: null,
+				height: null,
+				allow: [],
+			},
+			sitename,
+			activityPub: null,
+			fediverseCreator: null,
+		};
+	}
+
 	if (typeof o.html !== 'string') return null;
 
 	const $ = cheerio.load(o.html);
@@ -50,20 +121,24 @@ export function buildSummaryFromOEmbedResponse(
 	if (iframe.length !== 1) return null;
 	const playerUrlRaw = iframe.attr('src');
 	if (typeof playerUrlRaw !== 'string') return null;
+
+	let parsedPlayerUrl: URL;
 	try {
-		if (new URL(playerUrlRaw).protocol !== 'https:') return null;
+		parsedPlayerUrl = new URL(playerUrlRaw);
+		if (parsedPlayerUrl.protocol !== 'https:') return null;
 	} catch {
 		return null;
 	}
 
+	if (opts.allowedIframeHosts !== undefined) {
+		const allowed = new Set(opts.allowedIframeHosts.map(h => h.toLowerCase()));
+		if (!allowed.has(parsedPlayerUrl.hostname.toLowerCase())) {
+			return null;
+		}
+	}
+
 	const width = parsePositiveDimension(iframe.attr('width'), o.width);
 	const height = parsePositiveDimension(iframe.attr('height'), o.height);
-
-	const thumbnail = typeof o.thumbnail_url === 'string' ? o.thumbnail_url : null;
-	const title = typeof o.title === 'string' ? o.title : null;
-	const sitename = (opts.useProviderName && typeof o.provider_name === 'string')
-		? o.provider_name
-		: opts.defaultSitename;
 
 	return {
 		title,
@@ -79,5 +154,89 @@ export function buildSummaryFromOEmbedResponse(
 		sitename,
 		activityPub: null,
 		fediverseCreator: null,
+	};
+}
+
+/**
+ * 固定 oEmbed エンドポイント URL に `url` クエリを安全に付与する。
+ * 既存の `?format=json` 等のクエリパラメータは保持される。
+ */
+export function buildOEmbedEndpointUrl(endpoint: string, targetUrl: URL): string {
+	const u = new URL(endpoint);
+	u.searchParams.set('url', targetUrl.href);
+	return u.href;
+}
+
+/**
+ * 宣言的な `OEmbedProviderSpec` から oEmbed 直叩き型プラグインを生成する。
+ * セキュリティ境界として、初期化時に `endpoint` が `https:` であること、および
+ * iframe 許可プロバイダでは `allowedIframeHosts` が非空であることを fail-fast 検証する。
+ */
+export function createOEmbedPlugin(spec: OEmbedProviderSpec): OEmbedPlugin {
+	let parsedEndpoint: URL;
+	try {
+		parsedEndpoint = new URL(spec.endpoint);
+	} catch {
+		throw new Error(`Invalid oEmbed endpoint for plugin "${spec.name}": ${spec.endpoint}`);
+	}
+	if (parsedEndpoint.protocol !== 'https:') {
+		throw new Error(`oEmbed endpoint must use https: for plugin "${spec.name}": ${spec.endpoint}`);
+	}
+
+	const allowPlayer = spec.allowPlayer ?? true;
+	if (allowPlayer && (spec.allowedIframeHosts === undefined || spec.allowedIframeHosts.length === 0)) {
+		throw new Error(`allowedIframeHosts must be non-empty when allowPlayer is enabled for plugin "${spec.name}"`);
+	}
+
+	const lowerHosts = new Set<string>();
+	const hostPatterns: RegExp[] = [];
+	for (const h of spec.hosts) {
+		if (typeof h === 'string') {
+			lowerHosts.add(h.toLowerCase());
+		} else {
+			hostPatterns.push(h);
+		}
+	}
+
+	const test = (url: URL): boolean => {
+		if (url.protocol !== 'https:' && url.protocol !== 'http:') return false;
+		const hostname = url.hostname.toLowerCase();
+		const hostMatched = lowerHosts.has(hostname) || hostPatterns.some(re => re.test(hostname));
+		if (!hostMatched) return false;
+		return spec.pathPattern.test(url.pathname);
+	};
+
+	const buildSummaryFromOEmbed = (oEmbed: unknown): Summary | null => {
+		return buildSummaryFromOEmbedResponse(oEmbed, {
+			requiredType: spec.requiredType,
+			icon: spec.icon,
+			defaultSitename: spec.defaultSitename,
+			useProviderName: spec.useProviderName,
+			allowPlayer,
+			allowedIframeHosts: allowPlayer ? spec.allowedIframeHosts : undefined,
+		});
+	};
+
+	const summarize = async (url: URL, opts?: GeneralScrapingOptions): Promise<Summary | null> => {
+		const oEmbedUrl = buildOEmbedEndpointUrl(spec.endpoint, url);
+		const oEmbed = await getJson(oEmbedUrl, undefined, opts);
+		return buildSummaryFromOEmbed(oEmbed);
+	};
+
+	if (spec.skipRedirectResolution === true) {
+		return {
+			name: spec.name,
+			test,
+			summarize,
+			buildSummaryFromOEmbed,
+			skipRedirectResolution: true,
+		};
+	}
+
+	return {
+		name: spec.name,
+		test,
+		summarize,
+		buildSummaryFromOEmbed,
 	};
 }

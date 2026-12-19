@@ -19,6 +19,11 @@ import * as nitori from './nitori.js';
 import * as dmm from './dmm.js';
 import * as googleDrive from './google-drive.js';
 import * as shazam from './shazam.js';
+import * as vimeo from './vimeo.js';
+import * as soundcloud from './soundcloud.js';
+import * as speakerdeck from './speakerdeck.js';
+import * as reddit from './reddit.js';
+import * as flickr from './flickr.js';
 import { SummalyPlugin } from '@/iplugin.js';
 
 export const plugins: SummalyPlugin[] = [
@@ -43,4 +48,9 @@ export const plugins: SummalyPlugin[] = [
 	dmm,
 	googleDrive,
 	shazam,
+	vimeo,
+	soundcloud,
+	speakerdeck,
+	reddit,
+	flickr,
 ];
