@@ -62,7 +62,7 @@ phase 番号は **着手順**（数値が小さいほど先）。同じ大番号
 | 低 | 22.1 | [docs/plans/phase22.1-head-early-abort.md](docs/plans/phase22.1-head-early-abort.md) — `general()` 経路の `<head>` パース軽量化と早期打ち切り（Step 0 で Range 非対応巨大 HTML 比率を本番計測して GO/NO-GO。phase21.1 のフル HTML JSON-LD 抽出を優先） | L（段階 A のみ S） | 見送り (2026-12-20 Step 0 計測で NO-GO。256 KiB 超 15.1% だが 1 MiB 超 1.3%、cheerio は平均 4.3 ms/件で非ボトルネック。Range が上限サイズ全体を要求しており計画の前提も誤り) |
 | — | 22.2 | [docs/plans/phase22.2-curl-cffi-daemon-and-impersonate.md](docs/plans/phase22.2-curl-cffi-daemon-and-impersonate.md) — `fetch.py` の `CURLOPT_RESOLVE` IP 固定＋impersonate 更新＋HTTP/1.1 フォールバック、および `tools/curl-cffi-fetcher` 常駐デーモン化（UDS `http://unix:` / TCP、v2 HMAC＋nonce 認証） | M〜L | 完了 (2026-12-20、レビューで非 loopback の secret 必須化・スローロリス対策・環境変数プロキシ無効化・IDN の punycode 化を追加。959 件 + Python 18 件 pass) |
 | — | 22.3 | [docs/plans/phase22.3-sqlite-persistent-cache.md](docs/plans/phase22.3-sqlite-persistent-cache.md) — Node 標準 `node:sqlite` によるオプトイン L2 永続キャッシュ（`[summaly.cache].sqlitePath`、デフォルト無効、遅延バッチ書き込み、`inMemory = false` 単独動作対応） | M | 完了 (2026-12-20、レビューで setup() 例外時の done 漏れ・ファイル権限 0600・スキーマ版管理を追加。933 件 pass) |
-| 低 | 23.1 | [docs/plans/phase23.1-home-relay-egress.md](docs/plans/phase23.1-home-relay-egress.md) — 自宅回線リレー経路（`[scraping.home_relay]`、**デフォルト `enabled = false`**）。phase22.2 デーモン＋`CURLOPT_RESOLVE`＋v2 HMAC＋動的 WAN IP / IPv6 プレフィックス拒否で fail mode J を救援 | M〜L | 未着手（前提: phase22.2） |
+| — | 23.1 | [docs/plans/phase23.1-home-relay-egress.md](docs/plans/phase23.1-home-relay-egress.md) — 自宅回線リレー経路（`[scraping.home_relay]`、**デフォルト `enabled = false`**）。phase22.2 デーモン＋`CURLOPT_RESOLVE`＋v2 HMAC＋動的 WAN IP / IPv6 プレフィックス拒否で fail mode J を救援 | M〜L | 完了（2026-12-20、4d30d03..ddd0c92。自宅側の実機セットアップは運用者の作業） |
 | 低 | 23.2 | [docs/plans/phase23.2-cf-browser-rendering-fallback.md](docs/plans/phase23.2-cf-browser-rendering-fallback.md) — Cloudflare Browser Rendering フォールバック（`[scraping.browser_render]`、**デフォルト `enabled = false`**）。HTTP 200 + thin 時のみ `<head>` 描画（Worker 側 Durable Object によるブラウザ時間の日次上限＋完了時 phase15.1 取り下げ） | M〜L | 未着手（Step 1 机上調査は条件付き GO。実機計測に Browser Run - Edit 権限の API トークンが必要） |
 
 ### 将来検討メモ (Plan は未起票)
@@ -147,7 +147,7 @@ phase22.3 完了（node:sqlite 永続キャッシュ）
    ↓
 phase22.2 完了（curl_cffi デーモン＋CURLOPT_RESOLVE＋v2 HMAC）
    ↓
-phase23.1 未着手（自宅回線リレー経路、既定 off、前提: 22.2）
+phase23.1 完了（自宅回線リレー経路、既定 off。WAN / IPv6 / NAT64 の保護と Stage 2 の発火条件をレビューで強化）
 
 [独立トラック]
 phase21.5 完了（コメント誘導 ESLint プラグイン warn 導入） → phase21.6 完了（既存コメント引っ越し＋error 格上げ）

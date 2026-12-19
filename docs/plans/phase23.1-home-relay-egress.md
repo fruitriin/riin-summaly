@@ -59,23 +59,23 @@ impersonate = "chrome"
 ## 実装ステップ
 
 ### Step 1: 自宅リレー向け安全オプションを `daemon.py` に追加 (S〜M)
-- [ ] `daemon.py` に `--strict-public-ip`（`SUMMALY_ALLOW_PRIVATE_IP` 無視）、`--deny-cidrs`（静的拒否リスト）、ローカル NIC IPv6 プレフィックス＋WAN IP の定期再検出（＋リクエスト時最新照合）、v2 HMAC 必須モード、簡易レートリミッタを追加
-- [ ] Python 単体テスト追加（自宅グローバル IPv6 プレフィックス・WAN IP ヘアピン・動的 IP 変更後の拒否を確認）
+- [x] `daemon.py` に `--strict-public-ip`（`SUMMALY_ALLOW_PRIVATE_IP` 無視）、`--deny-cidrs`（静的拒否リスト）、ローカル NIC IPv6 プレフィックス＋WAN IP の定期再検出（＋リクエスト時最新照合）、v2 HMAC 必須モード、簡易レートリミッタを追加
+- [x] Python 単体テスト追加（自宅グローバル IPv6 プレフィックス・WAN IP ヘアピン・動的 IP 変更後の拒否を確認）
 
 ### Step 2: `src/utils/home-relay.ts` と hedged race / 経路学習キャッシュ統合 (M)
-- [ ] `viaHomeRelay()` クライアント実装（phase22.2 の v2 HMAC + nonce 署名共有、`AbortSignal` 対応、`maxSize` 中断、`PREDECODED_UTF8` 付与）
-- [ ] `DomainStrategy` / `hedged-fetch.ts` / `got.ts` に `home_relay` 経路を統合（デフォルト無効時は完全スキップ）
+- [x] `viaHomeRelay()` クライアント実装（phase22.2 の v2 HMAC + nonce 署名共有、`AbortSignal` 対応、`maxSize` 中断、`PREDECODED_UTF8` 付与）
+- [x] `DomainStrategy` / `hedged-fetch.ts` / `got.ts` に `home_relay` 経路を統合（デフォルト無効時は完全スキップ）
 
 ### Step 3: 設定・healthcheck・`nitori` 連携 (S〜M)
-- [ ] `bin/config-loader.ts` / `bin/healthcheck.ts` に `[scraping.home_relay]` セクション追加（デフォルト `enabled = false`）
-- [ ] `config.example.toml` / `docs/deploy-examples/summaly-config.example.toml` 同期
-- [ ] `src/plugins/nitori.ts` で `homeRelay` 設定時にそちらを経由できるルートを追加
+- [x] `bin/config-loader.ts` / `bin/healthcheck.ts` に `[scraping.home_relay]` セクション追加（デフォルト `enabled = false`）
+- [x] `config.example.toml` / `docs/deploy-examples/summaly-config.example.toml` 同期
+- [x] `src/plugins/nitori.ts` で `homeRelay` 設定時にそちらを経由できるルートを追加
 
 ### Step 4: テスト・ドキュメント・品質ゲート (S〜M)
-- [ ] `test/home-relay.test.ts` 追加（v2 HMAC 署名・nonce・`AbortSignal`・`maxSize`・`ssrf_blocked`・`enabled=false` 無影響）
-- [ ] `test/config-loader.test.ts` / `test/healthcheck.test.ts` / `test/domain-strategy-cache.test.ts` 拡張
-- [ ] `docs/SETUP.md` に Tailscale / Cloudflare Tunnel を使った自宅側セットアップ手順と WAN IP / IPv6 保護設定を追記
-- [ ] 全検証通過
+- [x] `test/home-relay.test.ts` 追加（v2 HMAC 署名・nonce・`AbortSignal`・`maxSize`・`ssrf_blocked`・`enabled=false` 無影響）
+- [x] `test/config-loader.test.ts` / `test/healthcheck.test.ts` / `test/domain-strategy-cache.test.ts` 拡張
+- [x] `docs/SETUP.md` に Tailscale / Cloudflare Tunnel を使った自宅側セットアップ手順と WAN IP / IPv6 保護設定を追記
+- [x] 全検証通過
 
 ## 前提・依存
 
@@ -84,3 +84,18 @@ impersonate = "chrome"
 ## サイズ見積もり
 
 M〜L（phase22.2 完了後なら 1 セッションで完結可能）
+
+## 実装完了状況
+
+2026-12-20 に完了し、取り込んだ（4d30d03..ddd0c92）。実装は Antigravity が担当し、Claude が 2 回レビューした（r1 は REQUEST_CHANGES、r2 で承認）。
+
+- 自宅側デーモンの `--home-relay` モードは、次の 3 つを強制する。弱める指定（`--ipv6-prefix-len` を 64 より長くする、レート制限 0、同時実行数 17 以上）は起動時に拒否する
+  - secret 必須
+  - strict-public-ip（`SUMMALY_ALLOW_PRIVATE_IP` を無視する）
+  - ローカル NIC のグローバル IP の拒否
+- WAN IPv4 へのヘアピンを防ぐため、`--deny-cidrs` か `--wan-ip-url` のどちらかがないと起動しない（`--allow-no-wan-protection` を明示したときだけ、警告付きで起動する）
+- ローカル NIC の再検出は、ロックの外で非同期に行う。失敗したときや、件数が 0 件に落ちたときは、前回の拒否リストを保持する
+- IPv4-mapped と NAT64（`64:ff9b::/96`）は、埋め込まれた IPv4 を取り出してから判定する
+- hedged race の Stage 2 は、Stage 1 が全滅し、確定的な失敗（404・410・SSRF など）がなく、操作全体の締切が残っているときだけ発火する。`onlyOnFallback = true` のときは、home_relay の勝利を経路学習キャッシュに記録しない
+- 検証: Node 976 passed・1 skipped、Python 28 OK、型チェック・eslint・ビルドはエラーなし
+- 残り: 自宅マシンと Tailscale / Cloudflare Tunnel の実機セットアップ、実回線での疎通確認（運用者の作業）
