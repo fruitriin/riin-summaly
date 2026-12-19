@@ -58,22 +58,22 @@
 ## 実装ステップ
 
 ### Step 1: `fetch.py` の `CURLOPT_RESOLVE` 固定＋impersonate 更新＋HTTP/1.1 フォールバック (S〜M)
-- [ ] `assert_public_ip()` が検証済み IP を返すように拡張し、各ホップで `CurlOpt.RESOLVE` に固定する
-- [ ] `curl_cffi` の対応プロファイルを確認し、HTTP/2 `INTERNAL_ERROR` 時の HTTP/1.1 自動フォールバックを `fetch.py` に実装
-- [ ] Python 単体テスト追加（`CURLOPT_RESOLVE` 指定、HTTP/2 エラー → HTTP/1.1 再試行、Cookie 引き継ぎ、SSRF ガード）
+- [x] `assert_public_ip()` が検証済み IP を返すように拡張し、各ホップで `CurlOpt.RESOLVE` に固定する
+- [x] `curl_cffi` の対応プロファイルを確認し、HTTP/2 `INTERNAL_ERROR` 時の HTTP/1.1 自動フォールバックを `fetch.py` に実装
+- [x] Python 単体テスト追加（`CURLOPT_RESOLVE` 指定、HTTP/2 エラー → HTTP/1.1 再試行、Cookie 引き継ぎ、SSRF ガード）
 
 ### Step 2: `daemon.py` 実装 (M)
-- [ ] `tools/curl-cffi-fetcher/src/curl_cffi_fetcher/daemon.py` を実装（`GET /health`, `POST /fetch`, 同時実行数上限, UDS/TCP 対応, v2 HMAC-SHA256 + nonce リプレイ防止）
-- [ ] `pyproject.toml` に `fetch-daemon` エントリポイント追加
+- [x] `tools/curl-cffi-fetcher/src/curl_cffi_fetcher/daemon.py` を実装（`GET /health`, `POST /fetch`, 同時実行数上限, UDS/TCP 対応, v2 HMAC-SHA256 + nonce リプレイ防止）
+- [x] `pyproject.toml` に `fetch-daemon` エントリポイント追加
 
 ### Step 3: Node.js 側デーモンクライアント・設定・healthcheck 統合 (M)
-- [ ] `src/utils/curl-cffi-fetch.ts` に `viaCurlCffiDaemon()` を追加し、`daemonUrl` / `socketPath`（`http://unix:<path>:/fetch` + `enableUnixSockets: true`）設定時はそちらへルーティング
-- [ ] `bin/config-loader.ts` / `bin/healthcheck.ts` / `config.example.toml` / `docs/deploy-examples/`（systemd サンプル含む）を更新
+- [x] `src/utils/curl-cffi-fetch.ts` に `viaCurlCffiDaemon()` を追加し、`daemonUrl` / `socketPath`（`http://unix:<path>:/fetch` + `enableUnixSockets: true`）設定時はそちらへルーティング
+- [x] `bin/config-loader.ts` / `bin/healthcheck.ts` / `config.example.toml` / `docs/deploy-examples/`（systemd サンプル含む）を更新
 
 ### Step 4: テスト・ドキュメント・品質ゲート (S〜M)
-- [ ] `test/curl-cffi-fetch.test.ts` にモック HTTP/UDS デーモンに対する正常系 / abort / v2 HMAC 署名（body 改ざん・nonce 再送拒否含む）/ 503 / `ssrf_blocked` / `maxSize` テストを追加
-- [ ] `test/config-loader.test.ts` / `test/healthcheck.test.ts` に `daemonUrl` / `socketPath` 排他検証を追加
-- [ ] `docs/SETUP.md` / `tools/curl-cffi-fetcher/README.md` / `CHANGELOG.md` 更新・全検証通過
+- [x] `test/curl-cffi-fetch.test.ts` にモック HTTP/UDS デーモンに対する正常系 / abort / v2 HMAC 署名（body 改ざん・nonce 再送拒否含む）/ 503 / `ssrf_blocked` / `maxSize` テストを追加
+- [x] `test/config-loader.test.ts` / `test/healthcheck.test.ts` に `daemonUrl` / `socketPath` 排他検証を追加
+- [x] `docs/SETUP.md` / `tools/curl-cffi-fetcher/README.md` / `CHANGELOG.md` 更新・全検証通過
 
 ## 検証
 
@@ -83,3 +83,34 @@
 ## サイズ見積もり
 
 M〜L（Step 1 と Step 2-4 の 2 セッション分割も可）
+
+## 実装完了状況
+
+2026-12-20 に完了した。Antigravity が実装し、Claude Code がレビューと取り込みを担当した。検証結果は、Node 側が 959 件成功・1 件スキップ、Python 側が 18 件成功である。
+
+- `fetch.py` は次の 3 つを入れた
+  - `assert_public_ip` が検証した IP を、リダイレクトの各ホップで `CURLOPT_RESOLVE` に固定する
+  - impersonate の既定値を `chrome` にした（curl_cffi 0.15.0 では chrome146 に解決される）
+  - HTTP/2 のエラーが起きたときは、HTTP/1.1 で 1 回だけ再試行する
+- curl_cffi 0.15 の `Session.get()` は `curl_options` 引数を受け取らない。そのため、ホップごとに `session.curl_options` 属性を置き換えている
+- `daemon.py` の仕様は次のとおりである
+  - エンドポイントは `GET /health` と `POST /fetch` の 2 つ
+  - 待ち受けは UDS か loopback の TCP
+  - 認証は v2 HMAC で、nonce によるリプレイ防止を付けた
+  - 同時実行数に上限を設けた
+  - Node 側は設定がなければ、従来どおりリクエストごとにプロセスを起動する
+- レビュー（r1）は REQUEST_CHANGES だった。r2 で次の 8 件を修正した
+  - loopback 以外では secret を必須にした。daemonUrl は loopback の http だけを許す。Content-Type が JSON でなければ 415 を返す
+  - ハンドラのタイムアウトと同時接続数の上限を設けた（スローロリス対策）
+  - 署名の比較が非 ASCII の入力で例外を出さないようにした
+  - 環境変数のプロキシを無効にした。実際の curl で確かめたところ、`trust_env=False` だけでは libcurl が `HTTPS_PROXY` を使った。そこで `CurlOpt.PROXY=""` と `NOPROXY="*"` を併せて指定している
+  - UDS の作成時の umask、親ディレクトリの検証、稼働中のソケットの保護を入れた
+  - 国際化ドメイン名は punycode に変換してから検証と RESOLVE に使う。Unicode のまま RESOLVE に入れると固定に失敗することを、実際の curl で確かめた
+  - Node 側が中断したらデーモンも結果を捨てるようにし、タイムアウトの値をそろえた
+  - 応答サイズの上限を 10 MiB にした。socketPath に `:` を入れられないようにし、daemonSecret の placeholder を検出するようにした
+- 修正せず記録だけにしたもの:
+  - nonce の検証で毎回全件を走査している
+  - `getaddrinfo` にタイムアウトがない
+  - NAT64 / 6to4 の範囲を検証していない
+  - 実際の libcurl で接続先の IP を確かめる統合テストがない
+- 方針からの変更はない

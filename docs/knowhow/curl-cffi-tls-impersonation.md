@@ -171,3 +171,17 @@ allowlist の明示性を強制。`uv` 未インストールの production 環�
 - phase12.1: CF Workers proxy fallback (IP block 救援、TLS は CF の固定 fp に依存)
 - phase12.4: yodobashi プラグイン (proxy categories 拡張、TLS は未対応)
 - phase12.5: curl_cffi 統合 (本 knowhow が記録する実験フェーズ)
+
+## 常駐デーモンと IP の固定（phase22.2）
+
+`tools/curl-cffi-fetcher` に常駐デーモン（`fetch-daemon`）を足し、`fetch.py` では検証済みの IP を `CURLOPT_RESOLVE` で固定するようにした。計画は `docs/plans/phase22.2-curl-cffi-daemon-and-impersonate.md` にある。
+
+- **DNS 再バインディング対策:** `assert_public_ip` が検証した IP と、curl が実際に接続する IP を一致させる。リダイレクトの各ホップで検証し直し、RESOLVE を毎回置き換える
+- **curl_cffi 0.15 の注意点:** `Session.get()` は `curl_options` 引数を受け取らず、`session.curl_options` 属性から読む。ホップごとに属性を置き換える
+- **環境変数のプロキシ:** `trust_env=False` だけでは止まらず、libcurl が `HTTPS_PROXY` / `ALL_PROXY` を使った（実際の curl で確認）。`CurlOpt.PROXY=""` と `CurlOpt.NOPROXY="*"` を併せて指定する。プロキシを経由すると名前解決がプロキシ側に移り、RESOLVE が効かない
+- **国際化ドメイン名:** RESOLVE のキーに Unicode のホスト名を入れると、固定に失敗して `Could not resolve host` になる（実際の curl で確認）。`host.encode('idna').decode('ascii')` で punycode にしてから、検証と RESOLVE の両方に使う
+- **デーモンを公開しない:** secret 未設定のまま loopback 以外にバインドすると、外部から叩けるオープンな取得プロキシになる。loopback 以外では secret を必須にし、Node 側の `daemonUrl` も loopback の http だけを許す（デーモンは TLS を話さない）。Content-Type が JSON 以外なら 415 を返し、ブラウザからの simple POST を受け付けない
+- **認証の前に資源を使い切らせない:** `ThreadingMixIn` はスレッド数に上限がなく、ハンドラには既定のタイムアウトもない。ハンドラのタイムアウト、同時接続数の上限、`request_queue_size` の 3 つを設定する
+- **署名の比較:** `hmac.compare_digest` は、非 ASCII を含む str を渡すと TypeError を出す。hex の正規表現で先に検証し、bytes 同士で比較する
+- **UDS:** bind から chmod までの隙間は `umask(0o177)` で閉じる。親ディレクトリの所有者と権限を検証し、稼働中のデーモンのソケットは unlink しない（先に connect して確かめる）
+- **中断:** Node 側が hedge で負けて中断しても、デーモンは取得を止められない。Node が送るタイムアウトを Node 側で中断する時刻以下にそろえ、取得が終わった時点でクライアントが切断済みなら、応答を書かずに捨てる
