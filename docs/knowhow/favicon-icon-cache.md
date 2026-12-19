@@ -18,4 +18,4 @@
 
 ## worktree を置いたままの本体でテストを実行するとき
 
-`worktrees/` 配下の別ブランチのテストまで vitest が拾い、ポート 3060 の取り合いで大量に失敗する（件数が数倍になるのが目印）。`vitest run test/` のパス指定は部分一致なので `worktrees/*/test/` にも当たる。`--exclude "worktrees/**"` で除外する。
+`worktrees/` 配下の別ブランチのテストまで vitest が拾い、ポート 3060 の取り合いで大量に失敗していた（件数が数倍になるのが目印）。`vitest run test/` のパス指定は部分一致なので `worktrees/*/test/` にも当たる。`vitest.config.ts` の `test.exclude` に `worktrees/**` を足して解消した（2026-12-20）。
