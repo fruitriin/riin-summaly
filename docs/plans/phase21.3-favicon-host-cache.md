@@ -42,17 +42,17 @@ oEmbed 取得と `Promise.all` で並列実行されているものの、以下�
 ## 実装ステップ
 
 ### Step 1: `src/utils/icon-cache.ts` 実装 (S)
-- [ ] `getCachedIcon(targetUrl, fetcher)` + `resetIconCache()` を実装（LRU + 成功/失敗別 TTL + in-flight dedup）
+- [x] `getCachedIcon(targetUrl, fetcher)` + `resetIconCache()` を実装（LRU + 成功/失敗別 TTL + in-flight dedup）
 
 ### Step 2: `src/general.ts`・`src/utils/got.ts` への組み込み (S)
-- [ ] `parseGeneral()` 内の `getIcon()` を `getCachedIcon()` 経由に変更（`isExternalAgentSet()` が `true` のときはバイパス）
-- [ ] `src/utils/got.ts` の `setAgent()` 内で `resetIconCache()` を呼ぶよう連動
+- [x] `parseGeneral()` 内の `getIcon()` を `getCachedIcon()` 経由に変更（`isExternalAgentSet()` が `true` のときはバイパス）
+- [x] `src/utils/got.ts` の `setAgent()` 内で `resetIconCache()` を呼ぶよう連動
 
 ### Step 3: テスト・ドキュメント・品質ゲート (S)
-- [ ] `test/icon-cache.test.ts` に単体テスト追加（HIT / MISS / 失敗ネガティブキャッシュ / TTL 失効 / in-flight 共有 / maxEntries evict）
-- [ ] `test/index.test.ts` に統合テストを追加（同一ホスト 2 記事目で `/favicon.ico` への `HEAD` が 1 回のみ、`setAgent()` 設定中はバイパス＋切替時にリセット）
-- [ ] 既存テストが favicon キャッシュで汚染されないことを確認（必要箇所に `resetIconCache()`）
-- [ ] `CHANGELOG.md` 更新・全検証通過
+- [x] `test/icon-cache.test.ts` に単体テスト追加（HIT / MISS / 失敗ネガティブキャッシュ / TTL 失効 / in-flight 共有 / maxEntries evict）
+- [x] `test/index.test.ts` に統合テストを追加（同一ホスト 2 記事目で `/favicon.ico` への `HEAD` が 1 回のみ、`setAgent()` 設定中はバイパス＋切替時にリセット）
+- [x] 既存テストが favicon キャッシュで汚染されないことを確認（必要箇所に `resetIconCache()`）
+- [x] `CHANGELOG.md` 更新・全検証通過
 
 ## 検証
 
@@ -62,3 +62,10 @@ oEmbed 取得と `Promise.all` で並列実行されているものの、以下�
 ## サイズ見積もり
 
 S（半セッションで完結可能）
+
+## 実装完了状況（2026-12-20）
+
+- 完了。実装は Antigravity、レビューと完了処理は Claude Code が行った（`a5f61ad`、レビュー対応 `f6bf3e7`）
+- 方針からの変更: 失敗の保持時間を 2 段にした。応答が 4xx（408・429 を除く）の恒久失敗は計画どおり 10 分、タイムアウト・ネットワークエラー・408・429・5xx の一時失敗は 60 秒（`ICON_CACHE_TRANSIENT_FAILURE_TTL_MS`）。一時的な障害で同じホストの全ページのサムネイルが 10 分消えるのを防ぐため（レビュー r1 の M-1）
+- レビュー記録: `.claude/logs/review-phase21.3-r1.md`（REQUEST_CHANGES）、`.claude/logs/review-phase21.3-r2.md`（APPROVE）
+- 記録だけにした指摘: 返す `href` にフラグメントが残ることがある（キャッシュのキーはフラグメントを除く）。favicon の URL にフラグメントが付くことはまれなので対応しない

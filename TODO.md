@@ -55,7 +55,7 @@ phase 番号は **着手順**（数値が小さいほど先）。同じ大番号
 | — | 20.6 | [docs/plans/phase20.6-twitter-x-ogp.md](docs/plans/phase20.6-twitter-x-ogp.md) — twitter (X) プラグインの取得元を、403 を返すようになった `cdn.syndication.twimg.com` から X 本体の OGP (`Twitterbot/1.0` UA 固定) に切り替え | S | 完了 (2026-12-19。本番サーバからの疎通確認とデプロイは運用者側) |
 | 高 | 21.1 | [docs/plans/phase21.1-jsonld-fallback-extraction.md](docs/plans/phase21.1-jsonld-fallback-extraction.md) — 汎用パス (`parseGeneral`) へのフル HTML JSON-LD (`application/ld+json`) フォールバック抽出。`cleanupTitle` 後に空/サイト名一致となる `<title>` 救済、`nijie.ts` 制御文字修復ヘルパ共通化 | S〜M | 未着手 |
 | — | 21.2 | [docs/plans/phase21.2-cache-key-tracking-strip.md](docs/plans/phase21.2-cache-key-tracking-strip.md) — キャッシュキー正規化＋キャッシュ格納 `Summary.url` からのトラッキングクエリ除外（プライバシー保護）。origin 取得先 URL は変更しない | S | 完了 (2026-12-20) |
-| 高 | 21.3 | [docs/plans/phase21.3-favicon-host-cache.md](docs/plans/phase21.3-favicon-host-cache.md) — `parseGeneral()` の favicon `HEAD` 検証を解決済み URL 単位で軽量 LRU キャッシュ（成功 1h / 失敗 10m、in-flight 共有、`setAgent()` 連動リセット＋外部 agent 時バイパス） | S | 未着手 |
+| — | 21.3 | [docs/plans/phase21.3-favicon-host-cache.md](docs/plans/phase21.3-favicon-host-cache.md) — `parseGeneral()` の favicon `HEAD` 検証を解決済み URL 単位で軽量 LRU キャッシュ（成功 1h / 失敗 10m、in-flight 共有、`setAgent()` 連動リセット＋外部 agent 時バイパス） | S | 完了 (2026-12-20、一時失敗は 60 秒に短縮。832 件 pass) |
 | 中 | 21.4 | [docs/plans/phase21.4-oembed-provider-registry.md](docs/plans/phase21.4-oembed-provider-registry.md) — 宣言型 oEmbed プロバイダテーブル＋`createOEmbedPlugin` ファクトリ。Step 1 で汎用パスとの差分実測のうえ採用プロバイダを確定 | M | 未着手 |
 | 高 | 21.5 | [docs/plans/phase21.5-comment-hygiene-linter.md](docs/plans/phase21.5-comment-hygiene-linter.md) — コメント誘導ローカル ESLint プラグイン (`comment-hygiene`) 新設＋`RuleTester`＋`warn` 導入・チューニング（`CLAUDE.repo.md` 種別 C/D 準拠） | S〜M | 未着手 |
 | 中 | 21.6 | [docs/plans/phase21.6-migrate-adr-comments.md](docs/plans/phase21.6-migrate-adr-comments.md) — 既存の ADR・経緯コメント（約 54 箇所）を `docs/knowhow/`・`DEPRECATED.md` へ引っ越し、`comment-hygiene/*` 4 ルールを `error` に格上げ（ロジック変更ゼロ） | M | 未着手（前提: phase21.5） |
@@ -136,7 +136,7 @@ phase16.5 完了（docs/SETUP.md 全面整理）
    ↓
 [推奨着手順]
 phase21.2 完了（キャッシュキー正規化＋Summary.url 保護）  ┐─ 並列着手可
-phase21.3 未着手（favicon HEAD キャッシュ＋setAgent 連動）  ┘
+phase21.3 完了（favicon HEAD キャッシュ＋setAgent 連動）  ┘
    ↓
 phase21.1 未着手（フル HTML JSON-LD 汎用フォールバック抽出）
    ↓
