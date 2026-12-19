@@ -55,17 +55,17 @@
 ## 実装ステップ
 
 ### Step 1: `src/utils/json-ld.ts` の新設と `nijie.ts` からの共通化 (S)
-- [ ] `escapeControlCharsInJsonStrings` を `src/utils/json-ld.ts` へ切り出し、`src/plugins/nijie.ts` から import する
-- [ ] `extractJsonLdFallback($)` を実装（`@graph`・配列・`image` バリエーション・サイズ/深さ制限）
+- [x] `escapeControlCharsInJsonStrings` を `src/utils/json-ld.ts` へ切り出し、`src/plugins/nijie.ts` から import する
+- [x] `extractJsonLdFallback($)` を実装（`@graph`・配列・`image` バリエーション・サイズ/深さ制限）
 
 ### Step 2: `src/general.ts` への組み込み (S)
-- [ ] OGP 欠損時のみ `extractJsonLdFallback($)` を遅延実行してフォールバック補完する
-- [ ] `thumbnail` 優先順位で `apple-touch-icon` / `favicon` より前に JSON-LD 画像を配置
+- [x] OGP 欠損時のみ `extractJsonLdFallback($)` を遅延実行してフォールバック補完する
+- [x] `thumbnail` 優先順位で `apple-touch-icon` / `favicon` より前に JSON-LD 画像を配置
 
 ### Step 3: テスト・ドキュメント・品質ゲート (S)
-- [ ] `test/json-ld.test.ts` を追加（Product / NewsArticle / `@graph` / `image` 配列・ImageObject / 制御文字混入 / 不正 JSON / 巨大 JSON スキップ / OGP 完備時の非パース）
-- [ ] `test/index.test.ts` に `parseGeneral` 統合ケースを追加（`<body>` 末尾 JSON-LD、`cleanupTitle` 後に空になる `<title>` での JSON-LD `title` 採用、通常 `<title>` が上書きされないことの回帰テスト）
-- [ ] `docs/Library.md` / `CHANGELOG.md` を更新し、`pnpm typecheck && pnpm eslint && pnpm build && pnpm test` 通過
+- [x] `test/json-ld.test.ts` を追加（Product / NewsArticle / `@graph` / `image` 配列・ImageObject / 制御文字混入 / 不正 JSON / 巨大 JSON スキップ / OGP 完備時の非パース）
+- [x] `test/index.test.ts` に `parseGeneral` 統合ケースを追加（`<body>` 末尾 JSON-LD、`cleanupTitle` 後に空になる `<title>` での JSON-LD `title` 採用、通常 `<title>` が上書きされないことの回帰テスト）
+- [x] `docs/Library.md` / `CHANGELOG.md` を更新し、`pnpm typecheck && pnpm eslint && pnpm build && pnpm test` 通過
 
 ## 検証
 
@@ -75,3 +75,13 @@
 ## サイズ見積もり
 
 S〜M（1 セッションで完結可能）
+
+## 実装完了状況（2026-12-20）
+
+- 完了。実装は Antigravity、レビューと完了処理は Claude Code が行った（`57bca51`、レビュー対応 `0eb04bc`）
+- 計画に足したこと（レビュー r1 の指摘から）:
+  - フィールド抽出ヘルパ（`image` / `publisher` / `isPartOf` の配列走査）にも深さと要素数の上限を入れ、`extractJsonLdFallback` 全体を try/catch で `{}` に倒した。`collect()` の深さ上限だけでは、2 万段の入れ子配列（約 40 KB、256 KiB 上限の内側）で `RangeError` になり、そのページの要約全体が失敗した（H1）
+  - 画像候補は抽出段階で http(s) 以外のスキームを外し、次の候補を試す。`thumbnailUrl` が `javascript:` だと、有効な `image` があっても apple-touch-icon / favicon に落ちていた（M1）
+- そのまま進めたこと: `og:site_name` と `application-name` がないページでは、`sitename` が `url.host` から JSON-LD の `publisher.name` / `isPartOf.name` に変わり、`cleanupTitle` で取り除く文字列も変わる。計画どおりの仕様。本番での影響はデプロイ後に確かめる
+- レビュー記録: `.claude/logs/review-phase21.1-r1.md`（REQUEST_CHANGES）、`.claude/logs/review-phase21.1-r2.md`（APPROVE）
+- 記録だけにした指摘: 先頭に C0 制御文字が付いた `javascript:` は抽出段階では相対 URL として通るが、`general.ts` の http(s) 検証で捨てられる。title と description を別のノードから拾うことがある。`<!-- -->` や CDATA で囲まれた JSON-LD は無視される
