@@ -109,7 +109,7 @@ function parseNextData(raw: string): unknown {
  * - 見つからなければ null
  */
 // Apollo 正規化キャッシュは構造上フラット (実ネスト深さ 3〜5 程度) のため 50 で十分。
-// 悪意ある深いネスト JSON で stack overflow を起こさせない構造的防御 (security review M-1)。
+// 悪意ある深いネスト JSON で stack overflow を起こさせない構造的防御。
 const APOLLO_WALK_MAX_DEPTH = 50;
 
 function walkApolloByKey<R>(
@@ -440,7 +440,7 @@ async function fetchEpisodeData(
 /**
  * work URL の HTML から Apollo state を取って Work エンティティを返す。
  *
- * **`Twitterbot/1.0` UA 固定の設計** (security review I-4): nintendo-store (`facebookexternalhit/1.1`
+ * **`Twitterbot/1.0` UA 固定の設計**: nintendo-store (`facebookexternalhit/1.1`
  * 固定) と同パターンで、UA allowlist を持つサイト向けに意図的に固定する。これにより
  * `scpaping` 内の bot block fallback リトライ機構は **発動しない** (UA を上書きすると
  * categorize → リトライ経路でも同 UA で叩かれる)。カクヨムが `Twitterbot/1.0` を弾くようになった

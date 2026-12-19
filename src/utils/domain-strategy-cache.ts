@@ -1,31 +1,12 @@
 /**
  * 経路学習キャッシュ。
  *
- * ドメイン (host + path prefix 1〜2 段) ごとに「成功した取得経路」を学習し、
- * JSONL で永続化する。次回以降のリクエストで第一選択肢として使うことで、
- * 「初回 default UA で 20 秒空回り → fallback で成功」のような時間損失を回避する。
+ * host + path prefix (1〜2 段) ごとに成功した取得経路を JSONL で永続化し、次回以降の第一候補にする。
+ * - bootstrap JSONL (同梱初期データ) → runtime JSONL (環境固有・優先) の 2 段ロード
+ * - lookup は specific → general 順 (`host/seg1/seg2` → `host/seg1` → `host`)
+ * - N 連続失敗 (既定 3) で破棄し、閾値超過時に BG で compaction する
  *
- * ## ストレージ設計
- *
- * - bootstrap JSONL (リポ同梱、初期データ) を起動時に 1 回ロード
- * - runtime JSONL (環境ローカル) を bootstrap の後にロード（runtime 優先で上書き）
- * - 学習更新は runtime JSONL に append
- * - append 回数が `compactionThreshold` を超えたら BG で全件書き換え (compaction)
- *
- * ## lookup 順序 (specific → general)
- *
- * URL `https://amazon.co.jp/dp/B0XXXXXX/?ref=...` の場合:
- *   1. `amazon.co.jp/dp/B0XXXXXX` (path 2 段) — 完全一致
- *   2. `amazon.co.jp/dp` (path 1 段) — prefix 一致
- *   3. `amazon.co.jp` (host のみ) — host 一致
- *
- * 最初にヒットしたエントリの `strategy` を第一選択肢として使う。
- *
- * ## 失敗ベース invalidate
- *
- * 一時障害でエントリが破棄されないよう、N 連続失敗 (デフォルト 3) で破棄する。
- * 連続失敗中は学習した経路を引き続き第一選択肢として使う (= 一時障害なら次回成功で
- * `consecutiveFailures` リセット)。サイトの WAF ポリシー変更にも自然に追従する。
+ * 設計詳細: `docs/knowhow/domain-strategy-cache.md`
  */
 
 import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -516,7 +497,7 @@ export function getDefaultBootstrapPath(): string | undefined {
 		return undefined;
 	}
 	const dir = dirname(here);
-	// **2 候補を順番に probe する設計 (S-1 review feedback)**:
+	// **2 候補を順番に probe する設計**:
 	// - tsdown でビルドした output ('built/index.js' or `built/<chunk>-<hash>.js`) から見ると
 	//   data/ は `../data/` に位置する (publish 後の `node_modules/@misskey-dev/summaly/data/`)
 	// - source dev (`src/utils/domain-strategy-cache.ts` を tsx で実行) から見ると
@@ -575,11 +556,9 @@ export function getActiveCache(): DomainStrategyCache | undefined {
  * - `gateFailedNeutral`: cache hit がゲート不通過だった場合 true。summaly() は record をスキップし
  *   entry を「config 復帰時の再利用候補」として温存する (neutrality 維持)
  *
- * **HTTP-layer recordSuccess を scpaping から外した理由 (Step 2b 後半 設計修正)**: HTTP success
- * → recordSuccess (consecutiveFailures=0) → Summary thin → recordFailure (consecutiveFailures=1)
- * → 次回 HTTP success → recordSuccess (consecutiveFailures=0) ... の循環で連続失敗カウンタが
- * 閾値に達せず invalidate が機能しない問題があった。Summary 層で一括判定すれば bot-block 200+thin
- * パターンも正しく N 回で破棄される。
+ * **HTTP 層 recordSuccess を scpaping から外した理由**: HTTP success → recordSuccess
+ * (consecutiveFailures=0) → Summary thin → recordFailure (consecutiveFailures=1) の循環で
+ * 連続失敗カウンタが閾値に達しないのを防ぐため、Summary 層で一括判定する (`docs/knowhow/domain-strategy-cache.md`)。
  */
 export type CacheRecordingState = {
 	recordKey?: string;

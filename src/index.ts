@@ -250,7 +250,7 @@ export type SummalyOptions = {
 	curlCffiFallback?: import('@/utils/curl-cffi-fetch.js').CurlCffiFallbackConfig;
 
 	/**
-	 * Hedged race の champion 単独猶予期間 (ms)。phase18 で導入。
+	 * Hedged race の champion 単独猶予期間 (ms) (phase18)。
 	 * champion がこの時間内に valid な response を返さなければ、challengers (残り全 strategy) を
 	 * 並列発火する。デフォルト 5000 (5 秒)。0 にすると即時並列発火 (debug / explore 用)。
 	 */
@@ -595,7 +595,7 @@ export const summaly = async (url: string, options?: SummalyOptions): Promise<Su
 	// 経路学習キャッシュ記録:
 	// Summary が thin (= OG/Twitter Card/<title> いずれも取れず) なら strategy が不適切 → recordFailure。
 	// Summary が good なら recordSuccess。gate-fail neutrality は recordCacheSuccess / Failure の中で守られる。
-	// **重要 (S-4 review feedback)**: `isThinSummary` 内部は `summary.url` を `URL.hostname` として参照して
+	// **重要**: `isThinSummary` 内部は `summary.url` を `URL.hostname` として参照して
 	// `title === host` の判定を行うため、`result` (= summary に actualUrl を含めた) を渡す必要がある。
 	// 順序を入れ替えて `summary` を直接渡すと `summary.url` が undefined で thin 判定が壊れる。
 	if (isThinSummary(result)) {
@@ -608,7 +608,7 @@ export const summaly = async (url: string, options?: SummalyOptions): Promise<Su
 };
 
 /**
- * phase18.1: hedge race の発火 / 勝者 / 各経路の outcome / latency を pino に構造化ログ出力。
+ * hedge race の発火 / 勝者 / 各経路の outcome / latency を pino に構造化ログ出力 (phase18.1)。
  *
  * `recState.hedgeFired` が `true` のとき (= champion が threshold 内に valid を返せず challenger 並列発火)
  * のみログを出す (定常状態の champion 即勝ちでは何も出さない、ログ spam 抑制)。
@@ -621,8 +621,7 @@ export const summaly = async (url: string, options?: SummalyOptions): Promise<Su
  * - `latency_ms`: 各経路の completion latency
  * - `url`: sanitize 済み URL (PII 除去)
  *
- * 用途: 「どの経路が gate_failed か」「curl_cffi が起動しているか」「各経路の latency 分布」を
- * 本番診断するために必要 (Step 6 で deferred になっていた機能、phase18.1 で実装)。
+ * 用途: 「どの経路が gate_failed か」「curl_cffi が起動しているか」「各経路の latency 分布」の本番診断。
  */
 function logHedgeIfFired(
 	req: FastifyRequest,
@@ -708,7 +707,7 @@ export default function (fastify: FastifyInstance, options: SummalyOptions, done
 		// `bootstrapPath` 未指定時はリポ同梱 `data/domain-strategy-bootstrap.jsonl` を自動解決する。
 		// 同梱ファイルが見つからない (= カスタムビルド等) なら `undefined` のまま → bootstrap なし扱い。
 		// `runtimePath` 未指定時は永続化なし (in-memory のみ) として解釈される。
-		// W-1 review feedback: `cache` の中間変数を省いてシャドーイング (Fastify cache LRU との衝突) を回避
+		// `cache` の中間変数を省いてシャドーイング (Fastify cache LRU との衝突) を回避
 		setActiveCache(new DomainStrategyCache({
 			maxEntries: strategyCacheOpts.maxEntries,
 			bootstrapPath: strategyCacheOpts.bootstrapPath ?? getDefaultBootstrapPath(),
@@ -866,8 +865,7 @@ export default function (fastify: FastifyInstance, options: SummalyOptions, done
 		return respondWithEntry(reply, entry);
 	});
 
-	// 診断エンドポイント `/__diagnostics/parse-failures` は廃止済 (詳細は DEPRECATED.md 参照)。
-	// 集約データの参照は `parseFailureLogJsonlPath` で書き出される JSONL を `cat | jq` する運用に移行。
+	// パース失敗の集約参照は `parseFailureLogJsonlPath` の JSONL ファイル経由で行う（旧エンドポイント移行は DEPRECATED.md 参照）。
 	// `ParseFailureLog.snapshot()` メソッドはテスト・デバッグ用に残置。
 
 	// バージョン確認エンドポイント。デプロイされている summaly のコミットハッシュと

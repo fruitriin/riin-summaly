@@ -74,7 +74,7 @@ const app = Fastify({ logger: true });
 if (proxyAvailable) {
 	// **重要**: ログには `proxyEnv.url` だけを渡す（`proxyEnv` オブジェクト全体を渡すと
 	// secret がログに混入する経路ができる）。Fastify の logger には `redact` を設定していないため、
-	// このルールを呼出側で守る必要がある (W-1)
+	// このルールを呼出側で守る必要がある。
 	app.log.info({ url: proxyEnv.url }, 'proxy fallback available (use ?proxy=1 to enable per-request)');
 } else {
 	app.log.info(

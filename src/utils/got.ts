@@ -28,7 +28,7 @@ export const DEFAULT_HEDGED_THRESHOLD_MS = 5000;
  *
  * `categorizeError` が `/aborted/i` で `timeout` カテゴリに誤分類するのを避けるため、
  * 専用 Error name `'HedgeAbortedError'` を持たせて `categorizeError` 内で別扱いする。
- * (M-2 review feedback: abort 由来 cancel と真の timeout を区別して経路コスト分析の精度を保つ)
+ * abort 由来 cancel と真の timeout を区別し、経路コスト分析の精度を保つ。
  */
 export class HedgeAbortedError extends Error {
 	constructor(reason = 'aborted by hedge race winner') {
@@ -237,10 +237,8 @@ export async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, mes
  *
  * `null` 戻り値 = ゲート不通過 (config 上使えない経路、hedge race では gate_failed として扱う)。
  * `throw` = 実行時失敗 (hedge race では error として扱う)。
- *
- * **phase18 変更点 (Step 2)**: phase14 の `forceX` フラグ + 段階的 cascade を廃止し、
- * 各 strategy は **独立した fetch** として hedge race に並列投入される。`domains` allowlist は
- * Step 4 で撤廃されるため、ゲートは config 有効性 (`enabled`) と protocol チェックのみ。
+ * 各 strategy は独立した fetch として並列投入され、ゲートは config 有効性 (`enabled`) と protocol チェックのみ
+ * (詳細は `docs/knowhow/hedged-fallback.md`)。
  *
  * **AbortSignal**: hedged race の勝者確定後 cancellation のために伝搬。各経路で best-effort の
  * 中断を行う (`getResponse` は got リクエスト abort、`viaCurlCffi` は subprocess SIGKILL)。
@@ -294,7 +292,7 @@ async function fetchByStrategy(
  *
  * **全 gate_failed のときの recState ハンドリング**: `HedgedRaceAllFailedError` の causes が
  * すべて「gate failed (no strategy enabled)」のとき (= config 上使える経路がない、判別不能な中立状態)、
- * `recState.gateFailedNeutral = true` をセットして cache hit エントリを温存する (phase14 中立性の維持)。
+ * `recState.gateFailedNeutral = true` をセットして cache hit エントリを温存する。
  *
  * `recordKey` の選定 (lookup 直後に決定): cache hit あれば `hit.hitKey`、cache miss なら 1-seg pathKey。
  * 早期設定の理由: hedge race throw 経路でも summaly() catch が recordFailure(recordKey) を呼べるように。
@@ -311,7 +309,7 @@ async function fetchResponse(
 	// **設計**: scpaping は `cache.recordX` を直接呼ばず、`opts._cacheRecording` に context を埋めて
 	// summaly() に伝達する。summaly() が Summary 確定後 (thin 判定込みで) 一括判定して record する。
 	// 理由: HTTP 層 recordSuccess + Summary 層 recordFailure の重複で連続失敗カウンタが
-	// 閾値到達できない問題を解消するため (Step 2b 後半 設計修正)。
+	// 閾値到達できない問題を解消するため (詳細は `docs/knowhow/domain-strategy-cache.md`)。
 	//
 	// 注: `pathKeysOf` は `URL.hostname` を使うため **port は pathKey に含まれない**
 	// (`localhost:3060` と `localhost:3061` は同じ `'localhost'` キーを共有する)。
@@ -336,7 +334,7 @@ async function fetchResponse(
 	const champion: DomainStrategy = hit?.entry.strategy ?? 'default';
 
 	// phase20.3 hedge 負の学習: 全経路失敗の実績がある host は TTL の間 challenger fan-out を
-	// 抑制する (champion のみ発火 = phase18 以前の単発リクエスト相当。復活は champion 成功で即検知)
+	// 抑制する (champion のみ発火。復活は champion 成功で即検知)
 	const suppressCache = getHedgeSuppressCache();
 	let suppressHost: string | undefined;
 	try {

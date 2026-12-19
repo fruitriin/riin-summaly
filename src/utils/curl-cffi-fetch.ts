@@ -1,15 +1,13 @@
 /**
- * curl_cffi (libcurl-impersonate) 経路 (phase18 hedge race の challenger)。
+ * curl_cffi (libcurl-impersonate) 経路 (hedge race の challenger)。
  *
  * Vultr Tokyo IP / CF Workers IP の両方で TLS layer の bot block (HTTP/2 INTERNAL_ERROR /
  * 即時切断) に遭うサイト (yodobashi 級) を、`tools/curl-cffi-fetcher/` の Python CLI を
  * `child_process.spawn` で呼び出して TLS フィンガープリント (JA3) 偽装で取得する。
  *
- * phase18.1 で段階的 cascade (`getResponseWithCurlCffiFallback`) を撤廃し、`fetchByStrategy` から
- * `viaCurlCffi` を直接呼ぶ形に変更。発火条件 (categories / domains allowlist) も廃止し、
- * 「設定で enabled なら hedge race の challenger として常に並列発火」する設計。
- *
- * Python 側 SSRF ガード (`assert_public_ip`) が `domains` 撤廃の代替防御として機能する。
+ * `fetchByStrategy` から `viaCurlCffi` を直接呼び、設定で `enabled` なら hedge race の
+ * challenger として並列発火する (`docs/knowhow/hedged-fallback.md` / `DEPRECATED.md`)。
+ * SSRF 防御は Python 側の `assert_public_ip` が担う (phase18.1)。
  *
  * production server には `uv` (Python パッケージマネージャ) を別途インストールし、
  * `cd tools/curl-cffi-fetcher && uv sync` で依存解決しておく必要がある。
@@ -31,8 +29,7 @@ import {
  *
  * - `enabled === false` なら curl_cffi 経路は無効
  *
- * phase18.1 で `categories` / `domains` field を撤廃 (hedge race ですべての URL に対して並列発火)。
- * SSRF 防御は Python 側 `assert_public_ip` で実施。
+ * hedge race ですべての https: URL に対して並列発火する (SSRF 防御は Python 側 `assert_public_ip` で実施)。
  */
 export interface CurlCffiFallbackConfig {
 	enabled: boolean;

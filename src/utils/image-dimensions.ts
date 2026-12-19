@@ -20,19 +20,9 @@ export interface ImageDimensions {
 }
 
 /**
- * 受け入れる pixel 寸法の上限 (これを超える width / height は無効値として null を返す)。
- *
- * **背景 (PR #2 review, must)**: 各フォーマットのヘッダは巨大寸法を表現できる
- * (PNG/JPEG は 16/32bit、GIF は 16bit で最大 65535、WebP VP8X は 24bit で最大 16,777,216)。
- * 攻撃者が手書きヘッダで `width=4294967295` 等を仕込むと、`applyMeta` 経由で `player.width/height`
- * にそのまま伝搬し、Misskey の `padding-bottom = (height/width)*100%` が異常値になって
- * **タイムラインの iframe レイアウトが破綻**する (UX 劣化)。本パーサは **寸法をサーブせず
- * アスペクト比 (orientation) 判定にのみ使う**ため、上限を超えたら「判定不能」として null を返し、
- * 呼び元 (google-drive) を安全な 16:9 fallback に落とすのが正しい防御 (ffmpeg 等での縮小は不要 —
- * 画像本体は summaly が中継しないため)。
- *
- * **32767 (signed short max)**: 実在する画像・動画サムネはこれを超えない (8K 動画でも 7680px)。
- * Misskey の表示でもビューポートを超える寸法は意味を成さないため、実用上十分な常識的上限。
+ * 受け入れる pixel 寸法の上限 (signed short max)。これを超える width / height は null を返す。
+ * 巨大寸法ヘッダによる Misskey iframe レイアウト破綻を防ぐ防衛 (8K 動画でも 7680px)。
+ * 詳細は `docs/knowhow/embed-endpoint-design.md`。
  */
 const MAX_DIM = 32767;
 
@@ -48,7 +38,7 @@ function dims(width: number, height: number): ImageDimensions | null {
  * `got` の `rawBody` は `Uint8Array` で返るため `Buffer.from` で wrap して Buffer のヘルパ
  * (`readUInt16BE` 等) を使えるようにする。`Buffer.from(uint8array)` はコピーせず view を共有する。
  *
- * **寸法上限**: width / height が `MAX_DIM` (32767) を超える場合は null を返す (PR #2 review, must)。
+ * **寸法上限**: width / height が `MAX_DIM` (32767) を超える場合は null を返す。
  */
 export function getImageDimensions(input: Uint8Array): ImageDimensions | null {
 	const buf = Buffer.isBuffer(input) ? input : Buffer.from(input.buffer, input.byteOffset, input.byteLength);
@@ -64,8 +54,8 @@ export function getImageDimensions(input: Uint8Array): ImageDimensions | null {
 		return dims(width, height);
 	}
 
-	// GIF: magic は **6 byte 厳密検証** ("GIF87a" / "GIF89a" のみ。"GIFXYZ" 等の偽 magic を弾く、
-	// PR #2 review H-5)。width/height は offset 6/8 の little-endian uint16
+	// GIF: magic は **6 byte 厳密検証** ("GIF87a" / "GIF89a" のみ。"GIFXYZ" 等の偽 magic を弾く)。
+	// width/height は offset 6/8 の little-endian uint16
 	if (
 		buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && // "GIF"
 		buf[3] === 0x38 && (buf[4] === 0x37 || buf[4] === 0x39) && buf[5] === 0x61 // "8" + ("7"|"9") + "a"
@@ -126,7 +116,7 @@ function readJpegDimensions(buf: Buffer): ImageDimensions | null {
 	const len = buf.length;
 	// SOFn の width は readUInt16BE(offset+7) で offset+8 まで触る。in-bounds 条件は offset+8 <= len-1
 	// = offset+9 <= len。`offset+9 < len` だと width が buffer 末尾ぴったりに収まる JPEG を 1 周早く
-	// 取りこぼす off-by-one になるため `<=` にする (PR #2 review)。
+	// 取りこぼす off-by-one になるため `<=` にする。
 	while (offset + 9 <= len) {
 		// マーカーは 0xFF で始まる。
 		if (buf[offset] !== 0xff) {

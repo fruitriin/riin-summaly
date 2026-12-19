@@ -5,7 +5,7 @@
  * 全経路失敗した host は TTL の間 challenger fan-out を抑制し、champion 1 経路のみ発火させる。
  *
  * 設計:
- * - **champion は抑制中も常に発火する** (サイト復活の検知経路。最悪ケースでも phase18 以前の
+ * - **champion は抑制中も常に発火する** (サイト復活の検知経路。最悪ケースでも
  *   単発リクエストと同じ挙動で、正しさは劣化しない)
  * - champion 成功でエントリ即削除 = 復活の自動検知
  * - 抑制中の champion 失敗では TTL を**延長しない** (sliding にすると「後から proxy だけ通る」ような
@@ -21,7 +21,7 @@ const DEFAULT_MAX_ENTRIES = 1000;
 
 type SuppressEntry = {
 	suppressedUntil: number;
-	/** 全経路の失敗が 429 だったか (観測用。TTL には影響させない — phase20.3 Step 2 の判断) */
+	/** 全経路の失敗が 429 だったか (観測用。TTL には影響させない) */
 	all429: boolean;
 };
 

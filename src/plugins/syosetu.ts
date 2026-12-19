@@ -47,11 +47,11 @@ const NCODE_HOST_R18 = /^novel18\.syosetu\.com$/;
 //   として、ageauth URL を test() でマッチさせて `?url=` パラメータから元 URL を unwrap する
 const AGE_AUTH_HOST = /^nl\.syosetu\.com$/;
 const AGE_AUTH_PATH = /^\/redirect\/ageauth\/?$/;
-// **ncode 形式の精度** (W-1 review feedback): 公式仕様によると ncode は `n` + 数字 + 英字混在で
+// **ncode 形式の精度**: 公式仕様によると ncode は `n` + 数字 + 英字混在で
 // 最短 7 文字程度 (例: `n7587fe`、`n9999zz`)。`/novelview/` `/ncode/` `/novels/` 等の他パスを
 // 誤マッチさせないため `n + 数字 1+ + 英字 1+` を最低条件にする (純英字列の他パスを構造的に除外)。
 // `/i` フラグは大文字 URL (`/N7587FE/`) も受け入れるため、抽出後の `extractNcodeAndR18` で
-// `.toLowerCase()` 正規化が必要 (S-4 review feedback)。
+// `.toLowerCase()` 正規化が必要。
 //
 // **chapter 番号の抽出**: `/<ncode>/<num>/` 形式の各話 URL では、第 2 グループに chapter 番号が入る。
 // 第 1 alt (`\/(\d+)\/?`) が優先で、純数字以外のサブパス (`/novelview/` 等) は第 2 alt (`\/.*`) で
@@ -97,7 +97,7 @@ export function test(url: URL): boolean {
  * URL から `{ ncode, isR18, chapter }` を抽出する。
  * `test()` を通った前提だが防衛的に null チェックする。
  *
- * **大文字対応 (S-4 review feedback)**: NCODE_PATH 正規表現は `/i` フラグで大文字 URL
+ * **大文字対応**: NCODE_PATH 正規表現は `/i` フラグで大文字 URL
  * (`/N7587FE/`) もマッチさせるが、なろう ncode の正規形は小文字なので抽出後に `.toLowerCase()`
  * で正規化する。これによりキャッシュキーや API 呼出が大文字小文字違いで重複しない。
  *
@@ -148,8 +148,7 @@ export interface SyosetuNovelData {
 function parseNovelApiResponse(body: unknown): SyosetuNovelData | null {
 	if (!Array.isArray(body) || body.length === 0) return null;
 	// `body[0]` が null の場合 `typeof null === 'object'` で通過するが、`head == null` チェックを
-	// 先頭に置いているため null は早期 return。以降は object 型で安全に narrowing できる
-	// (S-1 review feedback: null を含めて defensive チェック済)。
+	// 先頭に置いているため null は早期 return。以降は object 型で安全に narrowing できる。
 	const head = body[0] as Record<string, unknown> | undefined;
 	if (head == null || typeof head !== 'object' || head.allcount !== 1) return null;
 	const data = body[1] as SyosetuNovelData | undefined;

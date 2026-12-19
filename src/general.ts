@@ -229,7 +229,7 @@ export type GeneralScrapingOptions = {
 	curlCffiFallback?: import('@/utils/curl-cffi-fetch.js').CurlCffiFallbackConfig;
 
 	/**
-	 * Hedged race の champion 単独猶予期間 (ms)。phase18 で導入。
+	 * Hedged race の champion 単独猶予期間 (ms) (phase18)。
 	 * champion がこの時間内に valid な response を返さなければ、challengers (残り全 strategy) を
 	 * 並列発火する。デフォルト 5000 (5 秒)。0 にすると即時並列発火 (debug / explore 用)。
 	 */

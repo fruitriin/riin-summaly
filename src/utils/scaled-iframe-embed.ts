@@ -1,6 +1,6 @@
 /**
  * 外部 iframe player を **CSS scale で縮小**して狭い Misskey カード幅でもコントロール UI が崩れない
- * ようにラップする汎用 `/embed` HTML 生成 (phase19.1 followup #4 → PR #2 review #8 で汎用化)。
+ * ようにラップする汎用 `/embed` HTML 生成 (phase19.1)。
  *
  * **背景**: 一部の外部プレイヤー (Google Drive `/preview` 等) はコントロールバーに最小幅があり
  * (特にタッチデバイスでスマホ用 UI になるとボタンが大きくなる)、Misskey カード内の狭い実描画幅 (~200px)
@@ -55,7 +55,7 @@ export function renderScaledIframeEmbed(input: ScaledIframeEmbedInput): string {
 	// .frame: 内部 iframe を **実比率** (rw × innerHeight) で描画 → 中央寄せ + `contain` scale で箱に収める。
 	//   scale = min(100cqi/rw, 100cqb/innerHeight) で「幅も高さも箱を超えない」最大倍率 (= object-fit:contain 相当)。
 	//   箱が内部より横長なら左右に、縦長なら上下に余白 (レターボックス) ができる。これにより、player の箱比率を
-	//   clamp して高さを抑えても **動画はクロップされず実比率のまま縮小表示**される (PR #2 review / デスクトップ縦動画対策)。
+	//   clamp して高さを抑えても **動画はクロップされず実比率のまま縮小表示**される (デスクトップ縦動画対策)。
 	return `<!DOCTYPE html>
 <html lang="ja">
 <head>
