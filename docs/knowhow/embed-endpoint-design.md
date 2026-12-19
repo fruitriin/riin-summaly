@@ -144,6 +144,7 @@ iframe player の `width`/`height` は **絶対値ではなく比率** (Misskey 
 
 - 実例 (Google Drive): `drive.google.com/thumbnail?id=<id>&sz=w1000` → 横動画 JPEG `1000×562` / 縦動画 JPEG `1000×1778`。この比率を player にそのまま入れると縦動画が縦長表示になる。
 - **寸法パーサは外部依存を増やさず自前で**: JPEG/PNG/GIF/WebP はヘッダ先頭バイトだけで寸法が読める (`src/utils/image-dimensions.ts`)。完全デコード不要なので数 KB の先頭チャンクで足りる。
+  - **防御不変条件**: `MAX_DIM = 32767`（32bit/24bit ヘッダの細工による異常寸法が Misskey の `padding-bottom` を破綻させるのを防ぐ。8K でも 7680px）、GIF magic は 6 byte 厳密検証（`GIF87a`/`GIF89a` のみ）、JPEG は `0xFF` padding スキップ（ISO/IEC 10918-1 B.1.1.2）と `offset + 9 <= len` 境界（末尾ぴったり JPEG の取りこぼし防止）・`segLen < 2` reject。
 - **落とし穴**: `got` の `rawBody` は **`Uint8Array`** で返り、`Buffer` ではない。`buf.readUInt16BE` 等の Buffer ヘルパは無いので `Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength)` で wrap する (コピーなし view 共有)。`Buffer.isBuffer(rawBody)` は false になる点に注意。
 - **グレースフルデグレード必須**: 寸法フェッチは独立 `try/catch` にして、失敗時は安全なデフォルト比率 (16:9 等) で player を成立させる。メタ補完 (title 等) と並列で投げるなら `Promise.all` だが、片方の失敗が全体を倒さないよう各々で catch する。
 

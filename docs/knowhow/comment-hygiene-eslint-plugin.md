@@ -24,4 +24,4 @@ phase21.5 で `scripts/eslint-plugin-comment-hygiene.mjs` を追加した。CLAU
 
 ## 運用
 
-phase21.5 時点では `warn` で、既存コードの警告は 36 件ある（ファイル別の内訳は計画書 Step 2）。phase21.6 で既存コメントを `docs/knowhow/`・`DEPRECATED.md` へ移し、`error` に上げる。
+phase21.5 で `warn` として導入し、phase21.6 で既存コードの警告 36 件（14 ファイル）を `docs/knowhow/`・`DEPRECATED.md` へ整理・移設したうえで 4 ルールを `error` に格上げした。

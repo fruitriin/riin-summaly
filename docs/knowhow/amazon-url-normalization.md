@@ -119,6 +119,10 @@ const thumbnail =
 
 商品ページで取れる場合は OG meta は無視（DOM 要素が優先）。preview HTML のときだけ OG meta が拾われる。
 
+### Prime Video 等の `<title>` 最終 fallback と `head > title` 限定
+
+`/gp/video/detail/<asin>` のような Prime Video URL は `#title` が JS 動的注入で空、`og:title` も空になるため、`<title>` を最終 fallback として読む。このとき cheerio の `$('title')` ではなく **`head > title`** に限定しないと、ページ内の大量の SVG アクセシビリティ用 `<title>`（100 件超）が連結されてタイトルが壊れる。
+
 ## 落とし穴
 
 ### Amazon の `og:description="Amazon"` という汎用文字列
