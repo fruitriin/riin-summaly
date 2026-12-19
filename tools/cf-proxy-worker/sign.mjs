@@ -43,8 +43,8 @@ function assertHttpsUrl(value, label) {
 		console.error(`error: ${label} must be http(s): ${value}`);
 		process.exit(1);
 	}
-	// 制御文字 / 引用符が混入していないかも見る（URL parser 通った後でも念のため）
-	if (/["';\n\r\\]/.test(value)) {
+	// 制御文字 / シェルメタ文字が混入していないかも見る（URL parser 通った後でも念のため）
+	if (/["';\n\r\\$`!]/.test(value)) {
 		console.error(`error: ${label} contains shell-unsafe characters`);
 		process.exit(1);
 	}
@@ -57,13 +57,14 @@ const message = `${target}\n${ts}`;
 const sig = createHmac('sha256', secret).update(message).digest('hex');
 
 const encoded = encodeURIComponent(target);
+const base = workerBase.replace(/\/+$/, '');
 const cmd = [
 	'curl',
 	'-sS',
-	'-H', `"X-Summaly-Sig: ${sig}"`,
-	'-H', `"X-Summaly-Ts: ${ts}"`,
-	'-H', `"X-Summaly-Forward-UA: Mozilla/5.0 (compatible; SummalyBot/dev)"`,
-	`"${workerBase}/?url=${encoded}"`,
+	'-H', `'X-Summaly-Sig: ${sig}'`,
+	'-H', `'X-Summaly-Ts: ${ts}'`,
+	'-H', `'X-Summaly-Forward-UA: Mozilla/5.0 (compatible; SummalyBot/dev)'`,
+	`'${base}/?url=${encoded}'`,
 ].join(' ');
 
 console.log(cmd);

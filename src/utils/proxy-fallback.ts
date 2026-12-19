@@ -19,15 +19,15 @@ import {
 	type GotOptions,
 	DEFAULT_RESPONSE_TIMEOUT,
 	DEFAULT_MAX_RESPONSE_SIZE,
+	HedgeAbortedError,
+	getEffectiveAgent,
 } from '@/utils/got.js';
 
 /**
  * Outbound proxy 設定。
  *
  * - `enabled === false` または `secret` 未指定なら proxy 経路は無効
- *
- * phase18.1 で `categories` / `domains` field を撤廃 (hedge race ですべての URL に対して並列発火)。
- * Worker 側の `ALLOWED_DOMAINS` がオープンプロキシ化を防ぐ最終防衛として機能する。
+ * - オープンプロキシ化は Worker 側の HMAC-SHA256 + 5 分タイムスタンプ窓 + 全ホップ HTTPS 限定で防御
  */
 export interface ProxyFallbackConfig {
 	enabled: boolean;
@@ -84,6 +84,10 @@ export async function viaProxyWorker(
 	cfg: ProxyFallbackConfig,
 	externalSignal?: AbortSignal,
 ): Promise<Got.Response<string>> {
+	if (externalSignal?.aborted) {
+		throw new HedgeAbortedError('proxy aborted by external signal');
+	}
+
 	const ts = Date.now();
 	const sig = generateHmacSignature(cfg.secret, args.url, ts);
 	const proxyUrl = `${cfg.url.replace(/\/$/, '')}/?url=${encodeURIComponent(args.url)}`;
@@ -92,41 +96,62 @@ export async function viaProxyWorker(
 	const headerUA = args.headers['user-agent'];
 	const forwardUA = typeof headerUA === 'string' ? headerUA : 'Mozilla/5.0 (compatible; SummalyBot)';
 
-	// 外部 signal (hedge race の勝者確定後 cancellation) で got リクエストを中断
+	const maxSize = args.contentLengthLimit ?? DEFAULT_MAX_RESPONSE_SIZE;
 	const proxyAbort = new AbortController();
+	let onExternalAbort: (() => void) | undefined;
 	if (externalSignal != null) {
-		if (externalSignal.aborted) {
-			proxyAbort.abort('aborted by external signal');
-		} else {
-			externalSignal.addEventListener('abort', () => {
-				proxyAbort.abort('aborted by external signal');
-			}, { once: true });
-		}
+		onExternalAbort = () => {
+			proxyAbort.abort(new HedgeAbortedError('proxy aborted by external signal'));
+		};
+		externalSignal.addEventListener('abort', onExternalAbort, { once: true });
 	}
 
-	// `throwHttpErrors: false` で 4xx/5xx を例外にせず、自前で StatusError に変換する。
-	const proxyResponse = await got(proxyUrl, {
-		method: 'GET',
-		headers: {
-			'x-summaly-sig': sig,
-			'x-summaly-ts': String(ts),
-			'x-summaly-forward-ua': forwardUA,
-		},
-		timeout: {
-			lookup: args.responseTimeout ?? DEFAULT_RESPONSE_TIMEOUT,
-			connect: args.responseTimeout ?? DEFAULT_RESPONSE_TIMEOUT,
-			secureConnect: args.responseTimeout ?? DEFAULT_RESPONSE_TIMEOUT,
-			socket: args.responseTimeout ?? DEFAULT_RESPONSE_TIMEOUT,
-			response: args.responseTimeout ?? DEFAULT_RESPONSE_TIMEOUT,
-			send: args.responseTimeout ?? DEFAULT_RESPONSE_TIMEOUT,
-			request: cfg.timeoutMs,
-		},
-		http2: false,
-		retry: { limit: 0 },
-		responseType: 'buffer',
-		throwHttpErrors: false,
-		signal: proxyAbort.signal,
-	}) as unknown as Got.Response<Buffer>;
+	let proxyResponse: Got.Response<Buffer>;
+	try {
+		// `throwHttpErrors: false` で 4xx/5xx を例外にせず、自前で StatusError に変換する。
+		const req = got(proxyUrl, {
+			method: 'GET',
+			headers: {
+				'x-summaly-sig': sig,
+				'x-summaly-ts': String(ts),
+				'x-summaly-forward-ua': forwardUA,
+			},
+			timeout: {
+				lookup: args.responseTimeout ?? DEFAULT_RESPONSE_TIMEOUT,
+				connect: args.responseTimeout ?? DEFAULT_RESPONSE_TIMEOUT,
+				secureConnect: args.responseTimeout ?? DEFAULT_RESPONSE_TIMEOUT,
+				socket: args.responseTimeout ?? DEFAULT_RESPONSE_TIMEOUT,
+				response: args.responseTimeout ?? DEFAULT_RESPONSE_TIMEOUT,
+				send: args.responseTimeout ?? DEFAULT_RESPONSE_TIMEOUT,
+				request: cfg.timeoutMs,
+			},
+			agent: getEffectiveAgent(),
+			http2: false,
+			retry: { limit: 0 },
+			responseType: 'buffer',
+			throwHttpErrors: false,
+			signal: proxyAbort.signal,
+		});
+
+		req.on('downloadProgress', (progress: Got.Progress) => {
+			if (progress.transferred > maxSize && progress.percent !== 1) {
+				proxyAbort.abort(new Error(`maxSize exceeded (${progress.transferred} > ${maxSize}) on response`));
+			}
+		});
+
+		proxyResponse = await req.catch((e) => {
+			if (proxyAbort.signal.aborted) {
+				const reason = proxyAbort.signal.reason;
+				if (reason instanceof Error) throw reason;
+				if (typeof reason === 'string' && reason.length > 0) throw new Error(reason);
+			}
+			throw e;
+		}) as unknown as Got.Response<Buffer>;
+	} finally {
+		if (externalSignal != null && onExternalAbort != null) {
+			externalSignal.removeEventListener('abort', onExternalAbort);
+		}
+	}
 
 	if (proxyResponse.statusCode >= 400) {
 		throw new StatusError(
@@ -136,7 +161,6 @@ export async function viaProxyWorker(
 		);
 	}
 
-	const maxSize = args.contentLengthLimit ?? DEFAULT_MAX_RESPONSE_SIZE;
 	if (proxyResponse.rawBody.byteLength > maxSize) {
 		throw new Error(`maxSize exceeded (${proxyResponse.rawBody.byteLength} > ${maxSize}) on response`);
 	}
@@ -162,9 +186,17 @@ export async function viaProxyWorker(
 		}
 	}
 
+	// `scpaping()` は `rawBody` のみを使うため、`body` の UTF-8 デコードは遅延評価にして無駄なコピーを避ける
+	const rawBody = proxyResponse.rawBody;
+	let cachedBody: string | undefined;
 	return {
 		...proxyResponse,
-		body: Buffer.from(proxyResponse.rawBody).toString('utf8'),
+		get body(): string {
+			if (cachedBody === undefined) {
+				cachedBody = Buffer.from(rawBody.buffer, rawBody.byteOffset, rawBody.byteLength).toString('utf8');
+			}
+			return cachedBody;
+		},
 		url: resolvedUrl,
 		ip: undefined,
 	} as unknown as Got.Response<string>;

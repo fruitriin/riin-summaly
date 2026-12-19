@@ -18,7 +18,7 @@ import {
 	resolveProxySecret,
 	type ProxyFallbackConfig,
 } from '@/utils/proxy-fallback.js';
-import type { GotOptions } from '@/utils/got.js';
+import { HedgeAbortedError, type GotOptions } from '@/utils/got.js';
 
 describe('matchesDomain', () => {
 	test('完全一致は通る', () => {
@@ -191,6 +191,36 @@ describe('viaProxyWorker (mock proxy worker)', () => {
 		const args = makeArgs('https://example.com/');
 		const ac = new AbortController();
 		setTimeout(() => ac.abort(), 50);
-		await expect(viaProxyWorker(args, makeProxyConfig({ timeoutMs: 30000 }), ac.signal)).rejects.toThrow();
+		await expect(viaProxyWorker(args, makeProxyConfig({ timeoutMs: 30000 }), ac.signal))
+			.rejects.toBeInstanceOf(HedgeAbortedError);
+	});
+
+	test('viaProxyWorker は既に aborted の externalSignal ならリクエストを送らず HedgeAbortedError', async () => {
+		const ac = new AbortController();
+		ac.abort();
+		await expect(viaProxyWorker(makeArgs('https://example.com/'), makeProxyConfig(), ac.signal))
+			.rejects.toBeInstanceOf(HedgeAbortedError);
+		expect(mockProxyHits).toBe(0);
+	});
+
+	test('viaProxyWorker は不正な x-summaly-final-url を無視して元 URL を維持する', async () => {
+		mockProxyHandler = (_req, res) => {
+			res.writeHead(200, {
+				'content-type': 'text/html; charset=utf-8',
+				'x-summaly-final-url': 'not a valid url',
+			});
+			res.end('<html><title>ok</title></html>');
+		};
+		const r = await viaProxyWorker(makeArgs('https://example.com/orig'), makeProxyConfig());
+		expect(r.url).toBe('https://example.com/orig');
+	});
+
+	test('viaProxyWorker は contentLengthLimit 超過時に maxSize exceeded で reject', async () => {
+		mockProxyHandler = (_req, res) => {
+			res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+			res.end('<html>' + 'a'.repeat(5000) + '</html>');
+		};
+		const args = { ...makeArgs('https://example.com/large'), contentLengthLimit: 200 };
+		await expect(viaProxyWorker(args, makeProxyConfig())).rejects.toThrow(/maxSize exceeded/);
 	});
 });
