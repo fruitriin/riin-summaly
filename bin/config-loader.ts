@@ -138,6 +138,7 @@ const SUMMALY_KEYS = [
 ] as const;
 const SUMMALY_CACHE_KEYS = [
 	'maxAge', 'errorMaxAge', 'inMemory', 'inMemoryMaxEntries', 'inFlightDedup',
+	'sqlitePath', 'sqliteMaxEntries',
 ] as const;
 const SUMMALY_PDF_KEYS = ['enabled'] as const;
 const DIAGNOSTICS_KEYS = [
@@ -459,6 +460,17 @@ function parseSummalySection(rawSummaly: Toml, rawPlugins: Toml, rawDiagnostics:
 
 		const inFlightDedup = readBoolean(c, 'inFlightDedup', 'summaly.cache.inFlightDedup');
 		if (inFlightDedup !== undefined) out.inFlightDedup = inFlightDedup;
+
+		const sqlitePath = readNonEmptyString(
+			c,
+			'sqlitePath',
+			'summaly.cache.sqlitePath',
+			'config: `summaly.cache.sqlitePath` must not be empty when specified',
+		);
+		if (sqlitePath !== undefined) out.sqliteCachePath = sqlitePath;
+
+		const sqliteMaxEntries = readPositiveInteger(c, 'sqliteMaxEntries', 'summaly.cache.sqliteMaxEntries');
+		if (sqliteMaxEntries !== undefined) out.sqliteCacheMaxEntries = sqliteMaxEntries;
 	}
 
 	// [summaly.pdf]

@@ -31,6 +31,7 @@ import {
 	type CacheRecordingState,
 } from '@/utils/domain-strategy-cache.js';
 import { buildCacheKey, stripTrackingParams } from '@/utils/cache-key.js';
+import { DEFAULT_SQLITE_CACHE_MAX_ENTRIES, SqliteSummaryCache } from '@/utils/sqlite-cache.js';
 
 // 公開型として再 export（消費者が SerializableError['category'] でなく直接の名前で参照できるよう）
 export type { SummalyErrorCategory };
@@ -137,6 +138,18 @@ export type SummalyOptions = {
 	 * 1 エントリ数 KB として 1000 で数 MB 程度のメモリ消費を見込む。
 	 */
 	inMemoryCacheMaxEntries?: number;
+
+	/**
+	 * Fastify モード**専用**の SQLite (`node:sqlite`) 永続 L2 キャッシュファイルパス。デフォルト未設定（無効）。
+	 * 未設定時は `node:sqlite` をロードせず、ファイルも作成しない。
+	 * `inMemoryCache: false` 単独でも動作するが、同期読み出しを避けるため `inMemoryCache: true` 併用を推奨する。
+	 */
+	sqliteCachePath?: string;
+
+	/**
+	 * SQLite 永続 L2 キャッシュの最大エントリ数。デフォルト 50000（正整数）。
+	 */
+	sqliteCacheMaxEntries?: number;
 
 	/**
 	 * Fastify プラグインモード**専用**の in-flight リクエスト dedup を有効化する。デフォルト true。
@@ -658,345 +671,393 @@ export default function (fastify: FastifyInstance, options: SummalyOptions, done
 	try {
 		successCacheHeader = cacheControlHeader(successMaxAge);
 		errorCacheHeader = cacheControlHeader(errorMaxAge);
+		if (
+			options.sqliteCacheMaxEntries !== undefined
+			&& (!Number.isInteger(options.sqliteCacheMaxEntries) || options.sqliteCacheMaxEntries < 1)
+		) {
+			throw new RangeError(`sqliteCacheMaxEntries must be a positive integer, got ${options.sqliteCacheMaxEntries}`);
+		}
 	} catch (e) {
 		done(e as Error);
 		return;
 	}
 
-	// インメモリキャッシュ（プラグインスコープ singleton）。
-	// TTL は各 set() 呼び出しで成功 / エラー個別に指定するため、コンストラクタには渡さない。
-	const cache: LRUCache<string, CacheEntry> | null = options.inMemoryCache
-		? new LRUCache<string, CacheEntry>({
-			max: options.inMemoryCacheMaxEntries ?? DEFAULT_IN_MEMORY_CACHE_MAX_ENTRIES,
-		})
-		: null;
+	const setup = (sqliteCache: SqliteSummaryCache<CacheEntry> | null): void => {
+		if (sqliteCache != null) {
+			fastify.addHook('onClose', async () => {
+				sqliteCache.close();
+			});
+		}
 
-	// in-flight リクエスト dedup の Map（プラグインスコープ singleton）。
-	// LRU と独立に効くため、キャッシュ無効でも同 URL の並列 origin アクセスを 1 本化できる。
-	// `inFlightDedup` 未指定はデフォルト true。
-	const dedupEnabled = options.inFlightDedup ?? true;
-	const inFlight: Map<string, Promise<CacheEntry>> | null = dedupEnabled
-		? new Map<string, Promise<CacheEntry>>()
-		: null;
+		// インメモリキャッシュ（プラグインスコープ singleton）。
+		// TTL は各 set() 呼び出しで成功 / エラー個別に指定するため、コンストラクタには渡さない。
+		const cache: LRUCache<string, CacheEntry> | null = options.inMemoryCache
+			? new LRUCache<string, CacheEntry>({
+				max: options.inMemoryCacheMaxEntries ?? DEFAULT_IN_MEMORY_CACHE_MAX_ENTRIES,
+			})
+			: null;
 
-	// X-Cache ヘッダはキャッシュか dedup のどちらか有効なときに付与する（既存挙動: 両方無効なら付かない）
-	const emitCacheHeader = cache != null || inFlight != null;
+		// in-flight リクエスト dedup の Map（プラグインスコープ singleton）。
+		// LRU と独立に効くため、キャッシュ無効でも同 URL の並列 origin アクセスを 1 本化できる。
+		// `inFlightDedup` 未指定はデフォルト true。
+		const dedupEnabled = options.inFlightDedup ?? true;
+		const inFlight: Map<string, Promise<CacheEntry>> | null = dedupEnabled
+			? new Map<string, Promise<CacheEntry>>()
+			: null;
 
-	// パース失敗ログ集約（プラグインスコープ singleton、迂回候補ログを併設）
-	const parseFailureLog: ParseFailureLog | null = options.parseFailureLog
-		? new ParseFailureLog({
-			maxGroups: options.parseFailureLogMaxGroups ?? DEFAULT_PARSE_FAILURE_LOG_MAX_GROUPS,
-			samplesPerGroup: options.parseFailureLogSamplesPerGroup ?? DEFAULT_PARSE_FAILURE_LOG_SAMPLES_PER_GROUP,
-			jsonlPath: options.parseFailureLogJsonlPath,
-			jsonlMaxBytes: options.parseFailureLogJsonlMaxBytes,
-			blockedJsonlPath: options.parseFailureLogBlockedJsonlPath,
-			blockedJsonlMaxBytes: options.parseFailureLogBlockedJsonlMaxBytes,
-		})
-		: null;
+		// X-Cache ヘッダはキャッシュ（L1 / L2）か dedup のいずれかが有効なときに付与する
+		const emitCacheHeader = cache != null || sqliteCache != null || inFlight != null;
 
-	// 経路学習キャッシュの自動インスタンス化。
-	// `[scraping.strategy_cache].enabled = true` を読み取って `DomainStrategyCache` を作成し、
-	// モジュールレベル singleton (`setActiveCache`) に登録する。`scpaping()` は `getActiveCache()` で
-	// 取得して lookup する。Fastify サーバ起動時に 1 回だけ実行される (プラグインスコープ singleton)。
-	//
-	// **設計判断**: `setActiveCache` はモジュールレベル singleton のため、複数 Fastify インスタンスを
-	// 同一プロセスで起動すると **後勝ち** になる。本ユースケースは想定していない (1 プロセス 1 Fastify)。
-	// 既存の `setAgent` パターンと同じ前提。
-	const strategyCacheOpts = options.domainStrategyCache;
-	if (strategyCacheOpts != null && strategyCacheOpts.enabled) {
+		// パース失敗ログ集約（プラグインスコープ singleton、迂回候補ログを併設）
+		const parseFailureLog: ParseFailureLog | null = options.parseFailureLog
+			? new ParseFailureLog({
+				maxGroups: options.parseFailureLogMaxGroups ?? DEFAULT_PARSE_FAILURE_LOG_MAX_GROUPS,
+				samplesPerGroup: options.parseFailureLogSamplesPerGroup ?? DEFAULT_PARSE_FAILURE_LOG_SAMPLES_PER_GROUP,
+				jsonlPath: options.parseFailureLogJsonlPath,
+				jsonlMaxBytes: options.parseFailureLogJsonlMaxBytes,
+				blockedJsonlPath: options.parseFailureLogBlockedJsonlPath,
+				blockedJsonlMaxBytes: options.parseFailureLogBlockedJsonlMaxBytes,
+			})
+			: null;
+
+		// 経路学習キャッシュの自動インスタンス化。
+		// `[scraping.strategy_cache].enabled = true` を読み取って `DomainStrategyCache` を作成し、
+		// モジュールレベル singleton (`setActiveCache`) に登録する。`scpaping()` は `getActiveCache()` で
+		// 取得して lookup する。Fastify サーバ起動時に 1 回だけ実行される (プラグインスコープ singleton)。
+		//
+		// **設計判断**: `setActiveCache` はモジュールレベル singleton のため、複数 Fastify インスタンスを
+		// 同一プロセスで起動すると **後勝ち** になる。本ユースケースは想定していない (1 プロセス 1 Fastify)。
+		// 既存の `setAgent` パターンと同じ前提。
+		const strategyCacheOpts = options.domainStrategyCache;
+		if (strategyCacheOpts != null && strategyCacheOpts.enabled) {
 		// `bootstrapPath` 未指定時はリポ同梱 `data/domain-strategy-bootstrap.jsonl` を自動解決する。
 		// 同梱ファイルが見つからない (= カスタムビルド等) なら `undefined` のまま → bootstrap なし扱い。
 		// `runtimePath` 未指定時は永続化なし (in-memory のみ) として解釈される。
 		// `cache` の中間変数を省いてシャドーイング (Fastify cache LRU との衝突) を回避
-		setActiveCache(new DomainStrategyCache({
-			maxEntries: strategyCacheOpts.maxEntries,
-			bootstrapPath: strategyCacheOpts.bootstrapPath ?? getDefaultBootstrapPath(),
-			runtimePath: strategyCacheOpts.runtimePath,
-			consecutiveFailureThreshold: strategyCacheOpts.consecutiveFailureThreshold,
-			compactionThreshold: strategyCacheOpts.compactionThreshold,
-		}));
-	}
-
-	// `embedConfig.allowedPlugins` を auto-fill（呼び出し元の options オブジェクトを直接 mutate しない）
-	const effectiveEmbedConfig = (options.embedConfig != null && options.embedConfig.enabled)
-		? {
-			...options.embedConfig,
-			allowedPlugins: builtinPlugins
-				.filter(p => p.name != null && p.renderEmbed != null && (options.allowedPlugins === undefined || options.allowedPlugins.includes(p.name)))
-				.map(p => p.name as string),
+			setActiveCache(new DomainStrategyCache({
+				maxEntries: strategyCacheOpts.maxEntries,
+				bootstrapPath: strategyCacheOpts.bootstrapPath ?? getDefaultBootstrapPath(),
+				runtimePath: strategyCacheOpts.runtimePath,
+				consecutiveFailureThreshold: strategyCacheOpts.consecutiveFailureThreshold,
+				compactionThreshold: strategyCacheOpts.compactionThreshold,
+			}));
 		}
-		: options.embedConfig;
 
-	function respondWithEntry(reply: FastifyReply, entry: CacheEntry) {
-		if (entry.kind === 'success') {
-			reply.header('Cache-Control', successCacheHeader);
-			return entry.value;
-		}
-		reply.header('Cache-Control', errorCacheHeader);
-		return reply.status(500).send({ error: entry.error });
-	}
+		// `embedConfig.allowedPlugins` を auto-fill（呼び出し元の options オブジェクトを直接 mutate しない）
+		const effectiveEmbedConfig = (options.embedConfig != null && options.embedConfig.enabled)
+			? {
+				...options.embedConfig,
+				allowedPlugins: builtinPlugins
+					.filter(p => p.name != null && p.renderEmbed != null && (options.allowedPlugins === undefined || options.allowedPlugins.includes(p.name)))
+					.map(p => p.name as string),
+			}
+			: options.embedConfig;
 
-	fastify.get<{
-		Querystring: {
-			url?: string;
-			lang?: string;
-		};
-	}>('/', async (req, reply) => {
-		const url = req.query.url as string;
-		// eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
-		if (url == null) {
+		function respondWithEntry(reply: FastifyReply, entry: CacheEntry) {
+			if (entry.kind === 'success') {
+				reply.header('Cache-Control', successCacheHeader);
+				return entry.value;
+			}
 			reply.header('Cache-Control', errorCacheHeader);
-			return reply.status(400).send({
-				error: 'url is required',
-			});
+			return reply.status(500).send({ error: entry.error });
 		}
 
-		const lang = req.query.lang as string | undefined;
-		// buildCacheKey が null を返す（不正 URL）場合は LRU / dedup どちらもスキップして summaly() に委ねる
-		const cacheKey = emitCacheHeader ? buildCacheKey(url, lang) : null;
-
-		// 1. LRU キャッシュヒット
-		if (cache && cacheKey != null) {
-			const hit = cache.get(cacheKey);
-			if (hit != null) {
-				reply.header('X-Cache', 'HIT');
-				return respondWithEntry(reply, hit);
-			}
-		}
-
-		// 2. in-flight 待ち（先頭リクエストの結果を共有して origin に行かない）
-		if (inFlight && cacheKey != null) {
-			const pending = inFlight.get(cacheKey);
-			if (pending != null) {
-				const entry = await pending;
-				reply.header('X-Cache', 'HIT-COALESCED');
-				return respondWithEntry(reply, entry);
-			}
-		}
-
-		// 3. 完全な MISS（LRU・dedup どちらも HIT しなかった、または両方無効）。
-		//    dedup 有効時は先頭として inFlight にエントリを登録し、後続の並列リクエストに共有する。
-		const fetchEntry = async (): Promise<CacheEntry> => {
-			const recState: CacheRecordingState = {};
-			try {
-				const summary = await summaly(url, {
-					lang,
-					followRedirects: false,
-					...options,
-					_cacheRecording: recState,
+		fastify.get<{
+			Querystring: {
+				url?: string;
+				lang?: string;
+			};
+		}>('/', async (req, reply) => {
+			const url = req.query.url as string;
+			// eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+			if (url == null) {
+				reply.header('Cache-Control', errorCacheHeader);
+				return reply.status(400).send({
+					error: 'url is required',
 				});
-				logHedgeIfFired(req, url, recState);
-				// 最初のリクエスト者のトラッキングパラメータが後続ユーザーへ漏れないよう、
-				// キャッシュ格納・返却する `url` からのみ除去する（origin へ渡す `url` は不変）。
-				const sanitizedSummary: SummalyResult = {
-					...summary,
-					url: stripTrackingParams(summary.url),
-				};
-				return { kind: 'success', value: sanitizedSummary };
-			} catch (e) {
-				logHedgeIfFired(req, url, recState);
-				// pino へエラーを構造化ログ出力。
-				// MISS 経路でしか呼ばれないので LRU/dedup HIT 時は再ログされない（spam 抑制）。
-				// ログレベルは chooseLogLevel で category 由来 (4xx=info / 5xx・timeout=warn / 想定外=error)。
-				// URL は sanitizeUrlForLog で query/fragment/auth を除去（PII 漏洩防止）。
-				//
-				// **err は手動シリアライズ**: pino のデフォルト `errSerializer` は got の `RequestError`
-				// の `options.url` などを列挙可能プロパティとして含めて出力するため、対象 URL のクエリ
-				// （token / session 等）が漏れる経路がある。
-				// `name` / `message` / `stack` / `statusCode` だけを明示的に渡すことで漏洩経路を遮断する。
-				// `type` は pino の慣例フィールド（errSerializer 互換）。Error クラス名を入れることで
-				// jq での grep が `select(.err.type == "StatusError")` の形で書けるようになる。
-				const level = chooseLogLevel(e);
-				const statusCode = e instanceof StatusError ? e.statusCode : undefined;
-				const errInfo = e instanceof Error
-					? { type: e.name, name: e.name, message: e.message, stack: e.stack, ...(statusCode !== undefined ? { statusCode } : {}) }
-					: { type: 'NonError', name: 'NonError', message: String(e) };
-				req.log[level](
-					{ err: errInfo, url: sanitizeUrlForLog(url), lang, statusCode },
-					'summaly error',
-				);
-				return { kind: 'error', error: serializableError(e) };
 			}
-		};
 
-		let entry: CacheEntry;
-		if (inFlight && cacheKey != null) {
+			const lang = req.query.lang as string | undefined;
+			// buildCacheKey が null を返す（不正 URL）場合は LRU / dedup どちらもスキップして summaly() に委ねる
+			const cacheKey = emitCacheHeader ? buildCacheKey(url, lang) : null;
+
+			// 1. L1 LRU キャッシュヒット（SQLite には触らない）
+			if (cache && cacheKey != null) {
+				const hit = cache.get(cacheKey);
+				if (hit != null) {
+					reply.header('X-Cache', 'HIT');
+					return respondWithEntry(reply, hit);
+				}
+			}
+
+			// 2. in-flight 待ち（先頭リクエストの結果を共有して origin / SQLite に行かない）
+			if (inFlight && cacheKey != null) {
+				const pending = inFlight.get(cacheKey);
+				if (pending != null) {
+					const entry = await pending;
+					reply.header('X-Cache', 'HIT-COALESCED');
+					return respondWithEntry(reply, entry);
+				}
+			}
+
+			// 3. L2 SQLite 永続キャッシュヒット（HIT 時は残り TTL で L1 へ書き戻す）
+			if (sqliteCache && cacheKey != null) {
+				const l2Hit = sqliteCache.get(cacheKey);
+				if (l2Hit != null) {
+					if (cache && l2Hit.remainingTtlMs > 0) {
+						cache.set(cacheKey, l2Hit.entry, { ttl: l2Hit.remainingTtlMs });
+					}
+					reply.header('X-Cache', 'HIT');
+					return respondWithEntry(reply, l2Hit.entry);
+				}
+			}
+
+			// 4. 完全な MISS（L1・dedup・L2 どれも HIT しなかった、またはすべて無効）。
+			//    dedup 有効時は先頭として inFlight にエントリを登録し、後続の並列リクエストに共有する。
+			const fetchEntry = async (): Promise<CacheEntry> => {
+				const recState: CacheRecordingState = {};
+				try {
+					const summary = await summaly(url, {
+						lang,
+						followRedirects: false,
+						...options,
+						_cacheRecording: recState,
+					});
+					logHedgeIfFired(req, url, recState);
+					// 最初のリクエスト者のトラッキングパラメータが後続ユーザーへ漏れないよう、
+					// キャッシュ格納・返却する `url` からのみ除去する（origin へ渡す `url` は不変）。
+					const sanitizedSummary: SummalyResult = {
+						...summary,
+						url: stripTrackingParams(summary.url),
+					};
+					return { kind: 'success', value: sanitizedSummary };
+				} catch (e) {
+					logHedgeIfFired(req, url, recState);
+					// pino へエラーを構造化ログ出力。
+					// MISS 経路でしか呼ばれないので LRU/dedup HIT 時は再ログされない（spam 抑制）。
+					// ログレベルは chooseLogLevel で category 由来 (4xx=info / 5xx・timeout=warn / 想定外=error)。
+					// URL は sanitizeUrlForLog で query/fragment/auth を除去（PII 漏洩防止）。
+					//
+					// **err は手動シリアライズ**: pino のデフォルト `errSerializer` は got の `RequestError`
+					// の `options.url` などを列挙可能プロパティとして含めて出力するため、対象 URL のクエリ
+					// （token / session 等）が漏れる経路がある。
+					// `name` / `message` / `stack` / `statusCode` だけを明示的に渡すことで漏洩経路を遮断する。
+					// `type` は pino の慣例フィールド（errSerializer 互換）。Error クラス名を入れることで
+					// jq での grep が `select(.err.type == "StatusError")` の形で書けるようになる。
+					const level = chooseLogLevel(e);
+					const statusCode = e instanceof StatusError ? e.statusCode : undefined;
+					const errInfo = e instanceof Error
+						? { type: e.name, name: e.name, message: e.message, stack: e.stack, ...(statusCode !== undefined ? { statusCode } : {}) }
+						: { type: 'NonError', name: 'NonError', message: String(e) };
+					req.log[level](
+						{ err: errInfo, url: sanitizeUrlForLog(url), lang, statusCode },
+						'summaly error',
+					);
+					return { kind: 'error', error: serializableError(e) };
+				}
+			};
+
+			const storeInCaches = (key: string, cacheEntry: CacheEntry): void => {
+				const ttlMs = cacheEntry.kind === 'success' ? successMaxAge * 1000 : errorMaxAge * 1000;
+				if (ttlMs <= 0) return;
+				if (cache) {
+					cache.set(key, cacheEntry, { ttl: ttlMs });
+				}
+				if (sqliteCache) {
+					sqliteCache.set(key, cacheEntry, ttlMs);
+				}
+			};
+
+			let entry: CacheEntry;
+			if (inFlight && cacheKey != null) {
 			// fetchEntry は内部で try/catch して常に resolve する（reject しない）ため
 			// await が throw する可能性は無く、明示的な try/finally は不要。
-			// 順序: LRU set → inFlight delete。delete 直後の新規リクエストが LRU HIT で拾えるよう
-			// LRU を先に埋めてから inFlight Map から外す。
-			const promise = fetchEntry();
-			inFlight.set(cacheKey, promise);
-			entry = await promise;
-			if (cache) {
-				const ttl = entry.kind === 'success' ? successMaxAge * 1000 : errorMaxAge * 1000;
-				cache.set(cacheKey, entry, { ttl });
+			// 順序: L1/L2 set → inFlight delete。delete 直後の新規リクエストが HIT で拾えるよう
+			// キャッシュを先に埋めてから inFlight Map から外す。
+				const promise = fetchEntry();
+				inFlight.set(cacheKey, promise);
+				entry = await promise;
+				storeInCaches(cacheKey, entry);
+				inFlight.delete(cacheKey);
+			} else {
+				entry = await fetchEntry();
+				if (cacheKey != null) {
+					storeInCaches(cacheKey, entry);
+				}
 			}
-			inFlight.delete(cacheKey);
-		} else {
-			entry = await fetchEntry();
-			if (cache && cacheKey != null) {
-				const ttl = entry.kind === 'success' ? successMaxAge * 1000 : errorMaxAge * 1000;
-				cache.set(cacheKey, entry, { ttl });
+
+			// パース失敗ログ記録 — MISS 経路で実際に summaly() を呼んだケースだけ記録（cache/inflight HIT は重複記録しない）。
+			// `record()` 内部で振り分け:
+			//   - thin / 非フィルタ throw → プラグイン候補（in-memory + candidate JSONL）
+			//   - フィルタ対象 throw（4xx/5xx, timeout, SSRF, type filter, network, connection_dropped）
+			//     → 迂回候補（blocked JSONL のみ、in-memory には混ぜない）
+			// 呼出側はカテゴリ判定ロジックを持たず、`record()` に判定材料 (message/name/statusCode) を渡すだけ。
+			if (parseFailureLog != null) {
+				if (entry.kind === 'error') {
+					const errPayload = entry.error;
+					const message = typeof errPayload.message === 'string' ? errPayload.message : undefined;
+					const name = typeof errPayload.name === 'string' ? errPayload.name : undefined;
+					const statusCode = typeof errPayload.statusCode === 'number' ? errPayload.statusCode : undefined;
+					parseFailureLog.record(url, 'throw', message, name, statusCode);
+				} else if (isThinSummary(entry.value)) {
+					parseFailureLog.record(url, 'thin');
+				}
 			}
-		}
 
-		// パース失敗ログ記録 — MISS 経路で実際に summaly() を呼んだケースだけ記録（cache/inflight HIT は重複記録しない）。
-		// `record()` 内部で振り分け:
-		//   - thin / 非フィルタ throw → プラグイン候補（in-memory + candidate JSONL）
-		//   - フィルタ対象 throw（4xx/5xx, timeout, SSRF, type filter, network, connection_dropped）
-		//     → 迂回候補（blocked JSONL のみ、in-memory には混ぜない）
-		// 呼出側はカテゴリ判定ロジックを持たず、`record()` に判定材料 (message/name/statusCode) を渡すだけ。
-		if (parseFailureLog != null) {
-			if (entry.kind === 'error') {
-				const errPayload = entry.error;
-				const message = typeof errPayload.message === 'string' ? errPayload.message : undefined;
-				const name = typeof errPayload.name === 'string' ? errPayload.name : undefined;
-				const statusCode = typeof errPayload.statusCode === 'number' ? errPayload.statusCode : undefined;
-				parseFailureLog.record(url, 'throw', message, name, statusCode);
-			} else if (isThinSummary(entry.value)) {
-				parseFailureLog.record(url, 'thin');
+			if (emitCacheHeader) {
+				reply.header('X-Cache', 'MISS');
 			}
-		}
+			return respondWithEntry(reply, entry);
+		});
 
-		if (emitCacheHeader) {
-			reply.header('X-Cache', 'MISS');
-		}
-		return respondWithEntry(reply, entry);
-	});
+		// パース失敗の集約参照は `parseFailureLogJsonlPath` の JSONL ファイル経由で行う（旧エンドポイント移行は DEPRECATED.md 参照）。
+		// `ParseFailureLog.snapshot()` メソッドはテスト・デバッグ用に残置。
 
-	// パース失敗の集約参照は `parseFailureLogJsonlPath` の JSONL ファイル経由で行う（旧エンドポイント移行は DEPRECATED.md 参照）。
-	// `ParseFailureLog.snapshot()` メソッドはテスト・デバッグ用に残置。
+		// バージョン確認エンドポイント。デプロイされている summaly のコミットハッシュと
+		// コミットメッセージを返す。「いま動いているのは何のバージョン?」を確認する用途。
+		// 機微な情報は含まず、Cache-Control: no-store でキャッシュ無効化（再起動毎に値が変わるため）。
+		fastify.get('/v', async (_req, reply) => {
+			reply.header('Cache-Control', 'no-store');
+			return {
+				version: _VERSION_,
+				commit: _GIT_COMMIT_,
+				message: _GIT_MESSAGE_,
+			};
+		});
 
-	// バージョン確認エンドポイント。デプロイされている summaly のコミットハッシュと
-	// コミットメッセージを返す。「いま動いているのは何のバージョン?」を確認する用途。
-	// 機微な情報は含まず、Cache-Control: no-store でキャッシュ無効化（再起動毎に値が変わるため）。
-	fastify.get('/v', async (_req, reply) => {
-		reply.header('Cache-Control', 'no-store');
-		return {
-			version: _VERSION_,
-			commit: _GIT_COMMIT_,
-			message: _GIT_MESSAGE_,
-		};
-	});
+		// **`/embed?url=<URL>` エンドポイント**:
+		// 対応プラグインが `renderEmbed` を実装している URL に対して、JS なし HTML+CSS で
+		// プレイヤー iframe 用のページを返す。Misskey の embed 表示に直接埋め込まれる前提。
+		//
+		// 設計詳細は `docs/plans/phase13.1-syosetu-embed.md` 参照。
+		//
+		// **CSP / セキュリティ**:
+		// - `Content-Security-Policy: default-src 'none'` で script を構造的にブロック
+		// - `style-src 'unsafe-inline'` のみ許容 (`<style>` ブロック 1 つ)
+		// - `img-src https:` で外部画像許可 (icon / thumbnail 表示)
+		// - `frame-ancestors` は config の `frameAncestors` で制御
+		// - `X-Content-Type-Options: nosniff` / `Referrer-Policy: no-referrer`
+		//
+		// **未知クエリは無視する設計** (Misskey の `transformPlayerUrl` が `autoplay=1` /
+		// `auto_play=1` を勝手に追加するため、厳密 query 検証で 400 を返さない)。`url` クエリ以外は読み捨て。
+		fastify.get<{
+			Querystring: { url?: string };
+		}>('/embed', async (req, reply) => {
+			const embedConfig = effectiveEmbedConfig;
+			// `[embed].enabled = false` または embedConfig 未設定 (= library mode 直接呼び出しの誤用) なら 404
+			if (embedConfig == null || !embedConfig.enabled) {
+				reply.code(404);
+				reply.type('text/plain; charset=utf-8');
+				return 'embed disabled';
+			}
 
-	// **`/embed?url=<URL>` エンドポイント**:
-	// 対応プラグインが `renderEmbed` を実装している URL に対して、JS なし HTML+CSS で
-	// プレイヤー iframe 用のページを返す。Misskey の embed 表示に直接埋め込まれる前提。
-	//
-	// 設計詳細は `docs/plans/phase13.1-syosetu-embed.md` 参照。
-	//
-	// **CSP / セキュリティ**:
-	// - `Content-Security-Policy: default-src 'none'` で script を構造的にブロック
-	// - `style-src 'unsafe-inline'` のみ許容 (`<style>` ブロック 1 つ)
-	// - `img-src https:` で外部画像許可 (icon / thumbnail 表示)
-	// - `frame-ancestors` は config の `frameAncestors` で制御
-	// - `X-Content-Type-Options: nosniff` / `Referrer-Policy: no-referrer`
-	//
-	// **未知クエリは無視する設計** (Misskey の `transformPlayerUrl` が `autoplay=1` /
-	// `auto_play=1` を勝手に追加するため、厳密 query 検証で 400 を返さない)。`url` クエリ以外は読み捨て。
-	fastify.get<{
-		Querystring: { url?: string };
-	}>('/embed', async (req, reply) => {
-		const embedConfig = effectiveEmbedConfig;
-		// `[embed].enabled = false` または embedConfig 未設定 (= library mode 直接呼び出しの誤用) なら 404
-		if (embedConfig == null || !embedConfig.enabled) {
-			reply.code(404);
-			reply.type('text/plain; charset=utf-8');
-			return 'embed disabled';
-		}
+			const rawUrl = req.query.url;
+			if (rawUrl == null || rawUrl === '') {
+				reply.code(400);
+				reply.type('text/plain; charset=utf-8');
+				return 'url query required';
+			}
 
-		const rawUrl = req.query.url;
-		if (rawUrl == null || rawUrl === '') {
-			reply.code(400);
-			reply.type('text/plain; charset=utf-8');
-			return 'url query required';
-		}
+			// URL バリデーション: `https:` only (`http:` / `data:` / `javascript:` 等は弾く、SSRF / XSS 防御)
+			let parsedUrl: URL;
+			try {
+				parsedUrl = new URL(rawUrl);
+			} catch {
+				reply.code(400);
+				reply.type('text/plain; charset=utf-8');
+				return 'invalid url';
+			}
+			if (parsedUrl.protocol !== 'https:') {
+				reply.code(400);
+				reply.type('text/plain; charset=utf-8');
+				return 'https only';
+			}
 
-		// URL バリデーション: `https:` only (`http:` / `data:` / `javascript:` 等は弾く、SSRF / XSS 防御)
-		let parsedUrl: URL;
-		try {
-			parsedUrl = new URL(rawUrl);
-		} catch {
-			reply.code(400);
-			reply.type('text/plain; charset=utf-8');
-			return 'invalid url';
-		}
-		if (parsedUrl.protocol !== 'https:') {
-			reply.code(400);
-			reply.type('text/plain; charset=utf-8');
-			return 'https only';
-		}
-
-		// プラグイン dispatch: `test() === true` かつ `renderEmbed != null` の **最初の** プラグインを採用。
-		// `embedConfig.allowedPlugins` は `options.allowedPlugins` と `renderEmbed` 実装から自動導出される
-		// (fail-close: 空配列なら 1 つも対応しない)
-		const plugin = builtinPlugins.find(p =>
-			p.name != null
+			// プラグイン dispatch: `test() === true` かつ `renderEmbed != null` の **最初の** プラグインを採用。
+			// `embedConfig.allowedPlugins` は `options.allowedPlugins` と `renderEmbed` 実装から自動導出される
+			// (fail-close: 空配列なら 1 つも対応しない)
+			const plugin = builtinPlugins.find(p =>
+				p.name != null
 			&& embedConfig.allowedPlugins.includes(p.name)
 			&& p.renderEmbed != null
 			&& p.test(parsedUrl),
-		);
-		if (plugin?.renderEmbed == null) {
-			reply.code(404);
-			reply.type('text/plain; charset=utf-8');
-			return 'no plugin matched';
-		}
+			);
+			if (plugin?.renderEmbed == null) {
+				reply.code(404);
+				reply.type('text/plain; charset=utf-8');
+				return 'no plugin matched';
+			}
 
-		// プラグインの renderEmbed を呼ぶ。エラーは 500 で plain text (HTML を出さない、CSP も同様)。
-		const renderOpts = pickScrapingOptions(options);
-		let result;
-		try {
-			result = await plugin.renderEmbed(parsedUrl, renderOpts);
-		} catch (err) {
-			req.log.error({ err: err instanceof Error ? { name: err.name, message: err.message, stack: err.stack } : { message: String(err) } }, 'embed renderEmbed failed');
-			reply.code(500);
-			reply.type('text/plain; charset=utf-8');
-			return 'render failed';
-		}
+			// プラグインの renderEmbed を呼ぶ。エラーは 500 で plain text (HTML を出さない、CSP も同様)。
+			const renderOpts = pickScrapingOptions(options);
+			let result;
+			try {
+				result = await plugin.renderEmbed(parsedUrl, renderOpts);
+			} catch (err) {
+				req.log.error({ err: err instanceof Error ? { name: err.name, message: err.message, stack: err.stack } : { message: String(err) } }, 'embed renderEmbed failed');
+				reply.code(500);
+				reply.type('text/plain; charset=utf-8');
+				return 'render failed';
+			}
 
-		// defense-in-depth: `<script>` 混入を構造的にブロック
-		if (/<script[\s>/]/i.test(result.body)) {
-			req.log.error('embed: renderEmbed returned body containing <script>, rejecting (defense-in-depth)');
-			reply.code(500);
-			reply.type('text/plain; charset=utf-8');
-			return 'render failed';
-		}
+			// defense-in-depth: `<script>` 混入を構造的にブロック
+			if (/<script[\s>/]/i.test(result.body)) {
+				req.log.error('embed: renderEmbed returned body containing <script>, rejecting (defense-in-depth)');
+				reply.code(500);
+				reply.type('text/plain; charset=utf-8');
+				return 'render failed';
+			}
 
-		// defense-in-depth: body サイズ cap (512 KiB)
-		const EMBED_BODY_MAX_BYTES = 512 * 1024;
-		const bodyBytes = Buffer.byteLength(result.body, 'utf8');
-		if (bodyBytes > EMBED_BODY_MAX_BYTES) {
-			req.log.error({ size: bodyBytes }, 'embed: renderEmbed body too large');
-			reply.code(500);
-			reply.type('text/plain; charset=utf-8');
-			return 'render failed';
-		}
+			// defense-in-depth: body サイズ cap (512 KiB)
+			const EMBED_BODY_MAX_BYTES = 512 * 1024;
+			const bodyBytes = Buffer.byteLength(result.body, 'utf8');
+			if (bodyBytes > EMBED_BODY_MAX_BYTES) {
+				req.log.error({ size: bodyBytes }, 'embed: renderEmbed body too large');
+				reply.code(500);
+				reply.type('text/plain; charset=utf-8');
+				return 'render failed';
+			}
 
-		// CSP / セキュリティヘッダ + Cache-Control を付けて HTML を返す
-		const frameAncestors = embedConfig.frameAncestors.length > 0
-			? embedConfig.frameAncestors.join(' ')
-			: '*'; // 空配列は防衛的に `*` に (config-loader 側でも検証されるが二重防御)
-		const cspParts = [
-			'default-src \'none\'',
-			'img-src https:',
-			'style-src \'unsafe-inline\'',
-			'font-src \'none\'',
-			'base-uri \'none\'',
-			'form-action \'none\'',
-			`frame-ancestors ${frameAncestors}`,
-		];
-		// **外部リソース許可 (frame-src / media-src 等)**: プラグインが `cspDirectives` を宣言した場合のみ追加。
-		// ディレクティブ名は許可リスト、各 origin は origin-only https: に再検証 (CSP ヘッダインジェクション防御)。
-		// dev (dev/server.ts) と共有 util。google-drive が Drive `/preview` を iframe ラップする際に使う。
-		cspParts.push(...buildCspDirectiveParts(result.cspDirectives));
-		reply.header('Content-Security-Policy', cspParts.join('; '));
-		reply.header('X-Content-Type-Options', 'nosniff');
-		reply.header('Referrer-Policy', 'no-referrer');
-		reply.header('Cache-Control', 'public, max-age=600');
-		reply.type('text/html; charset=utf-8');
-		return result.body;
+			// CSP / セキュリティヘッダ + Cache-Control を付けて HTML を返す
+			const frameAncestors = embedConfig.frameAncestors.length > 0
+				? embedConfig.frameAncestors.join(' ')
+				: '*'; // 空配列は防衛的に `*` に (config-loader 側でも検証されるが二重防御)
+			const cspParts = [
+				'default-src \'none\'',
+				'img-src https:',
+				'style-src \'unsafe-inline\'',
+				'font-src \'none\'',
+				'base-uri \'none\'',
+				'form-action \'none\'',
+				`frame-ancestors ${frameAncestors}`,
+			];
+			// **外部リソース許可 (frame-src / media-src 等)**: プラグインが `cspDirectives` を宣言した場合のみ追加。
+			// ディレクティブ名は許可リスト、各 origin は origin-only https: に再検証 (CSP ヘッダインジェクション防御)。
+			// dev (dev/server.ts) と共有 util。google-drive が Drive `/preview` を iframe ラップする際に使う。
+			cspParts.push(...buildCspDirectiveParts(result.cspDirectives));
+			reply.header('Content-Security-Policy', cspParts.join('; '));
+			reply.header('X-Content-Type-Options', 'nosniff');
+			reply.header('Referrer-Policy', 'no-referrer');
+			reply.header('Cache-Control', 'public, max-age=600');
+			reply.type('text/html; charset=utf-8');
+			return result.body;
+		});
+	};
+
+	// SQLite L2 永続キャッシュ（オプトイン）。未設定時は同期登録のまま node:sqlite をロードしない。
+	const sqliteCachePath = options.sqliteCachePath?.trim();
+	if (!sqliteCachePath) {
+		setup(null);
+		done();
+		return;
+	}
+	SqliteSummaryCache.open<CacheEntry>({
+		path: sqliteCachePath,
+		maxEntries: options.sqliteCacheMaxEntries ?? DEFAULT_SQLITE_CACHE_MAX_ENTRIES,
+	}).then((sqliteCache) => {
+		setup(sqliteCache);
+		done();
+	}, (e: unknown) => {
+		done(e instanceof Error ? e : new Error(String(e)));
 	});
-
-	done();
 }
