@@ -50,13 +50,13 @@
 ## 実装ステップ
 
 ### Step 1: ESLint プラグイン本体と `RuleTester` 単体テスト (S〜M)
-- [ ] `scripts/eslint-plugin-comment-hygiene.mjs` に 4 ルールを実装（ESM、追加依存ゼロ）
-- [ ] `test/comment-hygiene-linter.test.ts` を作成し、ESLint 標準の `RuleTester` で各ルールの陽性・陰性・誤爆防止ケース（種別 C の単独 `phase14 Step 4` 許可、`docs/plans/phase...` パス、JSDoc `@param`、連続 `//` グルーピング等）を検証
+- [x] `scripts/eslint-plugin-comment-hygiene.mjs` に 4 ルールを実装（ESM、追加依存ゼロ）
+- [x] `test/comment-hygiene-linter.test.ts` を作成し、ESLint 標準の `RuleTester` で各ルールの陽性・陰性・誤爆防止ケース（種別 C の単独 `phase14 Step 4` 許可、`docs/plans/phase...` パス、JSDoc `@param`、連続 `//` グルーピング等）を検証
 
 ### Step 2: `eslint.config.js` 組み込み（`warn` で実測・チューニング） (S)
-- [ ] `eslint.config.js` にプラグインを登録し、4 ルールを `warn` で有効化（`src/` + `bin/` + `dev/`）
-- [ ] `pnpm eslint` を実行して既存コードの全検出箇所を確認・誤爆パターンをチューニング（結果を phase21.6 の作業リストへ引き継ぐ）
-- [ ] `pnpm typecheck && pnpm build && SKIP_NETWORK_TEST=true pnpm test` 全通過を確認（`warn` のため `pnpm eslint` の exit code は 0 を維持）
+- [x] `eslint.config.js` にプラグインを登録し、4 ルールを `warn` で有効化（`src/` + `bin/` + `dev/`）
+- [x] `pnpm eslint` を実行して既存コードの全検出箇所を確認・誤爆パターンをチューニング（結果を phase21.6 の作業リストへ引き継ぐ）
+- [x] `pnpm typecheck && pnpm build && SKIP_NETWORK_TEST=true pnpm test` 全通過を確認（`warn` のため `pnpm eslint` の exit code は 0 を維持）
 
 #### Step 2 実測結果（2026-12-20、`phase21.6` 作業リスト引き継ぎ）
 
@@ -100,3 +100,12 @@
 ## サイズ見積もり
 
 S〜M（リンタ実装＋`RuleTester`＋`warn` チューニングのみで 1 セッション未満）
+
+## 実装完了状況
+
+2026-12-20 完了（riin-summaly に取り込み。テストは 906 件成功・1 件スキップ、`pnpm eslint` は 0 errors / 36 warnings）。
+
+- phase21.1〜21.4 を取り込んだ後の riin-summaly で測り直しても警告は 36 件で、ルール別・ファイル別の内訳は Step 2 の表と同じだった（新しいコードは警告ゼロ）
+- レビュー r1 で次を直した: 太字の `**phaseX 変更**:` の検出、行末コメントを次のまとまりに結合しない、指摘 ID 正規表現の誤検出（`H-264`）、URL 内の phase 表記の除外、量指定子の上限
+- 記録のみ（Low）: 英語や「にて追加」系の種別 A は検出しない。`/*!` のライセンスヘッダも `max-block-lines` の対象。`scripts/*.mjs` は対象外
+- ノウハウ: `docs/knowhow/comment-hygiene-eslint-plugin.md`
