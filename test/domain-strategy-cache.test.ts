@@ -499,6 +499,18 @@ describe('DomainStrategyCache (永続化)', () => {
 		expect(cache.size).toBe(1);
 		// 永続化先が無いだけで in-memory には残る
 	});
+
+	test('home_relay を学習・永続化・再ロード・host レベル昇格できる', () => {
+		const runtimePath = join(tmpDir, 'home-relay-runtime.jsonl');
+		const cache = new DomainStrategyCache({ runtimePath });
+		cache.recordSuccess('nitori-net.jp/ec/a', 'home_relay');
+		cache.recordSuccess('nitori-net.jp/ec/b', 'home_relay');
+		cache.recordSuccess('nitori-net.jp/ec/c', 'home_relay');
+
+		const reloaded = new DomainStrategyCache({ runtimePath });
+		expect(reloaded.lookup('https://nitori-net.jp/ec/new-item')?.entry.strategy).toBe('home_relay');
+		expect(reloaded.lookup('https://nitori-net.jp/ec/new-item')?.hitKey).toBe('nitori-net.jp');
+	});
 });
 
 describe('getDefaultBootstrapPath (phase14 Step 3)', () => {

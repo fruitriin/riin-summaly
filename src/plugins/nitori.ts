@@ -1,6 +1,7 @@
 import type Summary from '@/summary.js';
 import type { GeneralScrapingOptions } from '@/general.js';
 import { viaCurlCffi } from '@/utils/curl-cffi-fetch.js';
+import { viaHomeRelay } from '@/utils/home-relay.js';
 import { DEFAULT_MAX_RESPONSE_SIZE } from '@/utils/got.js';
 import { StatusError } from '@/utils/status-error.js';
 
@@ -186,28 +187,32 @@ export async function summarize(url: URL, opts?: GeneralScrapingOptions): Promis
 
 	const apiUrl = buildApiUrl(sku);
 
+	const homeRelay = opts?.homeRelay;
 	const curlCffi = opts?.curlCffiFallback;
-	if (curlCffi == null || !curlCffi.enabled) {
-		throw new Error('nitori plugin requires curl_cffi fallback to be enabled (configure [scraping.curl_cffi] with enabled = true)');
-	}
-	// phase18.1: `curlCffiFallback.domains` 撤廃。SSRF 防御は Python 側 `assert_public_ip` で実施。
-	// `nitori-net.jp` の制約は本プラグインの `test()` で host match していることで担保済み。
-
-	const response = await viaCurlCffi(
-		{
-			url: apiUrl,
-			method: 'GET',
-			headers: {
-				accept: 'application/json, */*',
-				'accept-language': opts?.lang ?? 'ja',
-			},
-			typeFilter: /^application\/(?:json|.*\+json)/,
-			contentLengthLimit: opts?.contentLengthLimit ?? DEFAULT_MAX_RESPONSE_SIZE,
-			responseTimeout: opts?.responseTimeout,
-			operationTimeout: opts?.operationTimeout,
+	const reqArgs = {
+		url: apiUrl,
+		method: 'GET' as const,
+		headers: {
+			accept: 'application/json, */*',
+			'accept-language': opts?.lang ?? 'ja',
 		},
-		curlCffi,
-	);
+		typeFilter: /^application\/(?:json|.*\+json)/,
+		contentLengthLimit: opts?.contentLengthLimit ?? DEFAULT_MAX_RESPONSE_SIZE,
+		responseTimeout: opts?.responseTimeout,
+		operationTimeout: opts?.operationTimeout,
+	};
+
+	let response;
+	if (homeRelay != null && homeRelay.enabled && homeRelay.secret !== '') {
+		response = await viaHomeRelay(reqArgs, homeRelay);
+	} else if (curlCffi != null && curlCffi.enabled) {
+		response = await viaCurlCffi(reqArgs, curlCffi);
+	} else {
+		throw new Error(
+			'nitori plugin requires curl_cffi fallback or home_relay to be enabled '
+			+ '(configure [scraping.home_relay] or [scraping.curl_cffi] with enabled = true)',
+		);
+	}
 
 	let body: unknown;
 	try {

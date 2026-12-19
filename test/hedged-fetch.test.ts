@@ -355,6 +355,77 @@ describe('hedgedRace', () => {
 	});
 
 	test('ALL_STRATEGIES export が DomainStrategy 全部を網羅', () => {
-		expect(ALL_STRATEGIES).toEqual(['default', 'fallback_ua', 'proxy', 'curl_cffi']);
+		expect(ALL_STRATEGIES).toEqual(['default', 'fallback_ua', 'proxy', 'curl_cffi', 'home_relay']);
+	});
+
+	test('fallbackChallengers は Stage 1 成功・final error 時は発火せず、Stage 1 全滅時のみ発火する', async () => {
+		const startedWin: DomainStrategy[] = [];
+		const winPromise = hedgedRace(
+			{
+				champion: 'default',
+				challengers: ['proxy'],
+				fallbackChallengers: ['home_relay'],
+				thresholdMs: 0,
+			},
+			async (strategy) => {
+				startedWin.push(strategy);
+				if (strategy === 'proxy') return 'data:proxy-ok';
+				throw new Error(`${strategy} failed`);
+			},
+			isValid,
+		);
+		const winResult = await winPromise;
+		expect(winResult.winnerStrategy).toBe('proxy');
+		expect(startedWin).not.toContain('home_relay');
+
+		const startedFinal: DomainStrategy[] = [];
+		await expect(hedgedRace(
+			{
+				champion: 'default',
+				challengers: ['proxy'],
+				fallbackChallengers: ['home_relay'],
+				thresholdMs: 5000,
+				isFinalError: () => true,
+			},
+			async (strategy) => {
+				startedFinal.push(strategy);
+				throw new Error('404 Not Found');
+			},
+			isValid,
+		)).rejects.toThrow(/404/);
+		expect(startedFinal).toEqual(['default']);
+
+		const startedFallback: DomainStrategy[] = [];
+		const fbResult = await hedgedRace(
+			{
+				champion: 'default',
+				challengers: ['proxy'],
+				fallbackChallengers: ['home_relay'],
+				thresholdMs: 0,
+			},
+			async (strategy) => {
+				startedFallback.push(strategy);
+				if (strategy === 'home_relay') return 'data:home-ok';
+				throw new Error(`${strategy} blocked`);
+			},
+			isValid,
+		);
+		expect(fbResult.winnerStrategy).toBe('home_relay');
+		expect(fbResult.hedgeFired).toBe(true);
+		expect(fbResult.outcomes.home_relay).toBe('valid');
+		expect(startedFallback).toContain('home_relay');
+
+		await expect(hedgedRace(
+			{
+				champion: 'default',
+				challengers: ['proxy'],
+				fallbackChallengers: ['home_relay'],
+				thresholdMs: 0,
+			},
+			async (strategy) => {
+				throw new Error(`${strategy} failed`);
+			},
+			isValid,
+		)).rejects.toThrow(/home_relay: home_relay failed/);
 	});
 });

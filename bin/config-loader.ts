@@ -17,6 +17,12 @@ import {
 	DEFAULT_CURL_CFFI_TIMEOUT_MS,
 	resolveCurlCffiDaemonSecret,
 } from '../src/utils/curl-cffi-fetch.js';
+import {
+	DEFAULT_HOME_RELAY_IMPERSONATE,
+	DEFAULT_HOME_RELAY_TIMEOUT_MS,
+	isAllowedHomeRelayUrl,
+	resolveHomeRelaySecret,
+} from '../src/utils/home-relay.js';
 import { FACEBOOK_BOT_UA } from '../src/utils/user-agents.js';
 
 export interface ServerOptions {
@@ -130,12 +136,15 @@ const DEFAULT_PARSE_FAILURE_LOG_BLOCKED_JSONL_PATH = './data/parse-failures-bloc
 const TOP_LEVEL_KEYS = ['server', 'summaly', 'scraping', 'plugins', 'diagnostics', 'embed'] as const;
 const SERVER_KEYS = ['host', 'port'] as const;
 const EMBED_KEYS = ['enabled', 'publicUrl', 'frameAncestors'] as const;
-const SCRAPING_KEYS = ['fallback', 'proxy', 'curl_cffi', 'strategy_cache'] as const;
+const SCRAPING_KEYS = ['fallback', 'proxy', 'curl_cffi', 'home_relay', 'strategy_cache'] as const;
 const SCRAPING_FALLBACK_KEYS = ['enabled', 'userAgent', 'hedgedThresholdMs', 'hedgeSuppressTtlMs'] as const;
 const SCRAPING_PROXY_KEYS = ['enabled', 'url', 'secret', 'timeoutMs', 'startupCheck'] as const;
 const SCRAPING_CURL_CFFI_KEYS = [
 	'enabled', 'projectDir', 'uvPath', 'impersonate', 'timeoutMs',
 	'daemonUrl', 'socketPath', 'daemonSecret',
+] as const;
+const SCRAPING_HOME_RELAY_KEYS = [
+	'enabled', 'url', 'secret', 'timeoutMs', 'impersonate', 'onlyOnFallback',
 ] as const;
 const SCRAPING_STRATEGY_CACHE_KEYS = [
 	'enabled', 'bootstrapPath', 'runtimePath', 'maxEntries', 'consecutiveFailureThreshold', 'compactionThreshold',
@@ -280,6 +289,7 @@ function parseScrapingSection(rawScraping: Toml, out: SummalyOptions): void {
 	parseScrapingFallbackSection(t.fallback, out);
 	parseProxySection(t.proxy, out);
 	parseCurlCffiSection(t['curl_cffi'], out);
+	parseHomeRelaySection(t['home_relay'], out);
 	parseStrategyCacheSection(t['strategy_cache'], out);
 }
 
@@ -430,6 +440,62 @@ function parseCurlCffiSection(rawCurlCffi: Toml, out: SummalyOptions): void {
 		...(daemonUrl !== undefined ? { daemonUrl } : {}),
 		...(socketPath !== undefined ? { socketPath } : {}),
 		...(daemonSecret !== undefined ? { daemonSecret } : {}),
+	};
+}
+
+/**
+ * `[scraping.home_relay]` セクションを処理し、`SummalyOptions.homeRelay` にマップする。
+ * URL は暗号化経路 (`https:` または Tailscale `http:`) のみ許可し、secret 未設定なら起動失敗する。
+ */
+function parseHomeRelaySection(rawHomeRelay: Toml, out: SummalyOptions): void {
+	if (rawHomeRelay === undefined) return;
+	const t = expectTable(rawHomeRelay, 'scraping.home_relay');
+	expectKnownKeys(t, SCRAPING_HOME_RELAY_KEYS, 'scraping.home_relay');
+
+	const enabled = readBoolean(t, 'enabled', 'scraping.home_relay.enabled') ?? false;
+	if (!enabled) return;
+
+	const url = readNonEmptyString(t, 'url', 'scraping.home_relay.url');
+	if (url === undefined) {
+		throw new RangeError('config: `scraping.home_relay.url` is required when scraping.home_relay.enabled = true');
+	}
+	if (/<[^>]+>/.test(url)) {
+		let parsedPlaceholder: URL;
+		try {
+			parsedPlaceholder = new URL(url.replace(/<[^>]+>/g, 'placeholder'));
+		} catch {
+			throw new RangeError('config: `scraping.home_relay.url` must be a valid URL');
+		}
+		if (parsedPlaceholder.protocol !== 'https:' && parsedPlaceholder.protocol !== 'http:') {
+			throw new RangeError('config: `scraping.home_relay.url` must use https: or Tailscale http:');
+		}
+	} else {
+		const check = isAllowedHomeRelayUrl(url);
+		if (!check.ok) {
+			throw new RangeError(`config: \`scraping.home_relay.url\` ${check.reason}`);
+		}
+	}
+
+	const configSecret = readString(t, 'secret', 'scraping.home_relay.secret');
+	const secret = resolveHomeRelaySecret(configSecret);
+	if (secret === '') {
+		throw new RangeError(
+			'config: scraping.home_relay.enabled = true ですが secret が未設定です。'
+			+ ' 環境変数 SUMMALY_HOME_RELAY_SECRET または `[scraping.home_relay].secret` のいずれかを設定してください',
+		);
+	}
+
+	const timeoutMs = readPositiveInteger(t, 'timeoutMs', 'scraping.home_relay.timeoutMs') ?? DEFAULT_HOME_RELAY_TIMEOUT_MS;
+	const impersonate = readNonEmptyString(t, 'impersonate', 'scraping.home_relay.impersonate') ?? DEFAULT_HOME_RELAY_IMPERSONATE;
+	const onlyOnFallback = readBoolean(t, 'onlyOnFallback', 'scraping.home_relay.onlyOnFallback') ?? true;
+
+	out.homeRelay = {
+		enabled: true,
+		url,
+		secret,
+		timeoutMs,
+		impersonate,
+		onlyOnFallback,
 	};
 }
 

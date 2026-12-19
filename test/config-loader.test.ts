@@ -509,6 +509,84 @@ describe('parseTomlConfigString — [scraping.curl_cffi] (phase12.5, phase16.3 �
 	});
 });
 
+describe('parseTomlConfigString — [scraping.home_relay]', () => {
+	test('enabled = false なら placeholder 値でも homeRelay は undefined', () => {
+		const cfg = parseTomlConfigString(`
+			[scraping.home_relay]
+			enabled = false
+			url = "https://home-relay.<your-domain>.com"
+			secret = "..."
+		`);
+		expect(cfg.summaly.homeRelay).toBeUndefined();
+	});
+
+	test('https: と Tailscale http: を許可し、既定 onlyOnFallback = true と env 優先を適用する', () => {
+		const prev = process.env.SUMMALY_HOME_RELAY_SECRET;
+		process.env.SUMMALY_HOME_RELAY_SECRET = 'env-home-secret';
+		try {
+			for (const okUrl of [
+				'https://home-relay.example.com',
+				'http://100.64.1.2:8788',
+				'http://mac.tail123.ts.net:8788',
+			]) {
+				const cfg = parseTomlConfigString(`
+					[scraping.home_relay]
+					enabled = true
+					url = "${okUrl}"
+					secret = "toml-secret"
+				`);
+				expect(cfg.summaly.homeRelay).toMatchObject({
+					enabled: true,
+					url: okUrl,
+					secret: 'env-home-secret',
+					onlyOnFallback: true,
+					impersonate: 'chrome',
+				});
+			}
+
+			const cfgExplicit = parseTomlConfigString(`
+				[scraping.home_relay]
+				enabled = true
+				url = "https://home-relay.example.com"
+				onlyOnFallback = false
+				impersonate = "firefox135"
+				timeoutMs = 15000
+			`);
+			expect(cfgExplicit.summaly.homeRelay).toMatchObject({
+				onlyOnFallback: false,
+				impersonate: 'firefox135',
+				timeoutMs: 15000,
+			});
+		} finally {
+			if (prev === undefined) delete process.env.SUMMALY_HOME_RELAY_SECRET;
+			else process.env.SUMMALY_HOME_RELAY_SECRET = prev;
+		}
+	});
+
+	test('非 Tailscale http: と secret 未設定は RangeError で起動拒否する', () => {
+		for (const badUrl of ['http://192.168.1.5:8788', 'http://127.0.0.1:8788', 'http://example.com:8788']) {
+			expect(() => parseTomlConfigString(`
+				[scraping.home_relay]
+				enabled = true
+				url = "${badUrl}"
+				secret = "s"
+			`)).toThrow(/https: or Tailscale http:/);
+		}
+
+		const prev = process.env.SUMMALY_HOME_RELAY_SECRET;
+		delete process.env.SUMMALY_HOME_RELAY_SECRET;
+		try {
+			expect(() => parseTomlConfigString(`
+				[scraping.home_relay]
+				enabled = true
+				url = "https://home-relay.example.com"
+			`)).toThrow(/SUMMALY_HOME_RELAY_SECRET/);
+		} finally {
+			if (prev !== undefined) process.env.SUMMALY_HOME_RELAY_SECRET = prev;
+		}
+	});
+});
+
 // phase18.1: 経路依存 fail-fast (bootstrap × enabled 不整合で起動失敗) は撤廃。
 // hedge race ですべての URL に対して全 strategy 並列発火するため、bootstrap entry なしでも
 // 起動失敗にしない (host allowlist 不要化)。該当 describe は削除。

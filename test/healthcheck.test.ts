@@ -521,3 +521,61 @@ describe('runConfigHealthchecks / checkCurlCffiDaemonHealth — curl_cffi daemon
 		await expect(checkCurlCffiDaemonHealth(cfg)).rejects.toThrow(/ヘルスチェック/);
 	});
 });
+
+describe('runConfigHealthchecks — home_relay', () => {
+	test('enabled = false なら placeholder でも通過する', () => {
+		const cfg = emptyConfig();
+		cfg.summaly.homeRelay = {
+			enabled: false,
+			url: 'https://home-relay.<your-domain>.com',
+			secret: '...',
+			timeoutMs: 30000,
+			impersonate: 'chrome',
+		};
+		expect(() => runConfigHealthchecks(cfg)).not.toThrow();
+	});
+
+	test('enabled = true で placeholder URL / secret は起動失敗', () => {
+		const cfgUrl = emptyConfig();
+		cfgUrl.summaly.homeRelay = {
+			enabled: true,
+			url: 'https://home-relay.<your-domain>.com',
+			secret: 'real-secret',
+			timeoutMs: 30000,
+			impersonate: 'chrome',
+		};
+		expect(() => runConfigHealthchecks(cfgUrl)).toThrow(/home_relay\.url が placeholder/);
+
+		const cfgSecretDots = emptyConfig();
+		cfgSecretDots.summaly.homeRelay = {
+			enabled: true,
+			url: 'https://home-relay.example.com',
+			secret: '...',
+			timeoutMs: 30000,
+			impersonate: 'chrome',
+		};
+		expect(() => runConfigHealthchecks(cfgSecretDots)).toThrow(/home_relay\.secret が placeholder/);
+
+		const cfgSecretAngle = emptyConfig();
+		cfgSecretAngle.summaly.homeRelay = {
+			enabled: true,
+			url: 'https://home-relay.example.com',
+			secret: '<your-secret>',
+			timeoutMs: 30000,
+			impersonate: 'chrome',
+		};
+		expect(() => runConfigHealthchecks(cfgSecretAngle)).toThrow(/home_relay\.secret が placeholder/);
+	});
+
+	test('実値設定なら通過', () => {
+		const cfg = emptyConfig();
+		cfg.summaly.homeRelay = {
+			enabled: true,
+			url: 'https://home-relay.example.com',
+			secret: 'real-secret',
+			timeoutMs: 30000,
+			impersonate: 'chrome',
+		};
+		expect(() => runConfigHealthchecks(cfg)).not.toThrow();
+	});
+});

@@ -32,8 +32,28 @@ const PLACEHOLDER_PATTERN = /<[^>]+>/;
 export function runConfigHealthchecks(config: ParsedConfig): void {
 	checkProxy(config);
 	checkCurlCffi(config);
+	checkHomeRelay(config);
 	checkEmbed(config);
 	checkSqliteCache(config);
+}
+
+function checkHomeRelay(config: ParsedConfig): void {
+	const cfg = config.summaly.homeRelay;
+	if (cfg === undefined || !cfg.enabled) return;
+
+	if (PLACEHOLDER_PATTERN.test(cfg.url)) {
+		throw new Error(
+			`config: scraping.home_relay.url が placeholder のままです: ${cfg.url}\n`
+			+ `  対処: docs/SETUP.md に従って自宅リレーを構築し、https: または Tailscale 範囲 (100.64.0.0/10 / *.ts.net) の `
+			+ `URL を [scraping.home_relay].url に設定してください`,
+		);
+	}
+	if (cfg.secret === '' || cfg.secret === '...' || PLACEHOLDER_PATTERN.test(cfg.secret)) {
+		throw new Error(
+			`config: scraping.home_relay.secret が placeholder のままです\n`
+			+ `  対処: env SUMMALY_HOME_RELAY_SECRET に自宅側 fetch-daemon のシークレットと同じ値を設定してください`,
+		);
+	}
 }
 
 function checkSqliteCache(config: ParsedConfig): void {
