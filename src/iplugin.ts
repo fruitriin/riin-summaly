@@ -31,7 +31,7 @@ export interface SummalyPlugin {
 	 *
 	 * 実装すると summaly Fastify モードが `GET /embed?url=<URL>` にマッチした URL に対して、
 	 * 本関数の HTML をレスポンスとして返すようになる。プラグインが `test(url) === true`
-	 * かつ `renderEmbed` を実装し、かつ `[embed].allowedPlugins` に含まれている場合のみ有効。
+	 * かつ `renderEmbed` を実装し、かつ `embedConfig.allowedPlugins` (`[plugins].allowed` から自動導出) に含まれている場合のみ有効。
 	 *
 	 * **XSS / CSP 設計の契約**:
 	 * - 戻り値の `body` は **完全な HTML5 ドキュメント** (`<!DOCTYPE html>...</html>`)

@@ -6,6 +6,7 @@ import { cleanupTitle } from '@/utils/cleanup-title.js';
 
 import { get, head, scpaping } from '@/utils/got.js';
 import { PDF_ICON_DATA_URL } from '@/utils/pdf-icon.js';
+import { PLAYER_ALLOW_OEMBED } from '@/utils/player-allow.js';
 
 /**
  * HTML 属性値由来の URL を安全に絶対 URL へ解決する。
@@ -20,28 +21,37 @@ function tryResolveUrl(href: string, base?: string): string | null {
 	}
 }
 
+const OEMBED_IGNORED_PERMISSIONS: ReadonlySet<string> = new Set([
+	'gyroscope',
+	'accelerometer',
+]);
+const OEMBED_SAFE_PERMISSIONS: ReadonlySet<string> = new Set(PLAYER_ALLOW_OEMBED);
+
 /**
  * Contains only the html snippet for a sanitized iframe as the thumbnail is
  * mostly covered in OpenGraph instead.
  *
  * Width should always be 100%.
  */
-async function getOEmbedPlayer($: cheerio.CheerioAPI, pageUrl: string): Promise<Player | null> {
-	const href = $('link[type="application/json+oembed"]').attr('href');
-	if (!href) {
+async function getOEmbedPlayer(
+	oEmbedHref: string | undefined,
+	pageUrl: string,
+	opts?: Pick<GeneralScrapingOptions, 'userAgent' | 'pinnedUserAgent' | 'responseTimeout' | 'operationTimeout'>,
+): Promise<Player | null> {
+	if (!oEmbedHref) {
 		return null;
 	}
 
 	const oEmbedUrl = (() => {
 		try {
-			return new URL(href, pageUrl);
+			return new URL(oEmbedHref, pageUrl);
 		} catch { return null; }
 	})();
 	if (!oEmbedUrl) {
 		return null;
 	}
 
-	const oEmbed = await get(oEmbedUrl.href).catch(() => null);
+	const oEmbed = await get(oEmbedUrl.href, opts).catch(() => null);
 	if (!oEmbed) {
 		return null;
 	}
@@ -110,29 +120,14 @@ async function getOEmbedPlayer($: cheerio.CheerioAPI, pageUrl: string): Promise<
 		return null;
 	}
 
-	// TODO: This implementation only allows basic syntax of `allow`.
-	// Might need to implement better later.
-	const safeList = [
-		'autoplay',
-		'clipboard-write',
-		'fullscreen',
-		'encrypted-media',
-		'picture-in-picture',
-		'web-share',
-	];
-	// YouTube has these but they are almost never used.
-	const ignoredList = [
-		'gyroscope',
-		'accelerometer',
-	];
 	const allowedPermissions =
 		(iframe.attr('allow') ?? '').split(/\s*;\s*/g)
 			.filter(s => s)
-			.filter(s => !ignoredList.includes(s));
+			.filter(s => !OEMBED_IGNORED_PERMISSIONS.has(s));
 	if (iframe.attr('allowfullscreen') === '') {
 		allowedPermissions.push('fullscreen');
 	}
-	if (allowedPermissions.some(allow => !safeList.includes(allow))) {
+	if (allowedPermissions.some(allow => !OEMBED_SAFE_PERMISSIONS.has(allow))) {
 		// This iframe is probably too powerful to be embedded
 		return null;
 	}
@@ -208,32 +203,26 @@ export type GeneralScrapingOptions = {
 	enablePdf?: boolean;
 
 	/**
-	 * Bot block 検出時のフォールバック UA。指定すると、`fallbackRetryCategories` に含まれる
-	 * カテゴリのエラーが発生したとき、UA をこの値に差し替えて 1 回だけ再試行する。
-	 * `undefined` または空文字列ならリトライ無効（既存挙動）。詳細は SummalyOptions.fallbackUserAgent。
+	 * `fallback_ua` 経路で送信するフォールバック UA。
+	 * `undefined` または空文字列なら `fallback_ua` 経路は無効。詳細は SummalyOptions.fallbackUserAgent。
 	 */
 	fallbackUserAgent?: string;
 
 	/**
-	 * フォールバック UA リトライを発火するエラーカテゴリ。デフォルト: `['bot_blocked', 'connection_dropped']`。
+	 * @deprecated hedged race (phase18) 移行後は未使用（後方互換のため型のみ残置）。
 	 */
 	fallbackRetryCategories?: import('@/utils/parse-failure-log.js').SummalyErrorCategory[];
 
 	/**
-	 * Outbound proxy フォールバック設定。`getResponseWithFallback` で救えなかった
-	 * IP レピュテーション層の遮断（amazon.co.jp 等）を Cloudflare Workers 経由でリトライする。
-	 * `undefined` または `enabled === false` ならリトライ無効（既存挙動互換）。
+	 * Outbound proxy 経路 (`proxy`) の設定。Cloudflare Workers 経由で IP レピュテーション遮断を迂回する。
+	 * `undefined` または `enabled === false` なら無効。
 	 */
 	proxyFallback?: import('@/utils/proxy-fallback.js').ProxyFallbackConfig;
 
 	/**
-	 * curl_cffi (libcurl-impersonate) フォールバック設定。`getResponseWithProxyFallback`
-	 * でも救えなかった TLS layer bot block (yodobashi 級の HTTP/2 INTERNAL_ERROR / 即時切断) を
-	 * Python CLI (`tools/curl-cffi-fetcher/`) を spawn して Chrome TLS フィンガープリント偽装で
-	 * リトライする。`undefined` または `enabled === false` ならリトライ無効（既存挙動互換）。
-	 *
-	 * production server には `uv` を別途インストールし、
-	 * `cd tools/curl-cffi-fetcher && uv sync` で依存解決しておく必要がある。
+	 * curl_cffi (libcurl-impersonate) 経路 (`curl_cffi`) の設定。
+	 * Python CLI (`tools/curl-cffi-fetcher/`) を spawn して Chrome TLS フィンガープリントを偽装する。
+	 * `undefined` または `enabled === false` なら無効。
 	 */
 	curlCffiFallback?: import('@/utils/curl-cffi-fetch.js').CurlCffiFallbackConfig;
 
@@ -297,7 +286,7 @@ export async function general(_url: URL | string, opts?: GeneralScrapingOptions)
 		return buildPdfSummary(url, res.pdf);
 	}
 
-	return await parseGeneral(url, res);
+	return await parseGeneral(url, res, opts);
 }
 
 /**
@@ -332,27 +321,58 @@ function headerEqualValueContains(search: string, headerValue: string | string[]
 	return headerValue.toLowerCase() === search.toLowerCase();
 }
 
-export async function parseGeneral(_url: URL | string, res: Awaited<ReturnType<typeof scpaping>>): Promise<Summary | null> {
+export async function parseGeneral(
+	_url: URL | string,
+	res: Awaited<ReturnType<typeof scpaping>>,
+	opts?: GeneralScrapingOptions,
+): Promise<Summary | null> {
 	const url = typeof _url === 'string' ? new URL(_url) : _url;
 	const $ = res.$;
+
+	// <meta> と <link> を 1 パスで収集し、約 30 回の重複 DOM 走査を削減する。
+	// cheerio の `$('meta[key="val"]').attr('content')` と同一セマンティクス（最初に現れた要素の属性値）を保つ。
+	const metaByProperty = new Map<string, string | undefined>();
+	const metaByName = new Map<string, string | undefined>();
+	$('meta').each((_, el) => {
+		const attribs = el.attribs;
+		const prop = attribs.property;
+		if (prop && !metaByProperty.has(prop)) {
+			metaByProperty.set(prop, attribs.content);
+		}
+		const name = attribs.name;
+		if (name && !metaByName.has(name)) {
+			metaByName.set(name, attribs.content);
+		}
+	});
+
+	const linkByRel = new Map<string, string | undefined>();
+	let activityPubHref: string | undefined;
+	let oEmbedHref: string | undefined;
+	$('link').each((_, el) => {
+		const attribs = el.attribs;
+		// HTML の `rel` / `type` 属性は css-select 準拠で大小文字を区別せずに一致させる
+		const rel = attribs.rel ? attribs.rel.toLowerCase() : undefined;
+		const type = attribs.type ? attribs.type.toLowerCase() : undefined;
+		if (rel && !linkByRel.has(rel)) {
+			linkByRel.set(rel, attribs.href);
+		}
+		if (activityPubHref === undefined && rel === 'alternate' && type === 'application/activity+json') {
+			activityPubHref = attribs.href;
+		}
+		if (oEmbedHref === undefined && type === 'application/json+oembed') {
+			oEmbedHref = attribs.href;
+		}
+	});
+
 	const twitterCard =
-		$('meta[name="twitter:card"]').attr('content') ||
-		$('meta[property="twitter:card"]').attr('content');
+		metaByName.get('twitter:card') ||
+		metaByProperty.get('twitter:card');
 
-	// According to docs, name attribute of meta tag is used for twitter card but for compatibility,
-	// this library will also look for property attribute.
-	// See https://developer.twitter.com/en/docs/twitter-for-websites/cards/overview/summary
-	// Property attribute is used for open graph.
-	// See https://ogp.me/
-
-	// `head > title` で head の正規タイトル要素だけに限定する。`$('title')` だと SVG icon の
-	// アクセシビリティ用 `<title>` (e.g. `<svg><title>Caret Down</title></svg>`) もマッチして
-	// 連結されるため、Amazon Prime Video のように SVG icon が大量に埋まるサイトで title 末尾に
-	// "Caret DownChannelsCaret RightChannelsSearch..." が貼り付く。
+	// `head > title` で head の正規タイトル要素だけに限定する（SVG 内 `<title>` の混入を防止）。
 	let title: string | null | undefined =
-		$('meta[property="og:title"]').attr('content') ||
-		$('meta[name="twitter:title"]').attr('content') ||
-		$('meta[property="twitter:title"]').attr('content') ||
+		metaByProperty.get('og:title') ||
+		metaByName.get('twitter:title') ||
+		metaByProperty.get('twitter:title') ||
 		$('head > title').first().text();
 
 	// eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
@@ -363,39 +383,39 @@ export async function parseGeneral(_url: URL | string, res: Awaited<ReturnType<t
 	title = clip(decodeHtml(title), 100);
 
 	let image: string | null | undefined =
-		$('meta[property="og:image"]').attr('content') ||
-		$('meta[name="twitter:image"]').attr('content') ||
-		$('meta[property="twitter:image"]').attr('content') ||
-		$('link[rel="image_src"]').attr('href') ||
-		$('link[rel="apple-touch-icon"]').attr('href') ||
-		$('link[rel="apple-touch-icon image_src"]').attr('href');
+		metaByProperty.get('og:image') ||
+		metaByName.get('twitter:image') ||
+		metaByProperty.get('twitter:image') ||
+		linkByRel.get('image_src') ||
+		linkByRel.get('apple-touch-icon') ||
+		linkByRel.get('apple-touch-icon image_src');
 
 	image = image ? tryResolveUrl(image, url.href) : null;
 
 	const playerUrl =
-		(twitterCard !== 'summary_large_image' && $('meta[name="twitter:player"]').attr('content')) ||
-		(twitterCard !== 'summary_large_image' && $('meta[property="twitter:player"]').attr('content')) ||
-		$('meta[property="og:video"]').attr('content') ||
-		$('meta[property="og:video:secure_url"]').attr('content') ||
-		$('meta[property="og:video:url"]').attr('content');
+		(twitterCard !== 'summary_large_image' && metaByName.get('twitter:player')) ||
+		(twitterCard !== 'summary_large_image' && metaByProperty.get('twitter:player')) ||
+		metaByProperty.get('og:video') ||
+		metaByProperty.get('og:video:secure_url') ||
+		metaByProperty.get('og:video:url');
 
 	const playerWidth = parseInt(
-		$('meta[name="twitter:player:width"]').attr('content') ||
-		$('meta[property="twitter:player:width"]').attr('content') ||
-		$('meta[property="og:video:width"]').attr('content') ||
-		'');
+		metaByName.get('twitter:player:width') ||
+		metaByProperty.get('twitter:player:width') ||
+		metaByProperty.get('og:video:width') ||
+		'', 10);
 
 	const playerHeight = parseInt(
-		$('meta[name="twitter:player:height"]').attr('content') ||
-		$('meta[property="twitter:player:height"]').attr('content') ||
-		$('meta[property="og:video:height"]').attr('content') ||
-		'');
+		metaByName.get('twitter:player:height') ||
+		metaByProperty.get('twitter:player:height') ||
+		metaByProperty.get('og:video:height') ||
+		'', 10);
 
 	let description: string | null | undefined =
-		$('meta[property="og:description"]').attr('content') ||
-		$('meta[name="twitter:description"]').attr('content') ||
-		$('meta[property="twitter:description"]').attr('content') ||
-		$('meta[name="description"]').attr('content');
+		metaByProperty.get('og:description') ||
+		metaByName.get('twitter:description') ||
+		metaByProperty.get('twitter:description') ||
+		metaByName.get('description');
 
 	description = description
 		? clip(decodeHtml(description), 300)
@@ -406,29 +426,38 @@ export async function parseGeneral(_url: URL | string, res: Awaited<ReturnType<t
 	}
 
 	const siteName = decodeHtml(
-		$('meta[property="og:site_name"]').attr('content') ||
-		$('meta[name="application-name"]').attr('content') ||
+		metaByProperty.get('og:site_name') ||
+		metaByName.get('application-name') ||
 		url.host,
 	);
 
 	const favicon =
-		$('link[rel="shortcut icon"]').attr('href') ||
-		$('link[rel="icon"]').attr('href') ||
+		linkByRel.get('shortcut icon') ||
+		linkByRel.get('icon') ||
 		'/favicon.ico';
 
-	const activityPub =
-		$('link[rel="alternate"][type="application/activity+json"]').attr('href') || null;
+	const activityPub = activityPubHref || null;
 
 	const fediverseCreator: string | null =
-		$('meta[name=\'fediverse:creator\']').attr('content') || null;
+		metaByName.get('fediverse:creator') || null;
 
 	// https://developer.mixi.co.jp/connect/mixi_plugin/mixi_check/spec_mixi_check/#toc-18-
+	const ratingMeta = metaByName.get('rating');
 	const sensitive =
-		$('meta[property=\'mixi:content-rating\']').attr('content') === '1' ||
+		metaByProperty.get('mixi:content-rating') === '1' ||
 		headerEqualValueContains('adult', res.response.headers.rating) ||
 		headerEqualValueContains('RTA-5042-1996-1400-1577-RTA', res.response.headers.rating) ||
-		$('meta[name=\'rating\']').attr('content') === 'adult' ||
-		$('meta[name=\'rating\']').attr('content')?.toUpperCase() === 'RTA-5042-1996-1400-1577-RTA';
+		ratingMeta === 'adult' ||
+		ratingMeta?.toUpperCase() === 'RTA-5042-1996-1400-1577-RTA';
+
+	const auxReqOpts = opts != null
+		? {
+			userAgent: opts.userAgent,
+			pinnedUserAgent: opts.pinnedUserAgent,
+			responseTimeout: opts.responseTimeout,
+			operationTimeout: opts.operationTimeout,
+		}
+		: undefined;
 
 	const getIcon = async (): Promise<{ href: string; contentType: string | undefined } | null> => {
 		const target = tryResolveUrl(favicon, url.href);
@@ -436,7 +465,7 @@ export async function parseGeneral(_url: URL | string, res: Awaited<ReturnType<t
 			return null;
 		}
 		try {
-			const res = await head(target);
+			const res = await head(target, auxReqOpts);
 			const ct = res.headers['content-type'];
 			return {
 				href: target,
@@ -449,7 +478,7 @@ export async function parseGeneral(_url: URL | string, res: Awaited<ReturnType<t
 
 	const [icon, oEmbed] = await Promise.all([
 		getIcon(),
-		getOEmbedPlayer($, url.href),
+		getOEmbedPlayer(oEmbedHref, url.href, auxReqOpts),
 	]);
 
 	// Clean up the title

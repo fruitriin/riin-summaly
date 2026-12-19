@@ -9,7 +9,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { SummalyResult as _SummalyResult } from '@/summary.js';
 import { SummalyPlugin as _SummalyPlugin } from '@/iplugin.js';
 import { general, type GeneralScrapingOptions } from '@/general.js';
-import { DEFAULT_BOT_UA, DEFAULT_OPERATION_TIMEOUT, DEFAULT_RESPONSE_TIMEOUT, agent, setAgent } from '@/utils/got.js';
+import { DEFAULT_BOT_UA, DEFAULT_OPERATION_TIMEOUT, DEFAULT_RESPONSE_TIMEOUT, assertPublicIpResponse, getEffectiveAgent, setAgent } from '@/utils/got.js';
 import { plugins as builtinPlugins } from '@/plugins/index.js';
 import { KNOWN_SHORT_HOSTS } from '@/utils/short-urls.js';
 import { sanitizeUrl } from '@/utils/sanitize-url.js';
@@ -213,46 +213,37 @@ export type SummalyOptions = {
 	enablePdf?: boolean;
 
 	/**
-	 * Bot block 検出時のフォールバック UA。
+	 * `fallback_ua` 経路で送信するフォールバック UA。
 	 *
-	 * `summaly()` の内部リクエストが `fallbackRetryCategories` に含まれるエラーカテゴリで失敗したとき、
-	 * UA をこの値に差し替えて 1 回だけ再試行する。`undefined` または空文字列ならリトライ無効
-	 * （既存挙動互換）。
-	 *
-	 * 想定: `SummalyBot` 文字列を WAF が弾くサイトに対し、`facebookexternalhit/1.1` のような
-	 * share-link 用の正規 bot UA で救援する用途。Fastify モードでは `config.toml` の
-	 * `[scraping.fallback]` から自動注入される。
+	 * hedged race 時に `SummalyBot` 文字列を弾く WAF 等に対して `fallback_ua` 経路の UA として使われる。
+	 * `undefined` または空文字列なら `fallback_ua` 経路は無効（プラグインが `pinnedUserAgent` を指定している
+	 * 場合も `fallback_ua` は発火しない）。Fastify モードでは `[scraping.fallback]` から自動注入される。
 	 */
 	fallbackUserAgent?: string;
 
 	/**
-	 * `fallbackUserAgent` が発火するエラーカテゴリ。
-	 * デフォルト: `['bot_blocked', 'connection_dropped']`。
+	 * @deprecated hedged race (phase18) 移行後は未使用（後方互換のため型のみ残置）。
 	 */
 	fallbackRetryCategories?: SummalyErrorCategory[];
 
 	/**
-	 * Outbound proxy フォールバック設定。
+	 * Outbound proxy 経路 (`proxy`) の設定。
 	 *
-	 * UA fallback でも救えなかった IP レピュテーション層の遮断
-	 * （Vultr Tokyo IP からの amazon.co.jp 等）に対し、Cloudflare Workers にデプロイした
-	 * 薄い proxy 経由でリトライする。`enabled === false` または `secret === ''` ならリトライ無効。
-	 *
-	 * 詳細は `tools/cf-proxy-worker/README.md` 参照。
+	 * IP レピュテーション層の遮断（Vultr Tokyo IP からの amazon.co.jp 等）に対し、
+	 * Cloudflare Workers にデプロイした薄い proxy 経由で取得する。
+	 * `enabled === false` または `secret === ''` なら無効。詳細は `tools/cf-proxy-worker/README.md` 参照。
 	 */
 	proxyFallback?: import('@/utils/proxy-fallback.js').ProxyFallbackConfig;
 
 	/**
-	 * curl_cffi (libcurl-impersonate) フォールバック設定。
+	 * curl_cffi (libcurl-impersonate) 経路 (`curl_cffi`) の設定。
 	 *
-	 * proxy fallback でも救えなかった **TLS layer bot block** (yodobashi 級の
-	 * HTTP/2 INTERNAL_ERROR / 即時切断) に対し、`tools/curl-cffi-fetcher/` の
-	 * Python CLI を spawn して Chrome / Firefox / Safari の TLS フィンガープリント (JA3) を
-	 * 偽装してリトライする。`enabled === false` ならリトライ無効。
+	 * TLS layer bot block (yodobashi 級の HTTP/2 INTERNAL_ERROR / 即時切断) に対し、
+	 * `tools/curl-cffi-fetcher/` の Python CLI を spawn して Chrome / Firefox / Safari の
+	 * TLS フィンガープリント (JA3) を偽装して取得する。`enabled === false` なら無効。
 	 *
 	 * production server には `uv` を別途インストールし、
 	 * `cd tools/curl-cffi-fetcher && uv sync` で依存解決しておく必要がある。
-	 *
 	 * 詳細は `tools/curl-cffi-fetcher/README.md` 参照。
 	 */
 	curlCffiFallback?: import('@/utils/curl-cffi-fetch.js').CurlCffiFallbackConfig;
@@ -417,7 +408,7 @@ function buildResolveRequestOptions(opts: SummalyOptions) {
 			send: timeout,
 			request: operationTimeout, // whole operation timeout
 		},
-		agent,
+		agent: getEffectiveAgent(),
 		http2: false,
 		retry: { limit: 0 },
 		// 短縮 URL からの多段リダイレクトを制限（SSRF チェイン緩和）
@@ -431,25 +422,63 @@ function buildResolveRequestOptions(opts: SummalyOptions) {
  * 1. まず HEAD を試す（軽量、body を受信しない）
  * 2. HEAD が失敗した場合は GET に fallback する。`amzn.asia` のように HEAD には 404 を返すが
  *    GET には 301 でリダイレクトを返すサーバが存在するため。GET には `Range: bytes=0-0` を
- *    付けて body 受信量を最小化する（リダイレクトされる場合は body は無いし、最終ターゲットが
- *    Range を尊重すれば 1 バイトだけで済む）
- * 3. どちらも失敗した場合は元の URL をそのまま返す（既存挙動互換）
+ *    付けて body 受信量を最小化する
+ * 3. SSRF（プライベート IP / Invalid IP）は握り潰さず即座に拒否する
+ * 4. それ以外のエラー時は元の URL をそのまま返す（既存挙動互換）
  */
 async function resolveRedirect(url: string, opts: SummalyOptions): Promise<string> {
 	const reqOpts = buildResolveRequestOptions(opts);
 	try {
-		return await got.head(url, reqOpts).then(res => res.url);
-	} catch {
+		const res = await got.head(url, reqOpts);
+		assertPublicIpResponse(res.ip);
+		return res.url;
+	} catch (e) {
+		if (e instanceof StatusError && (e.statusMessage === 'Private IP Rejected' || e.statusMessage === 'Invalid IP')) {
+			throw e;
+		}
 		// HEAD 失敗時の GET fallback
 		try {
-			return await got.get(url, {
+			const res = await got.get(url, {
 				...reqOpts,
 				headers: { ...reqOpts.headers, range: 'bytes=0-0' },
-			}).then(res => res.url);
-		} catch {
+			});
+			assertPublicIpResponse(res.ip);
+			return res.url;
+		} catch (e2) {
+			if (e2 instanceof StatusError && (e2.statusMessage === 'Private IP Rejected' || e2.statusMessage === 'Invalid IP')) {
+				throw e2;
+			}
 			return url;
 		}
 	}
+}
+
+/**
+ * `SummalyOptions` からスクレイピング層 (`GeneralScrapingOptions`) へ伝搬する共通フィールドを切り出す。
+ * `summaly()` と Fastify `/embed` の両経路でオプション伝搬漏れを防ぐ。
+ */
+function pickScrapingOptions(
+	opts: SummalyOptions,
+	extras?: { _cacheRecording?: CacheRecordingState; _embedBaseUrl?: string },
+): GeneralScrapingOptions {
+	return {
+		lang: opts.lang,
+		userAgent: opts.userAgent,
+		responseTimeout: opts.responseTimeout,
+		operationTimeout: opts.operationTimeout,
+		contentLengthLimit: opts.contentLengthLimit,
+		contentLengthRequired: opts.contentLengthRequired,
+		useRange: opts.useRange,
+		enablePdf: opts.enablePdf,
+		fallbackUserAgent: opts.fallbackUserAgent,
+		fallbackRetryCategories: opts.fallbackRetryCategories,
+		proxyFallback: opts.proxyFallback,
+		curlCffiFallback: opts.curlCffiFallback,
+		hedgedThresholdMs: opts.hedgedThresholdMs,
+		hedgeSuppressTtlMs: opts.hedgeSuppressTtlMs,
+		...(extras?._cacheRecording !== undefined ? { _cacheRecording: extras._cacheRecording } : {}),
+		...(extras?._embedBaseUrl !== undefined ? { _embedBaseUrl: extras._embedBaseUrl } : {}),
+	};
 }
 
 export const summalyDefaultOptions = {
@@ -529,46 +558,19 @@ export const summaly = async (url: string, options?: SummalyOptions): Promise<Su
 
 	const _url = new URL(actualUrl);
 
-	// Find matching plugin
-	const match = plugins.filter(plugin => plugin.test(_url))[0];
+	// Find matching plugin (常に登録順で最初にマッチしたプラグインを採用する規約を守る)
+	const match = plugins.find(plugin => plugin.test(_url));
 
 	// Get summary
-	// `opts.followRedirects` は **summaly() の初期 HEAD 解決をするかどうか** を意味する
-	// summaly レイヤのフラグであり、scpaping (本体取得) の got リクエストには伝播させない。
-	// もし伝播させると、Fastify モードのように `followRedirects: false` を明示する利用形態で
-	// scpaping のリダイレクトすら follow されなくなり、Amazon の `/dp/<ASIN>` 301 等で
-	// 中間レスポンス（content-type 無し）が typeFilter で reject されて落ちる。
-	// scrape 中のリダイレクト追跡は got のデフォルト (true) に任せる。SSRF チェインは
-	// `maxRedirects: 5` とプライベート IP ガードで別途抑制している。
-	// 経路学習キャッシュの記録 context。
-	// scpaping が読み書きし、summaly() が Summary 確定後にこの値を見て recordX を実行する。
-	// 設計詳細は `CacheRecordingState` の JSDoc 参照。
-	// **phase18.1**: 外部 (Fastify ハンドラ) から `_cacheRecording` が渡されていればそれを共有して
-	// hedge race の outcomes / latencyMs を呼出側に伝搬する (pino ログ用)。
+	// `opts.followRedirects` は summaly レイヤの初期 HEAD 解決フラグであり、scpaping には伝播させない。
 	const cacheRecording: CacheRecordingState = opts._cacheRecording ?? {};
-
-	const scrapingOptions: GeneralScrapingOptions = {
-		lang: opts.lang,
-		userAgent: opts.userAgent,
-		responseTimeout: opts.responseTimeout,
-		operationTimeout: opts.operationTimeout,
-		contentLengthLimit: opts.contentLengthLimit,
-		contentLengthRequired: opts.contentLengthRequired,
-		useRange: opts.useRange,
-		enablePdf: opts.enablePdf,
-		fallbackUserAgent: opts.fallbackUserAgent,
-		fallbackRetryCategories: opts.fallbackRetryCategories,
-		proxyFallback: opts.proxyFallback,
-		curlCffiFallback: opts.curlCffiFallback,
-		hedgedThresholdMs: opts.hedgedThresholdMs,
-		hedgeSuppressTtlMs: opts.hedgeSuppressTtlMs,
+	const scrapingOptions = pickScrapingOptions(opts, {
 		_cacheRecording: cacheRecording,
 		_embedBaseUrl: opts.embedBaseUrl,
-	};
+	});
 
 	let summary: Awaited<ReturnType<typeof general>>;
 	try {
-		// eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
 		summary = await (match ? match.summarize : general)(_url, scrapingOptions);
 	} catch (err) {
 		// summaly() レイヤの try/catch: scpaping や parseGeneral から throw されたエラーを catch して
@@ -733,17 +735,15 @@ export default function (fastify: FastifyInstance, options: SummalyOptions, done
 		}));
 	}
 
-	// `embedConfig.allowedPlugins` を auto-fill。`renderEmbed` を実装した builtinPlugins のうち
-	// `[plugins].allowed` (= options.allowedPlugins) に含まれるものをすべて embed 対応として登録する。
-	// 「embed 対応プラグインを部分的に絞り込む」という低頻度ニーズは `[plugins].allowed` から外すことで実現する
-	// 設計に統一し、TOML キーの二重管理 (旧 `[embed].allowedPlugins`) を撤廃した。
-	if (options.embedConfig != null && options.embedConfig.enabled) {
-		const allowed = options.allowedPlugins;
-		const autoFilled = builtinPlugins
-			.filter(p => p.name != null && p.renderEmbed != null && (allowed === undefined || allowed.includes(p.name)))
-			.map(p => p.name as string);
-		options.embedConfig = { ...options.embedConfig, allowedPlugins: autoFilled };
-	}
+	// `embedConfig.allowedPlugins` を auto-fill（呼び出し元の options オブジェクトを直接 mutate しない）
+	const effectiveEmbedConfig = (options.embedConfig != null && options.embedConfig.enabled)
+		? {
+			...options.embedConfig,
+			allowedPlugins: builtinPlugins
+				.filter(p => p.name != null && p.renderEmbed != null && (options.allowedPlugins === undefined || options.allowedPlugins.includes(p.name)))
+				.map(p => p.name as string),
+		}
+		: options.embedConfig;
 
 	function respondWithEntry(reply: FastifyReply, entry: CacheEntry) {
 		if (entry.kind === 'success') {
@@ -795,12 +795,7 @@ export default function (fastify: FastifyInstance, options: SummalyOptions, done
 		// 3. 完全な MISS（LRU・dedup どちらも HIT しなかった、または両方無効）。
 		//    dedup 有効時は先頭として inFlight にエントリを登録し、後続の並列リクエストに共有する。
 		const fetchEntry = async (): Promise<CacheEntry> => {
-			// phase18.1: hedge race の outcome を pino に出すため recState を確保。
-			// summaly() 内部で `_cacheRecording` を上書きするので、ここで作っても新規 instance に上書きされる。
-			// そのため成功 / 失敗の両経路で `recState` を取り出すには summaly() レイヤを修正する必要があるが、
-			// それは scope 大きいので **代わりに本ハンドラで `_cacheRecording` を渡し、summaly() の `Object.assign`
-			// に任せて hedge 情報を埋めてもらう**設計を採る (要 summaly() 改修、後述)。
-			const recState: import('@/utils/domain-strategy-cache.js').CacheRecordingState = {};
+			const recState: CacheRecordingState = {};
 			try {
 				const summary = await summaly(url, {
 					lang,
@@ -916,7 +911,7 @@ export default function (fastify: FastifyInstance, options: SummalyOptions, done
 	fastify.get<{
 		Querystring: { url?: string };
 	}>('/embed', async (req, reply) => {
-		const embedConfig = options.embedConfig;
+		const embedConfig = effectiveEmbedConfig;
 		// `[embed].enabled = false` または embedConfig 未設定 (= library mode 直接呼び出しの誤用) なら 404
 		if (embedConfig == null || !embedConfig.enabled) {
 			reply.code(404);
@@ -947,7 +942,7 @@ export default function (fastify: FastifyInstance, options: SummalyOptions, done
 		}
 
 		// プラグイン dispatch: `test() === true` かつ `renderEmbed != null` の **最初の** プラグインを採用。
-		// allowedPlugins (= config の `[embed].allowedPlugins`) に **明示的に含まれている** プラグインのみ許可
+		// `embedConfig.allowedPlugins` は `options.allowedPlugins` と `renderEmbed` 実装から自動導出される
 		// (fail-close: 空配列なら 1 つも対応しない)
 		const plugin = builtinPlugins.find(p =>
 			p.name != null
@@ -962,24 +957,7 @@ export default function (fastify: FastifyInstance, options: SummalyOptions, done
 		}
 
 		// プラグインの renderEmbed を呼ぶ。エラーは 500 で plain text (HTML を出さない、CSP も同様)。
-		// **opts 伝達 (security review M-2)**: timeout / userAgent 等の設定をプラグインの API 呼び出しに反映する。
-		// embedBaseUrl は player.url 組み立てで使われない (renderEmbed 内では既に embed 自身の HTML を生成中) ため
-		// 渡さなくてよいが、scrapingOptions の他フィールドは renderEmbed 内の getJson 等で必要になりうる。
-		const renderOpts: GeneralScrapingOptions = {
-			lang: options.lang,
-			userAgent: options.userAgent,
-			responseTimeout: options.responseTimeout,
-			operationTimeout: options.operationTimeout,
-			contentLengthLimit: options.contentLengthLimit,
-			contentLengthRequired: options.contentLengthRequired,
-			useRange: options.useRange,
-			fallbackUserAgent: options.fallbackUserAgent,
-			fallbackRetryCategories: options.fallbackRetryCategories,
-			proxyFallback: options.proxyFallback,
-			curlCffiFallback: options.curlCffiFallback,
-			hedgedThresholdMs: options.hedgedThresholdMs,
-			hedgeSuppressTtlMs: options.hedgeSuppressTtlMs,
-		};
+		const renderOpts = pickScrapingOptions(options);
 		let result;
 		try {
 			result = await plugin.renderEmbed(parsedUrl, renderOpts);
@@ -990,10 +968,7 @@ export default function (fastify: FastifyInstance, options: SummalyOptions, done
 			return 'render failed';
 		}
 
-		// **defense-in-depth: `<script>` sanity check (security review M-4)**: プラグイン側のエスケープ
-		// 契約だけに依存せず、Fastify 側でも `<script` の混入を構造的にブロックする。CSP `default-src 'none'`
-		// が第一防衛、本チェックは契約違反 (実装ミス) の早期検出 + ファーストライン guard。
-		// 大文字小文字どちらの `<script` でも検出する (HTML パーサは case-insensitive)。
+		// defense-in-depth: `<script>` 混入を構造的にブロック
 		if (/<script[\s>/]/i.test(result.body)) {
 			req.log.error('embed: renderEmbed returned body containing <script>, rejecting (defense-in-depth)');
 			reply.code(500);
@@ -1001,11 +976,11 @@ export default function (fastify: FastifyInstance, options: SummalyOptions, done
 			return 'render failed';
 		}
 
-		// **defense-in-depth: body サイズ cap (security review L-2)**: プラグインの実装ミスや
-		// 異常 API レスポンスで巨大 HTML が返るケースを防ぐ。512 KB を超えたら 500 で reject。
+		// defense-in-depth: body サイズ cap (512 KiB)
 		const EMBED_BODY_MAX_BYTES = 512 * 1024;
-		if (Buffer.byteLength(result.body, 'utf8') > EMBED_BODY_MAX_BYTES) {
-			req.log.error({ size: Buffer.byteLength(result.body, 'utf8') }, 'embed: renderEmbed body too large');
+		const bodyBytes = Buffer.byteLength(result.body, 'utf8');
+		if (bodyBytes > EMBED_BODY_MAX_BYTES) {
+			req.log.error({ size: bodyBytes }, 'embed: renderEmbed body too large');
 			reply.code(500);
 			reply.type('text/plain; charset=utf-8');
 			return 'render failed';
