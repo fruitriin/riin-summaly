@@ -50,20 +50,20 @@
 ## 実装ステップ
 
 ### Step 1: Worker に `/health` を追加 (S)
-- [ ] `tools/cf-proxy-worker/src/index.ts` に `/health` の分岐を追加する
-- [ ] `tools/cf-proxy-worker/README.md` に `/health` の説明と、再 deploy が必要なことを書く
-- [ ] `tools/cf-proxy-worker` で `tsc --noEmit` が通ることを確かめる
+- [x] `tools/cf-proxy-worker/src/index.ts` に `/health` の分岐を追加する
+- [x] `tools/cf-proxy-worker/README.md` に `/health` の説明と、再 deploy が必要なことを書く
+- [x] `tools/cf-proxy-worker` で `tsc --noEmit` が通ることを確かめる
 
 ### Step 2: 起動時の疎通確認 (S〜M)
-- [ ] `bin/healthcheck.ts` に `checkProxyReachability` を追加し、上の表のとおりに判定する
-- [ ] `bin/summaly-server.ts` の呼び出しを `await` にする
-- [ ] `bin/config-loader.ts` に `startupCheck` を追加する（`expectKnownKeys` も更新）
+- [x] `bin/healthcheck.ts` に `checkProxyReachability` を追加し、上の表のとおりに判定する
+- [x] `bin/summaly-server.ts` の呼び出しを `await` にする
+- [x] `bin/config-loader.ts` に `startupCheck` を追加する（`expectKnownKeys` も更新）
 
 ### Step 3: テスト・ドキュメント・品質ゲート (S)
-- [ ] `test/healthcheck.test.ts` に、ローカルの fastify サーバを相手にしたケースを追加する（200 正常 / `service` 不一致 / 404 は警告 / 5xx は警告 / 接続拒否は失敗 / タイムアウトは警告 / `startupCheck = false` で通信しない / `enabled = false` で通信しない）
-- [ ] `config.example.toml` と `docs/deploy-examples/summaly-config.example.toml` の両方に `startupCheck` を追記する
-- [ ] `docs/SETUP.md`・`CHANGELOG.md` を更新する
-- [ ] `pnpm typecheck && pnpm eslint && pnpm build && SKIP_NETWORK_TEST=true pnpm test && bash .claude/tests/run-all.sh` を通す
+- [x] `test/healthcheck.test.ts` に、ローカルの fastify サーバを相手にしたケースを追加する（200 正常 / `service` 不一致 / 404 は警告 / 5xx は警告 / 接続拒否は失敗 / タイムアウトは警告 / `startupCheck = false` で通信しない / `enabled = false` で通信しない）
+- [x] `config.example.toml` と `docs/deploy-examples/summaly-config.example.toml` の両方に `startupCheck` を追記する
+- [x] `docs/SETUP.md`・`CHANGELOG.md` を更新する
+- [x] `pnpm typecheck && pnpm eslint && pnpm build && SKIP_NETWORK_TEST=true pnpm test && bash .claude/tests/run-all.sh` を通す
 
 ## 検証
 
@@ -78,3 +78,14 @@
 ## サイズ見積もり
 
 S〜M
+
+## 実装完了状況
+
+2026-12-20 に完了した。Antigravity が実装し、Claude Code がレビューと取り込みを担当した。検証結果は 945 件成功・1 件スキップである。
+
+- Worker の `GET /health` は、メソッドの検査の直後、`url` クエリと HMAC の検査より前に置いた。上流へのリクエストはせず、固定の応答だけを返す
+- `checkProxyReachability` は `bin/healthcheck.ts` の独立した関数にし、`runConfigHealthchecks` は変えていない。`bin/summaly-server.ts` は、同期の placeholder 検査のあとに `await` で呼ぶ
+- 判定は計画の表のとおりにした。エラーコードは `cause` と `AggregateError` の `errors` を深さ 4 までたどって取り出す（デュアルスタックの接続拒否に対応するため）
+- レビューの判定は 1 回目で承認だった。記録のみの Low が 1 件ある。`/health` の応答本文にはサイズの上限がない。上限 5 秒のタイムアウトがあり、相手は運用者が設定した URL なので、修正は見送った
+- Worker を本番に反映するには、運用者が `wrangler deploy` を実行する必要がある
+- 方針からの変更はない

@@ -349,3 +349,13 @@ ssh summaly "curl -sS -L ... | grep -oE '<title[^>]*>[^<]+</title>'"  # → 404 
 - [docs/plans/phase12.1-cf-workers-proxy-fallback.md](../plans/phase12.1-cf-workers-proxy-fallback.md) — Plan
 - [tools/cf-proxy-worker/README.md](../../tools/cf-proxy-worker/README.md) — Worker デプロイ手順
 - [src/utils/proxy-fallback.ts](../../src/utils/proxy-fallback.ts) — summaly 側組み込み
+
+## 起動時の疎通確認（`/health`）
+
+phase16.6 で、Worker に認証なしの `GET /health` を足した。summaly サーバは起動時にここを 1 回叩く（`bin/healthcheck.ts` の `checkProxyReachability`）。
+
+- `/health` はメソッドの検査の直後、HMAC の検査より前で返す。上流へのリクエストはせず、応答は `{"ok":true,"service":"summaly-proxy"}` に固定する。設定値・バージョン・環境変数は返さない。認証なしで公開するため、情報を出さないことを優先した
+- 起動を止めるのは、設定の誤りがほぼ確実なときだけにする。DNS 解決の失敗・接続拒否、または 200 なのに `service` が違う（別のサービスの URL を書いている）場合である。404 / 403（`/health` のない旧 Worker）、5xx、タイムアウトは、警告を出して起動を続ける。一時的な障害で summaly 全体を止めないため
+- got のエラーコードは、`cause` と `AggregateError` の `errors` をたどって取り出す。デュアルスタックの接続拒否は `AggregateError` になる
+- got 15 では、リダイレクトを追わない指定は単数形の `followRedirect: false` である（複数形の `followRedirects` は summaly 独自のオプション名）
+- Worker の変更は、運用者が `wrangler deploy` するまで反映されない。summaly 側だけ先に更新しても、404 の警告で起動は続く
