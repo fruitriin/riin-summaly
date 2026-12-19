@@ -16,6 +16,7 @@
 #   - `SUMMALY_FAMILY=4` / `=6`        : IP family 強制
 #   - `SUMMALY_ENABLE_PDF=true`        : PDF 有効化 ([summaly.pdf].enabled を明示すれば TOML が優先)
 #   - `SUMMALY_PROXY_SECRET`           : proxy 経路の HMAC シークレット (TOML 直書きより推奨)
+#   - `SUMMALY_CURL_CFFI_SECRET`       : curl_cffi 常駐デーモンの v2 HMAC シークレット (TOML 直書きより推奨)
 
 [server]
 # Fastify の bind 設定。SSRF を防ぐためデフォルトはループバックに留める。
@@ -85,7 +86,11 @@ secret = "..."                          # 推奨: env SUMMALY_PROXY_SECRET 経�
 enabled = false
 projectDir = "/path/to/summaly/tools/curl-cffi-fetcher"   # 絶対パス推奨
 uvPath = "/root/.local/bin/uv"                            # summaly実行ユーザー PATH 上に `uv` があればコメントアウトしてOK。 systemd で実行するならフルパス推奨
-# impersonate = "chrome120"                                  # `firefox120` / `safari17_0` 等も可
+# impersonate = "chrome"                                     # 最新 Chrome 追従。`firefox135` / `safari18_0` 等も可
+# 常駐デーモンを使う場合のみ以下を指定（daemonUrl と socketPath は排他。省略時は従来の spawn-per-request）:
+# socketPath = "/run/summaly/curl-cffi.sock"                 # 推奨: Unix ドメインソケット (chmod 600)
+# daemonUrl = "http://127.0.0.1:8788"                        # TCP loopback で接続する場合
+# daemonSecret = "..."                                       # 推奨: env SUMMALY_CURL_CFFI_SECRET 経由 (デーモン側は SUMMALY_DAEMON_SECRET)
 
 [scraping.fallback]
 # Bot block 検出時に別 UA で経路として並列発火する (phase11.9 → phase18 で hedge race 対象経路に変更)。

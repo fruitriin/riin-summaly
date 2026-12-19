@@ -395,10 +395,13 @@ timeoutMs = 30000
 | 設定キー | 説明 | デフォルト |
 |:--|:--|:--|
 | `enabled` | `curl_cffi` 経路を有効化 | `false` |
-| `projectDir` | `tools/curl-cffi-fetcher/` のパス (絶対 or cwd 相対) | （`enabled = true` 時必須） |
+| `projectDir` | `tools/curl-cffi-fetcher/` のパス (絶対 or cwd 相対) | （`daemonUrl` / `socketPath` 未指定かつ `enabled = true` 時必須） |
 | `uvPath` | `uv` バイナリの場所。PATH 上にあれば `'uv'` でよい | `"uv"` |
-| `impersonate` | 偽装する TLS フィンガープリント (`chrome120` / `firefox120` / `safari17_0` 等) | `"chrome120"` |
-| `timeoutMs` | spawn 起動 + curl_cffi 完走の合計タイムアウト (ms) | `30000` |
+| `impersonate` | 偽装する TLS フィンガープリント (`chrome` / `firefox135` / `safari18_0` 等) | `"chrome"` |
+| `timeoutMs` | spawn 起動またはデーモン往復の合計タイムアウト (ms) | `30000` |
+| `daemonUrl` | 常駐デーモン (`uv run fetch-daemon`) の HTTP(S) URL (`socketPath` と排他) | （省略時は従来の `spawn`） |
+| `socketPath` | 常駐デーモンの Unix ドメインソケットパス (`daemonUrl` と排他。内部で got の `http://unix:<path>:/fetch` へ変換) | （省略時は従来の `spawn`） |
+| `daemonSecret` | デーモン v2 HMAC-SHA256 シークレット。env `SUMMALY_CURL_CFFI_SECRET` が優先（デーモン側は `SUMMALY_DAEMON_SECRET`） | （任意） |
 
 > `categories` / `domains` キーは廃止されており、`config.toml` に残っていると起動時エラーになります ([DEPRECATED.md](../DEPRECATED.md))。hedged race では `enabled = true` かつ対象が `https:` の URL に対して自動で候補に入ります。
 
@@ -416,12 +419,15 @@ uv sync
 # `uv run fetch https://www.yodobashi.com/product/100000001003176109/` で動作確認
 ```
 
+常駐デーモンモードを使う場合は `docs/deploy-examples/summaly-curl-cffi.service.example` を参考に `uv run fetch-daemon --unix-socket /run/summaly/curl-cffi.sock` を起動します（`SUMMALY_DAEMON_SECRET` を設定すると v2 HMAC-SHA256 + 5 分窓 nonce リプレイ防止が必須になります）。デーモン設定時は起動時に `GET /health` で疎通確認を行います。
+
 ### セキュリティ
 
 - **`spawn` を `shell: false` (デフォルト) で呼ぶ** ため shell injection の経路は無い
 - **URL は `https:` 限定**（Node ラッパーと Python 側で二重検証、リダイレクトの各ホップも `https:` を検証）
-- **SSRF ガード (`assert_public_ip`)** — Python 側で各リダイレクトホップの解決先 IP を `ip.is_global` で検証し、プライベート / ループバック / リンクローカル / CGNAT (100.64.0.0/10) 等を拒否
-- **ストリーミングサイズ上限 + 子プロセスグループ強制終了** — 受信中に `max_bytes` を超過したら即時中断、`timeoutMs` / abort 時はプロセスグループごと `SIGKILL`
+- **SSRF ガード (`assert_public_ip`) + `CURLOPT_RESOLVE` IP 固定** — Python 側で各リダイレクトホップの解決先 IP を検証し、`CurlOpt.RESOLVE` で検証済み IP を接続先へ固定（DNS rebinding TOCTOU を防止）。HTTP/2 固有エラー（curl 92 等）時は残りタイムアウト内で 1 回だけ HTTP/1.1 へ自動フォールバック
+- **デーモン認証 (v2 HMAC-SHA256 + nonce)** — `POST /fetch` の `${method}\n${path}\n${ts}\n${nonce}\n${sha256Hex(rawBody)}` を定数時間比較し、±5 分窓・使用済み nonce を 403 拒否（UDS は `chmod 600`）
+- **ストリーミングサイズ上限 + 子プロセスグループ強制終了** — 受信中に `max_bytes` を超過したら即時中断、`timeoutMs` / abort 時は spawn 経路でプロセスグループごと `SIGKILL`、デーモン経路でリクエスト abort
 - 詳細は `tools/curl-cffi-fetcher/README.md` 参照
 
 経路学習キャッシュ

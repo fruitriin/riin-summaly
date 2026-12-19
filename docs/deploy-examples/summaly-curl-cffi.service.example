@@ -1,0 +1,42 @@
+# systemd unit example for curl_cffi persistent daemon (`uv run fetch-daemon`).
+#
+# Replace placeholders:
+#   /opt/summaly/tools/curl-cffi-fetcher — fetcher directory (`uv sync` 済み)
+#   /root/.local/bin/uv                  — uv binary path
+#   summaly                              — service user / group
+#
+# Generate a shared secret and pass it to BOTH this unit (`SUMMALY_DAEMON_SECRET`)
+# and summaly (`SUMMALY_CURL_CFFI_SECRET`):
+#   openssl rand -hex 32
+#
+# Install: place at /etc/systemd/system/summaly-curl-cffi.service, then:
+#   systemctl daemon-reload && systemctl enable --now summaly-curl-cffi
+
+[Unit]
+Description=summaly curl_cffi persistent daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=summaly
+Group=summaly
+WorkingDirectory=/opt/summaly/tools/curl-cffi-fetcher
+RuntimeDirectory=summaly
+RuntimeDirectoryMode=0700
+ExecStart=/root/.local/bin/uv run --no-sync fetch-daemon --unix-socket /run/summaly/curl-cffi.sock --max-concurrency 16
+Restart=on-failure
+RestartSec=3
+
+# Set via EnvironmentFile (chmod 600) in production
+# EnvironmentFile=/etc/summaly/curl-cffi.env
+# (SUMMALY_DAEMON_SECRET=<same secret as summaly's SUMMALY_CURL_CFFI_SECRET>)
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

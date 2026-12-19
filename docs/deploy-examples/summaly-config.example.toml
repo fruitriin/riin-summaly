@@ -44,6 +44,11 @@ secret = "..."                          # 推奨: env SUMMALY_PROXY_SECRET 経�
 enabled = false
 projectDir = "/path/to/summaly/tools/curl-cffi-fetcher"
 uvPath = "/root/.local/bin/uv"          # PATH 上に uv があれば省略可
+# impersonate = "chrome"                # 最新 Chrome 追従。`firefox135` / `safari18_0` 等も可
+# 常駐デーモンを使う場合のみ指定 (daemonUrl と socketPath は排他。省略時は従来の spawn-per-request):
+# socketPath = "/run/summaly/curl-cffi.sock"
+# daemonUrl = "http://127.0.0.1:8788"
+# daemonSecret = "..."                  # 推奨: env SUMMALY_CURL_CFFI_SECRET 経由 (デーモン側は SUMMALY_DAEMON_SECRET)
 
 [scraping.fallback]
 # phase18 hedge race の fallback_ua 経路として並列発火する (旧 phase11.9 cascade を継承)。
