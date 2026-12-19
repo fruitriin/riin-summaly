@@ -48,7 +48,7 @@ export interface OEmbedProviderSpec {
 ## 実装ステップ
 
 ### Step 1: 候補プロバイダの実機疎通調査と汎用パスとの差分計測 (S)
-- [ ] Vimeo / SoundCloud / SpeakerDeck / Reddit / Flickr / TikTok について、以下を両方実測して表に記録し、**「HTML 取得の省略（レイテンシ短縮）」または「bot 対策で HTML が取れない場合の救済」の明確な価値があるプロバイダのみ採用**する:
+- [x] Vimeo / SoundCloud / SpeakerDeck / Reddit / Flickr / TikTok について、以下を両方実測して表に記録し、**「HTML 取得の省略（レイテンシ短縮）」または「bot 対策で HTML が取れない場合の救済」の明確な価値があるプロバイダのみ採用**する:
   1. **現行の汎用パス (`general()` + `<link type="application/json+oembed">` 自動検出)** での取得可否・`player` 生成有無・所要時間
   2. **公式 oEmbed エンドポイント直叩き** での認証不要性・安定応答・返却 JSON 構造・所要時間
 
@@ -66,16 +66,16 @@ export interface OEmbedProviderSpec {
 > 補足: 個別プラグイン（`vimeo` / `soundcloud` / `speakerdeck` / `reddit` / `flickr`）として薄く定義し、共通ファクトリ `createOEmbedPlugin(spec)` で実装する。全 5 社の固定 favicon URL (`/favicon.ico`) は HEAD 200 を確認済み。
 
 ### Step 2: `createOEmbedPlugin(spec)` ファクトリと `oembed-plugin.ts` 拡張 (S〜M)
-- [ ] `src/utils/oembed-plugin.ts` に `allowedIframeHosts` 検証と `allowPlayer: false`（カード専用）モードを追加
-- [ ] `createOEmbedPlugin(spec)` を実装し、必要なら `youtube.ts` も同ファクトリへ寄せる（既存 export `buildSummaryFromOEmbed` は互換維持）
+- [x] `src/utils/oembed-plugin.ts` に `allowedIframeHosts` 検証と `allowPlayer: false`（カード専用）モードを追加
+- [x] `createOEmbedPlugin(spec)` を実装し、必要なら `youtube.ts` も同ファクトリへ寄せる（既存 export `buildSummaryFromOEmbed` は互換維持）
 
 ### Step 3: 採用プロバイダプラグインの追加と登録 (S)
-- [ ] 疎通確定したプロバイダを `src/plugins/<name>.ts` として追加し `src/plugins/index.ts` に登録
-- [ ] `config.example.toml` / `docs/deploy-examples/summaly-config.example.toml` / `README.md` / `docs/Plugins.md` に反映
+- [x] 疎通確定したプロバイダを `src/plugins/<name>.ts` として追加し `src/plugins/index.ts` に登録
+- [x] `config.example.toml` / `docs/deploy-examples/summaly-config.example.toml` / `README.md` / `docs/Plugins.md` に反映
 
 ### Step 4: テスト・品質ゲート (S)
-- [ ] 各プロバイダの URL マッチ・実レスポンス縮小フィクスチャによる `buildSummaryFromOEmbed` テスト・不正 iframe ホスト拒否テストを追加
-- [ ] `pnpm typecheck && pnpm eslint && pnpm build && pnpm test` 全通過
+- [x] 各プロバイダの URL マッチ・実レスポンス縮小フィクスチャによる `buildSummaryFromOEmbed` テスト・不正 iframe ホスト拒否テストを追加
+- [x] `pnpm typecheck && pnpm eslint && pnpm build && pnpm test` 全通過
 
 ## 検証
 
@@ -85,3 +85,14 @@ export interface OEmbedProviderSpec {
 ## サイズ見積もり
 
 M（疎通確認＋ファクトリ実装＋3〜5 プロバイダ追加で 1 セッション）
+
+## 実装完了状況
+
+2026-12-20 完了（riin-summaly に取り込み。テストは 862 件成功・1 件スキップ）。
+
+- 採用: vimeo / soundcloud / speakerdeck / reddit（カード専用）/ flickr（カード専用）。不採用: tiktok（タイトル・作者・サムネイルが欠落）
+- 本番 IP（ssh summaly）から 5 社の oEmbed がすべて 200 を返すことを確認した。Reddit は本番 IP から HTML が 403 で、oEmbed は 200 のため、本番でも救済になる
+- `youtube.ts` / `spotify.ts` は互換維持のためファクトリへ移していない
+- レビュー r1 で次を追加した: oEmbed 失敗時の `general()` フォールバック（プライベート IP エラーは再 throw）、iframe src の userinfo・ポート拒否と検証済み `href` の出力、`thumbnail_url` の http(s) 限定、`docs/Plugins.md` に `sensitive` が常に false である旨
+- 記録のみ（Low）: 短縮ホスト（on.soundcloud.com / redd.it / flic.kr / m.reddit.com）は汎用パスに落ちる。youtube / spotify に `allowedIframeHosts` は未適用。`hostPatterns` の RegExp に g / y フラグを渡すと `test()` が状態を持つ
+- ノウハウ: `docs/knowhow/oembed-provider-factory.md`

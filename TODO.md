@@ -56,7 +56,7 @@ phase 番号は **着手順**（数値が小さいほど先）。同じ大番号
 | — | 21.1 | [docs/plans/phase21.1-jsonld-fallback-extraction.md](docs/plans/phase21.1-jsonld-fallback-extraction.md) — 汎用パス (`parseGeneral`) へのフル HTML JSON-LD (`application/ld+json`) フォールバック抽出。`cleanupTitle` 後に空/サイト名一致となる `<title>` 救済、`nijie.ts` 制御文字修復ヘルパ共通化 | S〜M | 完了 (2026-12-20、レビューで深さ上限と非 http(s) 画像候補の除外を追加。848 件 pass) |
 | — | 21.2 | [docs/plans/phase21.2-cache-key-tracking-strip.md](docs/plans/phase21.2-cache-key-tracking-strip.md) — キャッシュキー正規化＋キャッシュ格納 `Summary.url` からのトラッキングクエリ除外（プライバシー保護）。origin 取得先 URL は変更しない | S | 完了 (2026-12-20) |
 | — | 21.3 | [docs/plans/phase21.3-favicon-host-cache.md](docs/plans/phase21.3-favicon-host-cache.md) — `parseGeneral()` の favicon `HEAD` 検証を解決済み URL 単位で軽量 LRU キャッシュ（成功 1h / 失敗 10m、in-flight 共有、`setAgent()` 連動リセット＋外部 agent 時バイパス） | S | 完了 (2026-12-20、一時失敗は 60 秒に短縮。832 件 pass) |
-| 中 | 21.4 | [docs/plans/phase21.4-oembed-provider-registry.md](docs/plans/phase21.4-oembed-provider-registry.md) — 宣言型 oEmbed プロバイダテーブル＋`createOEmbedPlugin` ファクトリ。Step 1 で汎用パスとの差分実測のうえ採用プロバイダを確定 | M | 未着手 |
+| — | 21.4 | [docs/plans/phase21.4-oembed-provider-registry.md](docs/plans/phase21.4-oembed-provider-registry.md) — 宣言型 oEmbed プロバイダテーブル＋`createOEmbedPlugin` ファクトリ。Step 1 で汎用パスとの差分実測のうえ採用プロバイダを確定 | M | 完了 (2026-12-20、5 プロバイダ採用・TikTok 不採用。レビューで oEmbed 失敗時の general() フォールバックを追加。862 件 pass) |
 | 高 | 21.5 | [docs/plans/phase21.5-comment-hygiene-linter.md](docs/plans/phase21.5-comment-hygiene-linter.md) — コメント誘導ローカル ESLint プラグイン (`comment-hygiene`) 新設＋`RuleTester`＋`warn` 導入・チューニング（`CLAUDE.repo.md` 種別 C/D 準拠） | S〜M | 未着手 |
 | 中 | 21.6 | [docs/plans/phase21.6-migrate-adr-comments.md](docs/plans/phase21.6-migrate-adr-comments.md) — 既存の ADR・経緯コメント（約 54 箇所）を `docs/knowhow/`・`DEPRECATED.md` へ引っ越し、`comment-hygiene/*` 4 ルールを `error` に格上げ（ロジック変更ゼロ） | M | 未着手（前提: phase21.5） |
 | 低 | 22.1 | [docs/plans/phase22.1-head-early-abort.md](docs/plans/phase22.1-head-early-abort.md) — `general()` 経路の `<head>` パース軽量化と早期打ち切り（Step 0 で Range 非対応巨大 HTML 比率を本番計測して GO/NO-GO。phase21.1 のフル HTML JSON-LD 抽出を優先） | L（段階 A のみ S） | 見送り (2026-12-20 Step 0 計測で NO-GO。256 KiB 超 15.1% だが 1 MiB 超 1.3%、cheerio は平均 4.3 ms/件で非ボトルネック。Range が上限サイズ全体を要求しており計画の前提も誤り) |
@@ -140,7 +140,7 @@ phase21.3 完了（favicon HEAD キャッシュ＋setAgent 連動）  ┘
    ↓
 phase21.1 完了（フル HTML JSON-LD 汎用フォールバック抽出）
    ↓
-phase21.4 未着手（宣言型 oEmbed プロバイダテーブル）
+phase21.4 完了（宣言型 oEmbed プロバイダテーブル）
    ↓
 phase22.3 未着手（node:sqlite 永続キャッシュ、前提: 21.2）
    ↓
