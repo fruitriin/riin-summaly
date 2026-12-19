@@ -55,8 +55,18 @@ export default {
 			return forbidden('method not allowed');
 		}
 
-		// 2. クエリ抽出
+		// 2. クエリ抽出とヘルスチェック
 		const reqUrl = new URL(request.url);
+		if (reqUrl.pathname === '/health') {
+			// 起動時の疎通確認用。秘密値・バージョン・環境変数を含めない最小の固定応答を返す。
+			return new Response(JSON.stringify({ ok: true, service: 'summaly-proxy' }), {
+				status: 200,
+				headers: {
+					'content-type': 'application/json',
+					'cache-control': 'no-store',
+				},
+			});
+		}
 		const targetParam = reqUrl.searchParams.get('url');
 		const sigHeader = request.headers.get('x-summaly-sig');
 		const tsHeader = request.headers.get('x-summaly-ts');

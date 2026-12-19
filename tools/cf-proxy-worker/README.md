@@ -148,6 +148,14 @@ npx tsc --noEmit
 
 CI に組み込む場合は Step 2 (Worker 本実装) で別 GitHub Actions ジョブとして追加する想定。
 
+## ヘルスチェック (`GET /health`)
+
+summaly の起動時に proxy Worker の疎通と誤 URL 設定を早期検出するため、無認証の `GET /health` を提供しています。
+
+- 応答: `200 OK`, `content-type: application/json`, `cache-control: no-store`, ボディ `{"ok":true,"service":"summaly-proxy"}`
+- 安全性: 上流 `fetch` を行わず、秘密値・設定・バージョン・環境変数は一切返しません
+- 既存デプロイの更新: `/health` が無い旧 Worker を稼働させている場合は、最新コードで `npx wrangler deploy` を実行してください（未更新のままでも summaly 側は 404/403 を警告のみで継続起動します）
+
 ## 監視 / ログ
 
 ```bash
