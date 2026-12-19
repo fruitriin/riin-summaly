@@ -589,3 +589,41 @@ describe('parseTomlConfigString — example ファイルの起動互換性', () 
 		expect(() => parseTomlConfigString(text)).not.toThrow();
 	});
 });
+
+describe('parseTomlConfigString — [summaly.cache] SQLite 永続キャッシュ', () => {
+	test('sqlitePath / sqliteMaxEntries を SummalyOptions にマップする', () => {
+		const cfg = parseTomlConfigString(`
+			[summaly.cache]
+			inMemory = true
+			sqlitePath = "/var/cache/summaly/cache.sqlite"
+			sqliteMaxEntries = 20000
+		`);
+		expect(cfg.summaly.sqliteCachePath).toBe('/var/cache/summaly/cache.sqlite');
+		expect(cfg.summaly.sqliteCacheMaxEntries).toBe(20000);
+	});
+
+	test('省略時は undefined', () => {
+		const cfg = parseTomlConfigString(`
+			[summaly.cache]
+			inMemory = true
+		`);
+		expect(cfg.summaly.sqliteCachePath).toBeUndefined();
+		expect(cfg.summaly.sqliteCacheMaxEntries).toBeUndefined();
+	});
+
+	test('空文字の sqlitePath は RangeError で拒否する', () => {
+		expect(() => parseTomlConfigString(`
+			[summaly.cache]
+			sqlitePath = "   "
+		`)).toThrow(/sqlitePath.*must not be empty/);
+	});
+
+	test('0・負数・小数の sqliteMaxEntries は RangeError で拒否する', () => {
+		for (const bad of ['0', '-5', '12.5']) {
+			expect(() => parseTomlConfigString(`
+				[summaly.cache]
+				sqliteMaxEntries = ${bad}
+			`)).toThrow(/positive integer/);
+		}
+	});
+});

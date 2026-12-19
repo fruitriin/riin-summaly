@@ -2734,6 +2734,244 @@ describe('local tests', () => {
 		});
 	});
 
+	describe('Fastify SQLite 永続キャッシュ (phase22.3)', () => {
+		const proxyPort = port + 1;
+		let tempDir: string;
+		let proxyApp: FastifyInstance | null = null;
+
+		beforeEach(() => {
+			tempDir = mkdtempSync(join(osTmpdir(), 'summaly-fastify-sqlite-'));
+		});
+
+		afterEach(async () => {
+			if (proxyApp != null) {
+				await proxyApp.close();
+				proxyApp = null;
+			}
+			vi.restoreAllMocks();
+			rmSync(tempDir, { recursive: true, force: true });
+		});
+
+		test('インスタンス再起動後も SQLite L2 から X-Cache: HIT し、トラッキングパラメータ除去済み URL を返す', async () => {
+			let originHits = 0;
+			app = fastify();
+			app.get('/', (_req, reply) => {
+				originHits++;
+				const content = fs.readFileSync(_dirname + '/htmls/basic.html');
+				reply.header('content-length', content.length);
+				reply.header('content-type', 'text/html');
+				return reply.send(content);
+			});
+			await app.listen({ port });
+
+			const dbPath = join(tempDir, 'cache.sqlite');
+
+			proxyApp = fastify();
+			await proxyApp.register(summalyPlugin, { inMemoryCache: true, sqliteCachePath: dbPath });
+			await proxyApp.listen({ port: proxyPort });
+
+			const r1 = await proxyApp.inject({
+				method: 'GET',
+				url: '/',
+				query: { url: `${host}/?id=7&utm_source=a&fbclid=secretA` },
+			});
+			expect(r1.statusCode).toBe(200);
+			expect(r1.headers['x-cache']).toBe('MISS');
+			expect(JSON.parse(r1.body).url).toBe(`${host}/?id=7`);
+			const hitsAfter1 = originHits;
+			expect(hitsAfter1).toBeGreaterThanOrEqual(1);
+
+			await proxyApp.close();
+			proxyApp = null;
+
+			// 別インスタンスで同じ sqlitePath を開いて再起動を再現する
+			proxyApp = fastify();
+			await proxyApp.register(summalyPlugin, { inMemoryCache: true, sqliteCachePath: dbPath });
+			await proxyApp.listen({ port: proxyPort });
+
+			const r2 = await proxyApp.inject({
+				method: 'GET',
+				url: '/',
+				query: { url: `${host}/?id=7&utm_medium=b` },
+			});
+			expect(r2.statusCode).toBe(200);
+			expect(r2.headers['x-cache']).toBe('HIT');
+			expect(JSON.parse(r2.body).url).toBe(`${host}/?id=7`);
+			expect(originHits).toBe(hitsAfter1);
+
+			// L1 書き戻し後の再リクエストも HIT のまま
+			const r3 = await proxyApp.inject({
+				method: 'GET',
+				url: '/',
+				query: { url: `${host}/?id=7` },
+			});
+			expect(r3.statusCode).toBe(200);
+			expect(r3.headers['x-cache']).toBe('HIT');
+			expect(originHits).toBe(hitsAfter1);
+		});
+
+		test('inMemoryCache: false + sqliteCachePath で SQLite 単独キャッシュとして動作する', async () => {
+			let originHits = 0;
+			app = fastify();
+			app.get('/', (_req, reply) => {
+				originHits++;
+				const content = fs.readFileSync(_dirname + '/htmls/basic.html');
+				reply.header('content-length', content.length);
+				reply.header('content-type', 'text/html');
+				return reply.send(content);
+			});
+			await app.listen({ port });
+
+			const dbPath = join(tempDir, 'solo.sqlite');
+
+			proxyApp = fastify();
+			await proxyApp.register(summalyPlugin, {
+				inMemoryCache: false,
+				inFlightDedup: false,
+				sqliteCachePath: dbPath,
+			});
+			await proxyApp.listen({ port: proxyPort });
+
+			const r1 = await proxyApp.inject({ method: 'GET', url: '/', query: { url: host } });
+			expect(r1.statusCode).toBe(200);
+			expect(r1.headers['x-cache']).toBe('MISS');
+			const hitsAfter1 = originHits;
+
+			const r2 = await proxyApp.inject({ method: 'GET', url: '/', query: { url: host } });
+			expect(r2.statusCode).toBe(200);
+			expect(r2.headers['x-cache']).toBe('HIT');
+			expect(originHits).toBe(hitsAfter1);
+
+			await proxyApp.close();
+			proxyApp = null;
+
+			proxyApp = fastify();
+			await proxyApp.register(summalyPlugin, {
+				inMemoryCache: false,
+				inFlightDedup: false,
+				sqliteCachePath: dbPath,
+			});
+			await proxyApp.listen({ port: proxyPort });
+
+			const r3 = await proxyApp.inject({ method: 'GET', url: '/', query: { url: host } });
+			expect(r3.statusCode).toBe(200);
+			expect(r3.headers['x-cache']).toBe('HIT');
+			expect(originHits).toBe(hitsAfter1);
+		});
+
+		test('エラーレスポンスも再起動後に HIT し、cacheErrorMaxAge: 0 では格納されない', async () => {
+			const targetUrl = `http://localhost:${port + 99}/nonexistent`;
+			const dbPath = join(tempDir, 'error.sqlite');
+
+			proxyApp = fastify();
+			await proxyApp.register(summalyPlugin, {
+				inMemoryCache: false,
+				sqliteCachePath: dbPath,
+				cacheErrorMaxAge: 60,
+			});
+			await proxyApp.listen({ port: proxyPort });
+
+			const r1 = await proxyApp.inject({ method: 'GET', url: '/', query: { url: targetUrl } });
+			expect(r1.statusCode).toBe(500);
+			expect(r1.headers['x-cache']).toBe('MISS');
+
+			await proxyApp.close();
+			proxyApp = null;
+
+			proxyApp = fastify();
+			await proxyApp.register(summalyPlugin, {
+				inMemoryCache: false,
+				sqliteCachePath: dbPath,
+				cacheErrorMaxAge: 60,
+			});
+			await proxyApp.listen({ port: proxyPort });
+
+			const r2 = await proxyApp.inject({ method: 'GET', url: '/', query: { url: targetUrl } });
+			expect(r2.statusCode).toBe(500);
+			expect(r2.headers['x-cache']).toBe('HIT');
+
+			await proxyApp.close();
+			proxyApp = null;
+
+			const zeroDbPath = join(tempDir, 'error-zero.sqlite');
+			proxyApp = fastify();
+			await proxyApp.register(summalyPlugin, {
+				inMemoryCache: false,
+				sqliteCachePath: zeroDbPath,
+				cacheErrorMaxAge: 0,
+			});
+			await proxyApp.listen({ port: proxyPort });
+
+			const rz1 = await proxyApp.inject({ method: 'GET', url: '/', query: { url: targetUrl } });
+			expect(rz1.statusCode).toBe(500);
+			expect(rz1.headers['x-cache']).toBe('MISS');
+
+			const rz2 = await proxyApp.inject({ method: 'GET', url: '/', query: { url: targetUrl } });
+			expect(rz2.statusCode).toBe(500);
+			expect(rz2.headers['x-cache']).toBe('MISS');
+		});
+
+		test('sqliteCachePath 未設定時はファイルを作成せず既存挙動を維持する', async () => {
+			app = fastify();
+			app.get('/', (_req, reply) => {
+				const content = fs.readFileSync(_dirname + '/htmls/basic.html');
+				reply.header('content-length', content.length);
+				reply.header('content-type', 'text/html');
+				return reply.send(content);
+			});
+			await app.listen({ port });
+
+			proxyApp = fastify();
+			await proxyApp.register(summalyPlugin, {
+				inMemoryCache: false,
+				inFlightDedup: false,
+			});
+			await proxyApp.listen({ port: proxyPort });
+
+			const r = await proxyApp.inject({ method: 'GET', url: '/', query: { url: host } });
+			expect(r.statusCode).toBe(200);
+			expect(r.headers['x-cache']).toBeUndefined();
+			expect(readdirSync(tempDir)).toEqual([]);
+		});
+
+		test('破損した SQLite ファイルを指定してもリクエスト処理が継続する', async () => {
+			app = fastify();
+			app.get('/', (_req, reply) => {
+				const content = fs.readFileSync(_dirname + '/htmls/basic.html');
+				reply.header('content-length', content.length);
+				reply.header('content-type', 'text/html');
+				return reply.send(content);
+			});
+			await app.listen({ port });
+
+			const dbPath = join(tempDir, 'corrupt.sqlite');
+			fs.writeFileSync(dbPath, 'corrupt', 'utf8');
+			vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+
+			proxyApp = fastify();
+			await proxyApp.register(summalyPlugin, {
+				inMemoryCache: false,
+				sqliteCachePath: dbPath,
+			});
+			await proxyApp.listen({ port: proxyPort });
+
+			const r = await proxyApp.inject({ method: 'GET', url: '/', query: { url: host } });
+			expect(r.statusCode).toBe(200);
+			expect(r.headers['x-cache']).toBe('MISS');
+		});
+
+		test('不正な sqliteCacheMaxEntries は初期化時に RangeError で reject する', async () => {
+			for (const invalid of [0, -1, 1.5]) {
+				const localApp = fastify();
+				await expect(localApp.register(summalyPlugin, {
+					sqliteCachePath: join(tempDir, 'invalid.sqlite'),
+					sqliteCacheMaxEntries: invalid,
+				})).rejects.toThrow(RangeError);
+				await localApp.close();
+			}
+		});
+	});
+
 	describe('Fastify in-flight dedup (phase4.2)', () => {
 		const proxyPort = port + 1;
 		let proxyApp: FastifyInstance | null = null;
