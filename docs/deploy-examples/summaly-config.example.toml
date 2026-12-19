@@ -50,6 +50,16 @@ uvPath = "/root/.local/bin/uv"          # PATH 上に uv があれば省略可
 # daemonUrl = "http://127.0.0.1:8788"
 # daemonSecret = "..."                  # 推奨: env SUMMALY_CURL_CFFI_SECRET 経由 (デーモン側は SUMMALY_DAEMON_SECRET)
 
+[scraping.home_relay]
+# 自宅回線上の fetch-daemon (--home-relay) を経由する residential egress 経路 (オプトイン)。
+# https: または Tailscale (100.64.0.0/10 / *.ts.net) の http: のみ許可。
+enabled = false
+url = "https://home-relay.<your-domain>.com"
+secret = "..."                          # 推奨: env SUMMALY_HOME_RELAY_SECRET 経由
+# timeoutMs = 30000
+# impersonate = "chrome"
+# onlyOnFallback = true
+
 [scraping.fallback]
 # phase18 hedge race の fallback_ua 経路として並列発火する (旧 phase11.9 cascade を継承)。
 # 省略時 UA は `facebookexternalhit/1.1`。

@@ -430,10 +430,55 @@ uv sync
 - **ストリーミングサイズ上限 + 子プロセスグループ強制終了** — 受信中に `max_bytes` を超過したら即時中断、`timeoutMs` / abort 時は spawn 経路でプロセスグループごと `SIGKILL`、デーモン経路でリクエスト abort
 - 詳細は `tools/curl-cffi-fetcher/README.md` 参照
 
+自宅回線リレー (`home_relay`、オプトイン)
+----------------------------------------------------------------
+
+datacenter IP 全般を拒否するサイト（fail mode J: `nitori-net.jp` 等）を、運用者自身の自宅マシン上で動かした `fetch-daemon --home-relay` 経由で取得するオプトイン経路です。`enabled = false` がデフォルトで、未利用環境では起動チェック・実行時ともに影響しません。
+
+### 設定 (`config.toml`)
+
+```toml
+[scraping.home_relay]
+enabled = true
+url = "https://home-relay.example.com"   # または http://100.64.x.y:8788 / http://<host>.ts.net:8788
+# secret は環境変数 SUMMALY_HOME_RELAY_SECRET 経由が推奨
+timeoutMs = 30000
+impersonate = "chrome"
+onlyOnFallback = true
+```
+
+| 設定キー | 説明 | デフォルト |
+|:--|:--|:--|
+| `enabled` | `home_relay` 経路を有効化 | `false` |
+| `url` | 自宅リレーの URL。**`https:` または Tailscale 範囲（`100.64.0.0/10` / `*.ts.net`）の `http:` のみ許可**（HMAC は本文を暗号化しないため平文インターネット経路を拒否） | （`enabled = true` 時必須） |
+| `secret` | v2 HMAC-SHA256 共有シークレット。env `SUMMALY_HOME_RELAY_SECRET` が優先 | （`enabled = true` 時必須、env 経由可） |
+| `timeoutMs` | リクエスト全体のタイムアウト (ms) | `30000` |
+| `impersonate` | 偽装する TLS フィンガープリント | `"chrome"` |
+| `onlyOnFallback` | `true` なら他経路全滅時・または学習済み champion が `home_relay` のときのみ発火（自宅回線の帯域保護） | `true` |
+
+### 自宅側セットアップ（Tailscale / Cloudflare Tunnel）
+
+1. 自宅マシンで `cd tools/curl-cffi-fetcher && uv sync` を実行
+2. v2 HMAC シークレットを生成し、`SUMMALY_HOME_RELAY_SECRET` に設定して `--home-relay` 付きで起動:
+   ```bash
+   export SUMMALY_HOME_RELAY_SECRET="$(openssl rand -hex 32)"
+   # 例: Tailscale 経由 (loopback のみで待受け、tailscale serve または Tailscale IP を使用)
+   uv run --no-sync fetch-daemon --home-relay --host 100.64.x.y --port 8788
+   # 例: Cloudflare Tunnel 経由 (cloudflared が localhost:8788 へ転送)
+   uv run --no-sync fetch-daemon --home-relay --host 127.0.0.1 --port 8788
+   ```
+3. `--home-relay` は以下を自動有効化します:
+   - `--strict-public-ip`: `SUMMALY_ALLOW_PRIVATE_IP` を常に無視し、`assert_public_ip` + `CURLOPT_RESOLVE` 固定を強制
+   - `--require-auth`: loopback / UDS でも `SUMMALY_HOME_RELAY_SECRET`（または `SUMMALY_DAEMON_SECRET`）未設定なら起動拒否
+   - `--deny-local-nic`: 外部サービスへ問い合わせず、OS 情報から検出した自ホストのグローバル IPv4 / IPv6 プレフィックス（既定 `/64`）を拒否リストへ自動反映（定期再検出）
+   - 同時実行上限 `4`・レート制限 `60 req/min`（超過時 HTTP `429`）
+4. ルータ管理画面等の WAN IP ヘアピン対策が必要な場合は、静的 `--deny-cidrs`（環境変数 `SUMMALY_DENY_CIDRS` も可）またはオプトインの `--wan-ip-url https://...`（既定無効、5 分ごとに再検出）を併用できます。
+5. `nitori` プラグインは `home_relay` が有効な場合に `home_relay` 経由で OCC API を呼び出します（`curl_cffi` と両方有効時は `home_relay` を優先）。
+
 経路学習キャッシュ
 ----------------------------------------------------------------
 
-ドメイン (host + path prefix 1〜2 段) ごとに「成功した取得経路」(`default` / `fallback_ua` / `proxy` / `curl_cffi`) を学習し、JSONL で永続化する仕組みです。次回以降のリクエストでは学習した経路を champion として最初に発火することで無駄な待ち時間・失敗を回避します。
+ドメイン (host + path prefix 1〜2 段) ごとに「成功した取得経路」(`default` / `fallback_ua` / `proxy` / `curl_cffi` / `home_relay`) を学習し、JSONL で永続化する仕組みです。次回以降のリクエストでは学習した経路を champion として最初に発火することで無駄な待ち時間・失敗を回避します。
 
 - `scpaping()` に統合済: 学習済み経路を champion 選択 → hedged race 結果の即時記録 → Summary 層 thin 判定 → N 連続失敗で entry 破棄 → 3 つの異なる pathKey で成功したら host レベル昇格
 - Fastify モードでは `[scraping.strategy_cache] enabled = true` (デフォルト) で自動インスタンス化

@@ -92,6 +92,17 @@ uvPath = "/root/.local/bin/uv"                            # summaly実行ユー�
 # daemonUrl = "http://127.0.0.1:8788"                        # TCP loopback で接続する場合
 # daemonSecret = "..."                                       # 推奨: env SUMMALY_CURL_CFFI_SECRET 経由 (デーモン側は SUMMALY_DAEMON_SECRET)
 
+[scraping.home_relay]
+# 自宅回線上の fetch-daemon (--home-relay) を経由する residential egress 経路 (fail mode J 対策、オプトイン)。
+# Tailscale (100.64.0.0/10 / *.ts.net) または Cloudflare Tunnel (https:) 経由の接続を前提とする。
+# 未利用なら enabled = false のまま（起動チェック・実行時とも影響なし）。
+enabled = false
+url = "https://home-relay.<your-domain>.com"
+secret = "..."                                               # 推奨: env SUMMALY_HOME_RELAY_SECRET 経由
+# timeoutMs = 30000
+# impersonate = "chrome"
+# onlyOnFallback = true                                      # true: 他経路全滅時 or champion=home_relay 時のみ発火
+
 [scraping.fallback]
 # Bot block 検出時に別 UA で経路として並列発火する (phase11.9 → phase18 で hedge race 対象経路に変更)。
 # `SummalyBot` 文字列を WAF が弾くサイト (`playing-games.com` 等) を救援する用途。

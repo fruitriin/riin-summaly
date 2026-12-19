@@ -41,6 +41,24 @@ SUMMALY_DAEMON_SECRET="$(openssl rand -hex 32)" \
 - `POST /fetch` は `Content-Type: application/json` 必須（以外は `415`）、受信ボディは上限 `10 MiB`、ハンドラ読取タイムアウトは `10 秒`
 - 切断時挙動: Node 側が hedge 等で中断しても進行中の libcurl 取得自体は完了/timeout まで継続するが、完了時にクライアントが切断済みなら応答を書き込まず破棄する。Node 側は送信する `timeout` を `min(responseTimeout, cfg.timeoutMs, operationTimeout)` 以下に揃える
 
+### 自宅リレー向け安全オプション (`--home-relay`)
+
+```sh
+SUMMALY_HOME_RELAY_SECRET="$(openssl rand -hex 32)" \
+  uv run --no-sync fetch-daemon --home-relay --host 127.0.0.1 --port 8788
+```
+
+- `--home-relay`: 以下のプリセットを一括適用（`SUMMALY_HOME_RELAY_SECRET` → `SUMMALY_DAEMON_SECRET` の順でシークレット解決）
+  - `--strict-public-ip`: `SUMMALY_ALLOW_PRIVATE_IP` を無視して常に `assert_public_ip()` を強制
+  - `--require-auth`: loopback / UDS でもシークレット未設定なら起動を拒否
+  - `--deny-local-nic`: 外部サービスへ問い合わせず OS 情報（`/proc/net/if_inet6` / `ip` / `ifconfig`）から自ホストのグローバル IPv4 / IPv6 プレフィックスを検出し拒否リストへ定期反映
+  - 既定 `--max-concurrency 4`・`--rate-limit-per-min 60`（認証通過後に判定し、超過時は HTTP `429`）
+- `--deny-cidrs <cidrs>`: 追加で拒否する静的 CIDR（カンマ区切り、環境変数 `SUMMALY_DENY_CIDRS` からも読込）
+- `--ipv6-prefix-len <n>`: `--deny-local-nic` で拒否するグローバル IPv6 プレフィックス長（既定 `64`）
+- `--wan-ip-url <https-url>`: オプトイン（**既定無効**）で自宅 WAN IP を定期検出する HTTPS URL。未指定なら外部への問い合わせを一切行わない。取得失敗時は直前の WAN IP を保持する
+- `--deny-refresh-interval <sec>`: `--wan-ip-url` の再検出間隔秒（既定 `300`）
+- `--rate-limit-per-min <n>`: 毎分あたりの `POST /fetch` 上限（`0` で無制限）
+
 ## セキュリティ
 
 - 各リダイレクトホップで `https:` スキーム検証 + `assert_public_ip()` による public unicast 検証（国際化ドメイン名は IDNA/punycode ASCII へ正規化してから DNS 検証と `CurlOpt.RESOLVE` の両方に使用）
