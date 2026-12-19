@@ -63,7 +63,7 @@ phase 番号は **着手順**（数値が小さいほど先）。同じ大番号
 | 中 | 22.2 | [docs/plans/phase22.2-curl-cffi-daemon-and-impersonate.md](docs/plans/phase22.2-curl-cffi-daemon-and-impersonate.md) — `fetch.py` の `CURLOPT_RESOLVE` IP 固定＋impersonate 更新＋HTTP/1.1 フォールバック、および `tools/curl-cffi-fetcher` 常駐デーモン化（UDS `http://unix:` / TCP、v2 HMAC＋nonce 認証） | M〜L | 未着手 |
 | 中 | 22.3 | [docs/plans/phase22.3-sqlite-persistent-cache.md](docs/plans/phase22.3-sqlite-persistent-cache.md) — Node 標準 `node:sqlite` によるオプトイン L2 永続キャッシュ（`[summaly.cache].sqlitePath`、デフォルト無効、遅延バッチ書き込み、`inMemory = false` 単独動作対応） | M | 未着手（前提: phase21.2） |
 | 低 | 23.1 | [docs/plans/phase23.1-home-relay-egress.md](docs/plans/phase23.1-home-relay-egress.md) — 自宅回線リレー経路（`[scraping.home_relay]`、**デフォルト `enabled = false`**）。phase22.2 デーモン＋`CURLOPT_RESOLVE`＋v2 HMAC＋動的 WAN IP / IPv6 プレフィックス拒否で fail mode J を救援 | M〜L | 未着手（前提: phase22.2） |
-| 低 | 23.2 | [docs/plans/phase23.2-cf-browser-rendering-fallback.md](docs/plans/phase23.2-cf-browser-rendering-fallback.md) — Cloudflare Browser Rendering フォールバック（`[scraping.browser_render]`、**デフォルト `enabled = false`**）。HTTP 200 + thin 時のみ `<head>` 描画（Worker 側 KV 日次上限＋完了時 phase15.1 取り下げ） | M〜L | 未着手（Step 1 GO/NO-GO 実機確認から） |
+| 低 | 23.2 | [docs/plans/phase23.2-cf-browser-rendering-fallback.md](docs/plans/phase23.2-cf-browser-rendering-fallback.md) — Cloudflare Browser Rendering フォールバック（`[scraping.browser_render]`、**デフォルト `enabled = false`**）。HTTP 200 + thin 時のみ `<head>` 描画（Worker 側 Durable Object によるブラウザ時間の日次上限＋完了時 phase15.1 取り下げ） | M〜L | 未着手（Step 1 机上調査は条件付き GO。実機計測に Browser Run - Edit 権限の API トークンが必要） |
 
 ### 将来検討メモ (Plan は未起票)
 

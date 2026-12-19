@@ -5,42 +5,54 @@
 `react-helmet` / `vue-meta` 等でクライアント側 JS 実行後にしか `<meta property="og:...">` を生成しない SPA サイト（fail mode I）は、HTML スクレイプや `curl_cffi` だけでは `title` / `description` / `thumbnail` が空の thin レスポンスになる。
 
 [phase15.1-playwright-fallback.md](phase15.1-playwright-fallback.md) では自前 VPS 上での Playwright 実行を検討していたが、Vultr VPS に常駐 Chromium を載せるとメモリ要件・ゾンビプロセス管理・セキュリティ隔離の負担が大きい。
-一方、すでに運用中の Cloudflare Workers には **Cloudflare Browser Rendering（Workers binding / REST API、無料枠 10 分/日）** があり、VPS のメモリ消費ゼロ・サンドボックス隔離済み環境で `<head>` だけを描画して返却できる。
+一方、すでに運用中の Cloudflare Workers には **Cloudflare Browser Rendering（2026 年に「Browser Run」へ改名。Workers binding / REST API、Free プランで 10 分/日）** があり、VPS のメモリ消費ゼロ・サンドボックス隔離済み環境で `<head>` だけを描画して返却できる。
 
 ## ゴール
 
 - **デフォルト無効（`[scraping.browser_render].enabled = false`）** のオプトイン最終フォールバックとして、Cloudflare Browser Rendering 経由で JS 実行後の `<head>` HTML（または抽出済み OGP JSON）を取得できる経路を追加する
 - **無料枠を枯渇させない厳格な発火ゲート**: 通常の hedged race では発火させず、**他経路が 200 を返したが `isThinSummary === true`（OGP・title ともに欠損の SPA シェル）だった場合のみ** 1 回だけ起動する設計にする
-- 日次コール数上限 (`dailyLimit`) とホスト単位ネガティブキャッシュで課金・クォータ超過を構造的に防止する
+- ブラウザ時間の日次上限 (`dailyBrowserSeconds`) とホスト単位ネガティブキャッシュで課金・クォータ超過を構造的に防止する
 
 ## 非ゴール
 
 - 通常の HTML サイトや bot block（403 / 500）サイトへの無差別適用（それらは既存 4 経路＋phase23.1 の責務）
 - ページ全体のスクリーンショット取得やフル DOM スクレイピング（`<head>` 内メタ抽出のみ）
-- Paid プランへの自動課金が発生する運用（無料枠内＋summaly 側 `dailyLimit` ハードキャップで制御）
+- Paid プランへの自動課金が発生する運用（無料枠内＋summaly 側と Worker 側の `dailyBrowserSeconds` ハードキャップで制御）
 
 ## 設計詳細
 
 ### 1. Worker 側エンドポイント (`tools/cf-browser-worker/` または既存 `tools/cf-proxy-worker/` 拡張)
 - 既存 `tools/cf-proxy-worker/` の HMAC-SHA256 認証＋±5 分タイムスタンプ窓＋`https:` 限定をそのまま流用
 - 専用エンドポイント（例: `GET /render?url=<encoded>`）または独立 Worker `tools/cf-browser-worker/`（既存 proxy Worker の Free プラン制限・デプロイ頻度と分離するなら独立 Worker 推奨）
+- **描画の呼び出し方**（Step 1 の机上調査で第一案を変更）:
+  - **第一案: Worker 内で browser binding の `env.BROWSER.quickAction("content", ...)`（Quick Actions の `/content`）を使う**。API トークンが要らず、同時ブラウザ数の課金もない（`compatibility_date` 2026-03-24 以降）
+    - 不要リソースの遮断は `rejectResourceTypes: ["image", "font", "media"]` などの宣言で行う
+    - 待ち合わせは `gotoOptions.waitUntil: "domcontentloaded"` と `waitForSelector: 'meta[property="og:title"]'`（最大 5 秒）で行う
+    - 返るのは JS 実行後の HTML 全体なので、Worker 側で `<head>` を切り出して 256 KiB に切り詰め、JSON で `{ status, final_url, head_html, browser_ms }` を返す（`browser_ms` は応答ヘッダ `X-Browser-Ms-Used`）
+  - 第二案: `@cloudflare/puppeteer` の Browser Sessions（`document.head.outerHTML` だけを取るなど細かく制御できるが、Free では新規ブラウザの起動が 20 秒に 1 回、同時 3 まで）
+- **Free プランの制限**（2026-12 時点の公式ドキュメントによる）:
+  - ブラウザ稼働時間 10 分/日（UTC 0 時リセット）。超えると次の UTC の日まで 429 を返す
+  - Quick Actions は 10 秒に 1 回まで。超えると 429 を返す
+  - Paid は月 10 時間まで込み、超過は 0.09 ドル/時間
 - **Worker 側の日次上限強制（summaly 再起動耐性）**:
-  - summaly 側の in-memory `dailyLimit` カウンタはプロセス再起動で 0 に戻るため、**Worker 側にも Cloudflare KV（または Durable Object）による UTC 日付キー (`quota:YYYY-MM-DD`, TTL 48h) の日次カウンタ** を持たせ、上限超過時は HTTP 429 で確実に遮断する
-  - ※Workers Rate Limiting binding は 10 秒 / 60 秒の短期窓専用であり日次上限には使えないため採用しない。KV の現行無料枠（1 日の書き込み上限回数）は Step 1 の GO/NO-GO 時点で最新仕様を実測確認する
-- 描画の軽量化（無料枠のブラウザ時間消費を最小化）:
-  - 画像・フォント・動画・広告・アナリティクス等の不要リソースを `page.setRequestInterception` で abort（HTML + script + XHR/fetch のみ許可）
-  - `waitUntil: 'domcontentloaded'` + `<meta property="og:title">` 出現待ち（最大 5 秒タイムアウト）
-  - 取得するのは **`document.head.outerHTML` のみ**（最大 256 KiB）とし、JSON で `{ status, final_url, head_html }` を返却して即座にページをクローズ
+  - summaly 側の in-memory カウンタはプロセス再起動で 0 に戻るため、Worker 側にも UTC 日付ごとの日次カウンタを持たせ、上限を超えたら 429 で遮断する
+  - **数えるのは回数ではなくブラウザ時間（`X-Browser-Ms-Used` の合計）にする**。OGP のない SPA では `og:title` 待ちの 5 秒を毎回使い切るため、1 回 6〜10 秒かかりうる。回数で 100 回/日にすると、最悪 600〜1,000 秒になり Free の 600 秒を超える。既定は 480 秒/日（2 割の余裕を残す）とする
+  - **カウンタの保存先は Durable Objects（SQLite バックエンド、Free で使える）を推奨する**。KV は結果整合性（他拠点への反映に 60 秒以上かかることがある）で read-modify-write が atomic でなく、同じキーへの書き込みも毎秒 1 回までのため、近似でよい場合に限る（Free 枠: 書き込み 1,000/日）
+  - Free プランでは Cloudflare 自身の 10 分上限が課金を防ぐ最後の守りになるので、Worker 側カウンタが本当に必要になるのは Paid にしたとき。それでも Free の枠を summaly 以外の用途と分け合うために持つ
+  - ※Workers Rate Limiting binding は 10 秒 / 60 秒の短期窓専用であり日次上限には使えないため採用しない
+- **救えないサイトがある**: Browser Run の通信は常に bot として識別され、`cf-brapi-*` ヘッダと Web Bot Auth の署名（`Signature` / `Signature-Input`）が必ず付く。対象サイトは WAF でこれを拒否できるため、Cloudflare Bot Management の配下にある SPA（fail mode J の類）は救えない可能性が高い
 
 ### 2. summaly 側の発火条件（超限定トリガー）
 - 既存の `hedgedRace` には混ぜず、**`summaly()` の `isThinSummary(summary) === true` 判定後** にだけ発火する後段フォールバックとする:
   1. `[scraping.browser_render].enabled === true`
   2. 対象 URL が `https:` かつプラグイン未マッチの汎用パス（または明示許可）
   3. 既存取得が HTTP 200 だったが `isThinSummary === true`（SPA シェル疑い）
-  4. 日次カウンタ `< dailyLimit`（デフォルト `100` 回/日、UTC 0 時リセット）
+  4. 日次カウンタが上限未満（ブラウザ時間で数える。既定 480 秒/日、UTC 0 時リセット。summaly 側でも `X-Browser-Ms-Used` を足し上げて事前に止める）
+  4.5 同時に発火させない（Free の Quick Actions は 10 秒に 1 回のため、summaly 側で直列化し、同じ URL は in-flight で 1 本にまとめる）
   5. ホスト単位の「ブラウザ描画しても thin だった」ネガティブキャッシュ（TTL 24 時間）に未登録
 - 描画後の `head_html` を既存の `parseGeneral()` へ流して `Summary` を生成（XSS / URL sanitize / 既存パイプラインをそのまま通す）
 - 描画結果も依然として thin だった場合はネガティブキャッシュへ登録し、同じ非 OGP サイトで無料枠を浪費しない
+- Worker や Cloudflare が返す 429 は「エラー」ではなく「静かにスキップ」として扱う。日次上限による 429（その日はもう呼ばない）とレート上限による 429（10 秒ほど空ける）は、Worker の応答本文で区別する
 
 ### 3. 設定スキーマ (`config.example.toml` / `bin/config-loader.ts` / `bin/healthcheck.ts`)
 ```toml
@@ -51,16 +63,18 @@ enabled = false
 url = "https://summaly-browser.<your>.workers.dev"
 # secret は環境変数 SUMMALY_BROWSER_RENDER_SECRET 経由が推奨
 timeoutMs = 15000
-dailyLimit = 100
+dailyBrowserSeconds = 480
 ```
 
 ## 実装ステップ
 
 ### Step 1: GO/NO-GO 実機検証 (S)
-- [ ] Cloudflare Browser Rendering の現行無料枠・利用条件、**Cloudflare KV の最新無料枠（日次書き込み回数上限）**、および代表 SPA サイト 2〜3 件での `<head>` 取得所要時間（1〜3 秒で収まるか）を確認
+- [x] 机上調査（2026-12-20）: Browser Run の Free / Paid の上限と料金、KV と Durable Objects の Free 枠を公式ドキュメントで確認し、上の設計詳細に反映した。机上の判定は **条件付き GO**（日次上限をブラウザ時間で数え、Free のレート上限に合わせて直列化すること）
+- [ ] 実機計測: Worker を deploy せずに、REST の `POST /accounts/{id}/browser-run/content`（または `cf browser-run quick-action content`）を代表 SPA 2〜3 件に向けて実行し、`X-Browser-Ms-Used` と所要時間を記録する。`rejectResourceTypes`・`waitForSelector` の効果と、OGP のないサイトで `waitForSelector` が時間切れになったときにエラーになるか HTML を返すかも確かめる
+  - 準備: アカウント ID と、アカウント単位で **`Browser Run - Edit`** の権限を付けた API トークン（運用者が作成する）。計測した分は当日の 10 分枠から引かれる
 
 ### Step 2: Worker 実装 (`tools/cf-browser-worker/`) (M)
-- [ ] HMAC 認証＋**KV（または Durable Object）による Worker 側日次上限強制**＋リソース遮断（画像/フォント/動画ブロック）＋`<meta property="og:title">` 待機＋`head_html` 返却の Worker を実装
+- [ ] HMAC 認証＋**Durable Object によるブラウザ時間の日次上限強制**＋`quickAction("content")`（リソース遮断・`og:title` 待機）＋`<head>` 切り出しと `head_html` 返却の Worker を実装
 - [ ] `README.md` / `wrangler.toml` 整備・`tsc --noEmit` 通過
 
 ### Step 3: summaly 本体への後段フォールバック統合 (M)
@@ -69,7 +83,7 @@ dailyLimit = 100
 - [ ] `bin/config-loader.ts` / `bin/healthcheck.ts` / `config.example.toml` / `docs/deploy-examples/` 更新
 
 ### Step 4: テスト・ドキュメント・`phase15.1` 取り下げ・品質ゲート (S〜M)
-- [ ] `test/browser-render-fallback.test.ts` 追加（thin 時のみ発火・非 thin 時は非発火・`dailyLimit` 超過時スキップ・Worker 429 応答の扱い・ネガティブキャッシュ・HMAC 署名・`enabled=false` 無影響）
+- [ ] `test/browser-render-fallback.test.ts` 追加（thin 時のみ発火・非 thin 時は非発火・日次上限超過時スキップ・直列化・日次とレートの 429 の区別・ネガティブキャッシュ・HMAC 署名・`enabled=false` 無影響）
 - [ ] [phase15.1-playwright-fallback.md](phase15.1-playwright-fallback.md) に「phase23.2 で代替済み・取り下げ」を明記し、`TODO.md` からも取り下げ・アーカイブへ移動する
 - [ ] `docs/SETUP.md` / `docs/knowhow/spa-dynamic-ogp-unfixable.md` / `CHANGELOG.md` 更新
 - [ ] 全検証通過
@@ -78,7 +92,7 @@ dailyLimit = 100
 
 - 通常 OGP 付き HTML では `browser_render` が一切呼ばれないこと
 - 空 `<head>` の SPA シェル HTML に対してのみ `browser_render` が 1 回呼ばれ、描画後 `<head>` から OGP が抽出されること
-- `dailyLimit` 到達後およびネガティブキャッシュ HIT 時は外部リクエストが発生しないこと
+- 日次上限到達後およびネガティブキャッシュ HIT 時は外部リクエストが発生しないこと
 
 ## サイズ見積もり
 
