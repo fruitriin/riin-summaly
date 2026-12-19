@@ -1,10 +1,5 @@
 /**
- * 既定の Chrome 系ブラウザ UA。
- * 一部サイト（産経新聞、AbemaTV 等）はボット UA だとレスポンスが変化するため、
- * プラグイン側で `scpaping(url, { userAgent: BROWSER_UA, ... })` のように上書きする。
- *
- * バージョン番号はサイト側がより新しいバージョンを要求し始めたら更新する反応的方針。
- * 最終更新: 2026-05-03（Chrome 130 stable）
+ * 既定の Chrome 系ブラウザ UA（利用者が `userAgent` オプション等に指定する用途）。
  */
 export const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
 
@@ -18,7 +13,7 @@ export const FACEBOOK_BOT_UA = 'facebookexternalhit/1.1 (+http://www.facebook.co
 
 /**
  * X (旧 Twitter) のリンクプレビュー bot の UA。
- * X 本体は `SummalyBot` UA には OGP を返さず、この UA には本文と画像入りの OGP を返す。
- * `twitter` プラグインが `pinnedUserAgent` に固定して使う (phase20.6)。
+ * X 本体は `SummalyBot` UA には OGP を返さず、この UA には本文と画像入りの OGP を返す (`twitter` プラグインが
+ * `pinnedUserAgent` に固定して使う、phase20.6)。また小説サイト (`syosetu` / `kakuyomu`) の PV 除外にも使う。
  */
 export const TWITTER_BOT_UA = 'Twitterbot/1.0';

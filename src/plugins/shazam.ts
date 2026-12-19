@@ -30,11 +30,12 @@ export function test(url: URL): boolean {
 /** `/track/<id>` URL をロケール接頭辞付きで組み直す (クエリは落とす)。URL 側のロケールを優先 */
 export function buildTrackUrl(url: URL, lang?: string | null): string {
 	const m = TRACK_PATH.exec(url.pathname);
-	const locale = [m?.[1], lang].find(l => l != null && LOCALE.test(l));
-	return `${url.origin}${locale ? `/${locale.toLowerCase()}` : ''}/track/${m?.[2]}`;
+	if (m == null) return url.href;
+	const locale = [m[1], lang].find(l => l != null && LOCALE.test(l));
+	return `${url.origin}${locale ? `/${locale.toLowerCase()}` : ''}/track/${m[2]}`;
 }
 
 export async function summarize(url: URL, opts?: GeneralScrapingOptions): Promise<Summary | null> {
 	const res = await scpaping(buildTrackUrl(url, opts?.lang), { ...opts, pinnedUserAgent: FACEBOOK_BOT_UA });
-	return await parseGeneral(url, res);
+	return await parseGeneral(res.response.url || url, res, opts);
 }

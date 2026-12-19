@@ -494,4 +494,10 @@ describe('composeEmbedHtml', () => {
 		expect(html).not.toMatch(/<script>alert/);
 		expect(html).toContain('&lt;script&gt;');
 	});
+
+	test('getKakuyomuGenreName は Object.prototype キーを誤って返さない', async () => {
+		const { getKakuyomuGenreName } = await import('@/utils/kakuyomu-genres.js');
+		expect(getKakuyomuGenreName('toString')).toBe('その他');
+		expect(getKakuyomuGenreName('constructor')).toBe('その他');
+	});
 });

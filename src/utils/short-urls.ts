@@ -6,6 +6,7 @@
  * - `amzn.to` / `amzn.asia` / `a.co` → Amazon 商品ページ
  * - `w.wiki` → Wikipedia 記事ページ
  * - `spotify.link` → Spotify ページ（branchio 経由のディープリンク）
+ * - `sqex.to` → Square Enix e-STORE 商品ページ
  */
 export const KNOWN_SHORT_HOSTS = new Set<string>([
 	'youtu.be',
@@ -14,4 +15,5 @@ export const KNOWN_SHORT_HOSTS = new Set<string>([
 	'a.co',
 	'w.wiki',
 	'spotify.link',
+	'sqex.to',
 ]);

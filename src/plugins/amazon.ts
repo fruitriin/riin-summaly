@@ -1,31 +1,14 @@
 import type { GeneralScrapingOptions } from '@/general.js';
 import summary from '@/summary.js';
 import { scpaping } from '@/utils/got.js';
+import { pickHttpsUrl } from '@/utils/scaled-iframe-embed.js';
 
 export const name = 'amazon';
 
-/**
- * Amazon ホスト名の正規表現。`amazon.co.jp` (bare) と `www.amazon.co.jp` の両方をマッチさせる。
- *
- * Amazon は両形式を運用しており、ユーザーが SNS で共有する URL には `www.` が付かないことも多い。
- * bare 形式が general パスに流れると URL 正規化 (`normalizeAmazonUrl`) を経由せず、長い ref query
- * 付きで proxy fallback まで届かない事故が起きるため、両形式をまとめて plugin で受ける。
- *
- * `^(?:www\\.)?amazon\\.<TLD>$` の anchored 形にすることで `aws.amazon.com` 等の AWS サブドメインを
- * 誤マッチさせない（plugin の責務は商品ページ専用）。
- */
-const AMAZON_HOST = /^(?:www\.)?amazon\.(?:com|co\.jp|ca|com\.br|com\.mx|co\.uk|de|fr|it|es|nl|cn|in|au)$/;
-
-/**
- * Amazon 短縮 URL ホスト。
- *
- * Vultr Tokyo IP からの amzn.asia GET は Amazon が 301 リダイレクトを返さず **200 + 軽量
- * preview HTML** を返してしまい (`og:title="Amazon"`, `og:image=previewdoh/amazon.png`)、
- * resolveRedirect 経由でも `www.amazon.co.jp` に解決されない。これを amazon plugin で扱うため、
- * 短縮ホストもマッチさせて summarize() 内で final URL から ASIN 抽出 → canonical 化 → 再 scpaping
- * する経路を追加する。
- */
+const AMAZON_HOST = /^(?:www\.)?amazon\.(?:com|co\.jp|ca|com\.br|com\.mx|co\.uk|de|fr|it|es|nl|cn|in|com\.au|au)$/;
 const AMAZON_SHORT_HOST = /^(?:amzn\.asia|amzn\.to|a\.co)$/;
+const DP_ASIN_RE = /\/dp\/([A-Z0-9]{10})(?:\/|$)/i;
+const GP_ASIN_RE = /\/gp\/product\/([A-Z0-9]{10})(?:\/|$)/i;
 
 export function test(url: URL): boolean {
 	return AMAZON_HOST.test(url.hostname) || AMAZON_SHORT_HOST.test(url.hostname);
@@ -56,8 +39,8 @@ export function test(url: URL): boolean {
 export function normalizeAmazonUrl(url: URL): URL {
 	// `/dp/<asin>` または `/gp/product/<asin>` を任意の位置から拾う。
 	// 両方マッチした場合は `/dp/` を優先（標準パス、`/gp/product/` は古い形式）。
-	const dpMatch = /\/dp\/([A-Z0-9]{10})(?:\/|$)/i.exec(url.pathname);
-	const gpMatch = /\/gp\/product\/([A-Z0-9]{10})(?:\/|$)/i.exec(url.pathname);
+	const dpMatch = DP_ASIN_RE.exec(url.pathname);
+	const gpMatch = GP_ASIN_RE.exec(url.pathname);
 	const asin = (dpMatch ?? gpMatch)?.[1];
 	if (asin == null) return url;
 	const normalized = new URL(url.href);
@@ -92,6 +75,11 @@ export async function summarize(url: URL, opts?: GeneralScrapingOptions): Promis
 	// 薄い結果でも summary を返す形）。
 	if (AMAZON_SHORT_HOST.test(url.hostname) && normalized.href === url.href) {
 		const firstRes = await scpaping(url.href, opts);
+		// すでにリダイレクト先で十分な商品ページ HTML が取れていれば 2 回目のスクレイプを省く
+		const firstParsed = parseAmazonHtml(firstRes.$);
+		if (firstRes.$('#title').text().trim() !== '' && firstRes.$('#landingImage').attr('src')) {
+			return firstParsed;
+		}
 		// final URL (Got が記録するリダイレクト解決後の URL) から ASIN を抽出してみる
 		let finalUrl: URL;
 		try {
@@ -105,7 +93,7 @@ export async function summarize(url: URL, opts?: GeneralScrapingOptions): Promis
 			normalized = reNormalized;
 		} else {
 			// ASIN 抽出失敗 (preview HTML のまま) → 最初に取った HTML をパース
-			return parseAmazonHtml(firstRes.$);
+			return firstParsed;
 		}
 	}
 
@@ -138,40 +126,39 @@ export function parseAmazonHtml($: import('cheerio').CheerioAPI): summary {
 		|| '';
 
 	const description =
-		$('#productDescription').text() ||
-		$('meta[property="og:description"]').attr('content') ||
-		$('meta[name="description"]').attr('content');
+		$('#productDescription').text().trim() ||
+		$('meta[property="og:description"]').attr('content')?.trim() ||
+		$('meta[name="description"]').attr('content')?.trim();
 
-	// Prime Video (`/gp/video/detail/<asin>`) は商品ページ DOM (`#landingImage`) も OGP も持たず、
-	// hero 画像が `<img data-testid="base-image" loading="eager" alt="...">` として埋まっている。
-	// `loading="eager"` のものが ATF (above-the-fold) の hero で、`loading="lazy"` のサムネイル群と
-	// 区別できる。`elementtiming="dv-web-timing-atfVisible"` も同義だが selector は短い方を採用。
 	const thumbnail: string | undefined =
 		$('#landingImage').attr('src') ||
 		$('meta[property="og:image"]').attr('content') ||
 		$('img[data-testid="base-image"][loading="eager"]').first().attr('src');
 
-	const playerUrl =
+	const rawPlayerUrl =
 		$('meta[property="twitter:player"]').attr('content') ||
 		$('meta[name="twitter:player"]').attr('content');
+	const playerUrl = pickHttpsUrl(rawPlayerUrl);
 
-	const playerWidth =
+	const playerWidthRaw =
 		$('meta[property="twitter:player:width"]').attr('content') ||
 		$('meta[name="twitter:player:width"]').attr('content');
+	const playerWidthParsed = playerWidthRaw ? parseInt(playerWidthRaw, 10) : NaN;
 
-	const playerHeight =
+	const playerHeightRaw =
 		$('meta[property="twitter:player:height"]').attr('content') ||
 		$('meta[name="twitter:player:height"]').attr('content');
+	const playerHeightParsed = playerHeightRaw ? parseInt(playerHeightRaw, 10) : NaN;
 
 	return {
 		title: title ? title.trim() : null,
 		icon: 'https://www.amazon.com/favicon.ico',
-		description: description ? description.trim() : null,
+		description: description || null,
 		thumbnail: thumbnail ? thumbnail.trim() : null,
 		player: {
-			url: playerUrl || null,
-			width: playerWidth ? parseInt(playerWidth) : null,
-			height: playerHeight ? parseInt(playerHeight) : null,
+			url: playerUrl,
+			width: Number.isFinite(playerWidthParsed) && playerWidthParsed > 0 ? playerWidthParsed : null,
+			height: Number.isFinite(playerHeightParsed) && playerHeightParsed > 0 ? playerHeightParsed : null,
 			allow: playerUrl ? ['fullscreen', 'encrypted-media'] : [],
 		},
 		sitename: 'Amazon',

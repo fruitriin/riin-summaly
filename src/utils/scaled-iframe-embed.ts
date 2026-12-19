@@ -43,8 +43,8 @@ export function renderScaledIframeEmbed(input: ScaledIframeEmbedInput): string {
 	const w = Number.isFinite(input.aspectW) && input.aspectW > 0 ? input.aspectW : 16;
 	const h = Number.isFinite(input.aspectH) && input.aspectH > 0 ? input.aspectH : 9;
 	const rw = Number.isFinite(input.renderWidth) && input.renderWidth > 0 ? Math.round(input.renderWidth) : 900;
-	// 内部 iframe の描画高さ = renderWidth × (h/w)。
-	const innerHeight = Math.round(rw * (h / w));
+	// 内部 iframe の描画高さ = renderWidth × (h/w)。極端な横長比での 0px (CSS ゼロ除算) を防ぐ。
+	const innerHeight = Math.max(1, Math.round(rw * (h / w)));
 
 	if (urlSafe == null) {
 		return fallbackHtml(titleSafe);

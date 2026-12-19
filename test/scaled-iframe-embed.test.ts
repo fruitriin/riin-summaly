@@ -43,6 +43,12 @@ describe('renderScaledIframeEmbed', () => {
 		expect(html).toContain('scale(min(calc(100cqi / 900px), calc(100cqb / 506px)))');
 	});
 
+	test('極端な横長アスペクト比でも renderHeight が 1px 未満 (0 除算) にならない', () => {
+		const html = renderScaledIframeEmbed({ src: PREVIEW, title: null, aspectW: 10000, aspectH: 1, renderWidth: 900 });
+		expect(html).toContain('height: 1px');
+		expect(html).not.toContain('/ 0px');
+	});
+
 	test('src が null / 非 https ならフォールバック (iframe 無し)', () => {
 		const noUrl = renderScaledIframeEmbed({ src: '', title: 't', aspectW: 16, aspectH: 9, renderWidth: 900 });
 		expect(noUrl).not.toContain('<iframe');

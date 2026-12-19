@@ -1,31 +1,23 @@
 import type Summary from '@/summary.js';
-import { parseGeneral, type GeneralScrapingOptions } from '@/general.js';
-import { scpaping } from '@/utils/got.js';
+import { general, type GeneralScrapingOptions } from '@/general.js';
 import { FACEBOOK_BOT_UA } from '@/utils/user-agents.js';
 
 export const name = 'nintendo-store';
 
 /**
- * My Nintendo Store (`store-jp.nintendo.com` および将来の `store.nintendo.com`) のプラグイン。
- *
- * Nintendo Store は **Akamai Bot Manager の JS challenge** を入れていて、`Mozilla/5.0` ブラウザ UA や
- * `Twitterbot` / `Discordbot` UA で叩くと `*-wr.nintendo.com/?c=ncl&...kupver=akamai-5.0.1` という
- * challenge ページに redirect される (skill `/url-preview-check` の Phase 3 fail mode G)。
- *
- * しかし **`facebookexternalhit/1.1` と `Slackbot-LinkExpanding`** UA は allowlist されていて、
- * フル HTML (502 KB、og:title / og:image / og:description / og:site_name 完備) が返る。
- *
- * 「Akamai が SNS bot を一部許可している」のは「Nintendo は SNS で share されたい」 = OGP を意図的に
- * 整備していることの裏返しなので、SummalyBot から `facebookexternalhit` UA に切り替えて取得するのは
- * Nintendo の意図に沿う使い方として採用 (UA fallback と同じ倫理判断)。
+ * My Nintendo Store (`store-jp.nintendo.com` 等) のプラグイン。
+ * Akamai Bot Manager は `SummalyBot` UA に対して challenge URL (`*-wr.nintendo.com`) へ
+ * リダイレクトするが、`facebookexternalhit/1.1` UA は allowlist されてフル OGP を返す。
  */
 const NINTENDO_HOST = /^store(?:-[a-z]{2})?\.nintendo\.com$/;
+
+/** HEAD probe (SummalyBot UA) で Akamai challenge URL へ書き換わるのを防ぐ */
+export const skipRedirectResolution = true;
 
 export function test(url: URL): boolean {
 	return NINTENDO_HOST.test(url.hostname);
 }
 
 export async function summarize(url: URL, opts?: GeneralScrapingOptions): Promise<Summary | null> {
-	const res = await scpaping(url.href, { ...opts, pinnedUserAgent: FACEBOOK_BOT_UA });
-	return await parseGeneral(url, res);
+	return await general(url, { ...opts, pinnedUserAgent: FACEBOOK_BOT_UA });
 }

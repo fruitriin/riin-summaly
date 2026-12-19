@@ -3,7 +3,7 @@ import type { EmbedRenderResult } from '@/iplugin.js';
 import { parseGeneral, type GeneralScrapingOptions } from '@/general.js';
 import { scpaping, getJson } from '@/utils/got.js';
 import { applyNsfwCardSuppression } from '@/utils/nsfw-card-suppress.js';
-import { composeNsfwEmbedHtml } from '@/utils/nsfw-embed-html.js';
+import { buildNsfwEmbedResult } from '@/utils/nsfw-embed-html.js';
 
 export const name = 'komiflo';
 
@@ -35,7 +35,7 @@ export async function summarize(url: URL, opts?: GeneralScrapingOptions): Promis
  */
 async function summarizeRaw(url: URL, opts?: GeneralScrapingOptions): Promise<Summary | null> {
 	const res = await scpaping(url.href, opts);
-	const summary = await parseGeneral(url, res);
+	const summary = await parseGeneral(url, res, opts);
 	if (summary == null) return null;
 
 	const match = COMICS_PATH_PATTERN.exec(url.pathname);
@@ -63,19 +63,11 @@ async function summarizeRaw(url: URL, opts?: GeneralScrapingOptions): Promise<Su
 }
 
 export async function renderEmbed(url: URL, opts?: GeneralScrapingOptions): Promise<EmbedRenderResult> {
-	// API 失敗時は summarizeRaw が sensitive=undefined の summary を返す。その場合 embed は
-	// カバー画像なしの通常 OGP フル表示になる (= 機能縮退、実害なし、catch {} の意図と整合)
 	const summary = await summarizeRaw(url, opts);
 	if (!summary) {
 		throw new Error('komiflo renderEmbed: parseGeneral returned null');
 	}
-	const html = composeNsfwEmbedHtml({
-		title: summary.title ?? '',
-		description: summary.description ?? '',
-		thumbnail: summary.thumbnail,
-		sitename: summary.sitename ?? 'komiflo',
-	});
-	return { body: html, width: 3, height: 2 };
+	return buildNsfwEmbedResult(summary, 'komiflo');
 }
 
 /**

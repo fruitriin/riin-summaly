@@ -3,7 +3,7 @@ import type { EmbedRenderResult } from '@/iplugin.js';
 import { general, type GeneralScrapingOptions } from '@/general.js';
 import { StatusError } from '@/utils/status-error.js';
 import { applyNsfwCardSuppression } from '@/utils/nsfw-card-suppress.js';
-import { composeNsfwEmbedHtml } from '@/utils/nsfw-embed-html.js';
+import { buildNsfwEmbedResult } from '@/utils/nsfw-embed-html.js';
 
 export const name = 'dlsite';
 
@@ -50,13 +50,7 @@ export async function renderEmbed(url: URL, opts?: GeneralScrapingOptions): Prom
 	if (!summary) {
 		throw new Error('dlsite renderEmbed: general() returned null');
 	}
-	const html = composeNsfwEmbedHtml({
-		title: summary.title ?? '',
-		description: summary.description ?? '',
-		thumbnail: summary.thumbnail,
-		sitename: summary.sitename ?? 'DLsite',
-	});
-	return { body: html, width: 3, height: 2 };
+	return buildNsfwEmbedResult(summary, 'DLsite');
 }
 
 async function tryFetch(

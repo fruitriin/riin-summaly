@@ -583,4 +583,18 @@ describe('extractNovelDataFromHtml (API allcount=0 fallback)', () => {
 		const data = extractNovelDataFromHtml($);
 		expect(data?.title).toBe('og titleのみ');
 	});
+
+	test('unwrapAgeAuthUrl は ftp: / javascript: スキームを拒否し https: のみ展開する', async () => {
+		const { unwrapAgeAuthUrl } = await import('@/plugins/syosetu.js');
+		expect(unwrapAgeAuthUrl(new URL('https://nl.syosetu.com/redirect/ageauth/?url=ftp%3A%2F%2Fevil.example%2Fx'))).toBeNull();
+		expect(unwrapAgeAuthUrl(new URL('https://nl.syosetu.com/redirect/ageauth/?url=javascript%3Aalert(1)'))).toBeNull();
+		expect(unwrapAgeAuthUrl(new URL('https://nl.syosetu.com/redirect/ageauth/?url=https%3A%2F%2Fnovel18.syosetu.com%2Fn1234ab%2F'))?.href)
+			.toBe('https://novel18.syosetu.com/n1234ab/');
+	});
+
+	test('genreLabel は Object.prototype キーを誤って返さない', async () => {
+		const { getGenreName, getBigGenreName } = await import('@/utils/syosetu-genres.js');
+		expect(getGenreName('toString' as unknown as number)).toBe('その他');
+		expect(getBigGenreName('constructor' as unknown as number)).toBe('その他');
+	});
 });

@@ -5,9 +5,11 @@ import { getJson } from '@/utils/got.js';
 export const name = 'npmjs';
 
 const NPM_ICON = 'https://static-production.npmjs.com/58a19602036db1daee0d7863c94673a4.png';
+const NPM_HOST_RE = /^(?:www\.)?npmjs\.com$/;
+const PACKAGE_PATH_RE = /^\/package\/(@[^/]+\/[^/]+|[^/]+)/;
 
 export function test(url: URL): boolean {
-	if (!/^(?:www\.)?npmjs\.com$/.test(url.hostname)) return false;
+	if (!NPM_HOST_RE.test(url.hostname)) return false;
 	return url.pathname.startsWith('/package/');
 }
 
@@ -16,7 +18,7 @@ export function test(url: URL): boolean {
  * `/v/<ver>` や `/tutorial` 等のサブパスは無視（latest 固定で構わないため）。
  */
 export function extractPackageName(pathname: string): string | null {
-	const m = pathname.match(/^\/package\/(@[^/]+\/[^/]+|[^/]+)/);
+	const m = PACKAGE_PATH_RE.exec(pathname);
 	return m ? m[1] : null;
 }
 

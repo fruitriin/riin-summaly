@@ -51,10 +51,10 @@ export const GENRE_NAMES: Readonly<Record<number, string>> = Object.freeze({
 
 /** 大ジャンル ID から表示名を取得 (未知 ID はフォールバック) */
 export function getBigGenreName(id: number): string {
-	return BIG_GENRE_NAMES[id] ?? 'その他';
+	return Object.hasOwn(BIG_GENRE_NAMES, id) ? BIG_GENRE_NAMES[id] : 'その他';
 }
 
 /** ジャンル ID から表示名を取得 (未知 ID はフォールバック) */
 export function getGenreName(id: number): string {
-	return GENRE_NAMES[id] ?? 'その他';
+	return Object.hasOwn(GENRE_NAMES, id) ? GENRE_NAMES[id] : 'その他';
 }

@@ -26,13 +26,17 @@
  * 本関数は **属性値クォート破壊攻撃** (`"` を `&quot;` にしない場合の HTML 構造破壊) を
  * 防ぐため `"` `'` も entity 化しているので属性値にも使えるが、用途を明確にして混乱を避ける。
  */
+const HTML_ESCAPE_RE = /[&<>"']/g;
+const HTML_ESCAPE_MAP: Record<string, string> = {
+	'&': '&amp;',
+	'<': '&lt;',
+	'>': '&gt;',
+	'"': '&quot;',
+	'\'': '&#39;',
+};
+
 export function escapeHtml(s: string): string {
-	return s
-		.replace(/&/g, '&amp;')
-		.replace(/</g, '&lt;')
-		.replace(/>/g, '&gt;')
-		.replace(/"/g, '&quot;')
-		.replace(/'/g, '&#39;');
+	return s.replace(HTML_ESCAPE_RE, ch => HTML_ESCAPE_MAP[ch]);
 }
 
 /**

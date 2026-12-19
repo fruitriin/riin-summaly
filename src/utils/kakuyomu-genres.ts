@@ -45,5 +45,5 @@ const GENRE_NAMES: Record<string, string> = {
  * 未知の enum は `'その他'` を返す (= `composeDescription` で「ジャンル: その他」と表示される)。
  */
 export function getKakuyomuGenreName(genre: string): string {
-	return GENRE_NAMES[genre] ?? 'その他';
+	return Object.hasOwn(GENRE_NAMES, genre) ? GENRE_NAMES[genre] : 'その他';
 }

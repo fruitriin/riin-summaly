@@ -11,21 +11,22 @@
  * **R-18 ドメイン**: `novel18.syosetu.com` (ノクターン / ムーンライト等) は `sensitive: true` を返し、
  * sitename を切り替える。API も `/novel18api/` に切り替える。
  *
- * **chapter URL の扱い**: `/<ncode>/2/` のような個別エピソード URL でも作品レベルの ncode で集約。
- * chapter 単位の本文取得は API に存在しないため作品見出しと同じ Summary を返す (Plan で割り切り済み)。
+ * **chapter URL の扱い**: `/<ncode>/2/` のような個別エピソード URL では、作品 API と並行して
+ * chapter HTML から各話タイトル・本文冒頭を取得し、card description および embed HTML に反映する。
  *
  * **HTML エスケープ契約**: `renderEmbed` が返す `body` 内のすべてのユーザー入力 (title / writer /
- * story / keyword 等) は `escapeHtml` を通すこと。Fastify 側はエスケープしない (`/embed` ルートで
- * `<script>` sanity check は走るが、本プラグインが正しくエスケープしていれば trigger しない)。
+ * story / keyword 等) は `escapeHtml` を通すこと。
  */
 
 import type Summary from '@/summary.js';
 import type { CheerioAPI } from 'cheerio';
 import type { EmbedRenderResult } from '@/iplugin.js';
-import { general, type GeneralScrapingOptions } from '@/general.js';
+import { general, parseGeneral, type GeneralScrapingOptions } from '@/general.js';
 import { getJson, scpaping } from '@/utils/got.js';
 import { clip } from '@/utils/clip.js';
 import { escapeHtml } from '@/utils/escape-html.js';
+import { composeEmbedPlayerUrl } from '@/utils/embed-player-url.js';
+import { TWITTER_BOT_UA } from '@/utils/user-agents.js';
 import { getBigGenreName, getGenreName } from '@/utils/syosetu-genres.js';
 
 export const name = 'syosetu';
@@ -77,7 +78,9 @@ export function unwrapAgeAuthUrl(url: URL): URL | null {
 	const inner = url.searchParams.get('url');
 	if (inner === null || inner === '') return null;
 	try {
-		return new URL(inner);
+		const parsed = new URL(inner);
+		if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+		return parsed;
 	} catch {
 		return null;
 	}
@@ -130,7 +133,7 @@ export interface SyosetuNovelData {
 	// なろう API は `noveltype` (アンダースコアなし) を返す。`of=nt` で要求するが、
 	// レスポンスフィールド名は `noveltype` (公式仕様、実 API レスポンスで確認)。
 	noveltype?: unknown; // 1=連載, 2=短編
-	end?: unknown; // 0=連載中, 1=完結
+	end?: unknown; // 0=短編・完結済, 1=連載中
 	isr15?: unknown; // 0/1 R-15
 	iszankoku?: unknown; // 0/1 残酷描写あり
 	isbl?: unknown; // 0/1 BL
@@ -191,15 +194,6 @@ export function composeDescription(novel: SyosetuNovelData): string {
 	const story = asString(novel.story);
 	if (story == null) return '';
 	return `あらすじ: ${clip(story, STORY_CARD_CLIP_LENGTH)}`;
-}
-
-/**
- * `/embed` 用の player URL を組み立てる。`embedBaseUrl` が未指定なら null を返す
- * (= player 無効化、card style だけになる)。
- */
-function composePlayerUrl(url: URL, embedBaseUrl: string | undefined): string | null {
-	if (embedBaseUrl == null || embedBaseUrl === '') return null;
-	return `${embedBaseUrl.replace(/\/$/, '')}/embed?url=${encodeURIComponent(url.href)}`;
 }
 
 /** keyword (半角スペース区切り) を上位 5 件のカンマ区切りに整形 */
@@ -303,7 +297,7 @@ export function buildSummaryFromApi(
 ): Summary {
 	const title = asString(novel.title) ?? '(タイトル不明)';
 	const description = composeDescription(novel);
-	const playerUrl = composePlayerUrl(url, embedBaseUrl);
+	const playerUrl = composeEmbedPlayerUrl(url, embedBaseUrl);
 	return {
 		title,
 		icon: SITE_FAVICON,
@@ -400,9 +394,12 @@ export function extractNovelDataFromHtml($: CheerioAPI): SyosetuNovelData | null
  * - 構造化データが取れた → SyosetuNovelData (一部フィールド undefined 許容)
  * - 取れなかった (削除済 / 構造変更で壊れた) → null
  */
-async function fetchNovelFromHtml(url: URL, opts?: GeneralScrapingOptions): Promise<SyosetuNovelData | null> {
-	const res = await scpaping(url.href, { ...opts, pinnedUserAgent: 'Twitterbot/1.0' });
-	return extractNovelDataFromHtml(res.$);
+async function fetchNovelFromHtml(
+	url: URL,
+	opts?: GeneralScrapingOptions,
+): Promise<{ novel: SyosetuNovelData | null; res: Awaited<ReturnType<typeof scpaping>> }> {
+	const res = await scpaping(url.href, { ...opts, pinnedUserAgent: TWITTER_BOT_UA });
+	return { novel: extractNovelDataFromHtml(res.$), res };
 }
 
 /**
@@ -461,7 +458,7 @@ export async function fetchChapterData(
 	url: URL,
 	opts?: GeneralScrapingOptions,
 ): Promise<{ title: string | null; body: string | null } | null> {
-	const res = await scpaping(url.href, { ...opts, pinnedUserAgent: 'Twitterbot/1.0' });
+	const res = await scpaping(url.href, { ...opts, pinnedUserAgent: TWITTER_BOT_UA });
 	const title = extractChapterTitle(res.$);
 	const body = extractEpisodeBody(res.$);
 	if (title === null && body === null) return null;
@@ -469,15 +466,13 @@ export async function fetchChapterData(
 }
 
 export async function summarize(url: URL, opts?: GeneralScrapingOptions): Promise<Summary | null> {
-	const extracted = extractNcodeAndR18(url);
+	const resolvedUrl = unwrapAgeAuthUrl(url);
+	if (resolvedUrl === null) return null;
+	const extracted = extractNcodeAndR18(resolvedUrl);
 	if (extracted === null) return null;
-	// ageauth URL 経由で test() が通った場合、以後の経路 (HTML scrape / player URL 組み立て) では
-	// 元 URL に正規化する。Mi 側に渡る player URL も `?url=<原 URL>` の形になる。
-	const resolvedUrl = unwrapAgeAuthUrl(url) ?? url;
 	const apiUrl = buildApiUrl(extracted.ncode, extracted.isR18);
 
-	// **chapter URL では API + chapter HTML を並列取得** して 1 round-trip 分節約する。
-	// chapter 番号が無い (= 作品トップ URL) ときは chapterData は null のままで従来通り。
+	// chapter URL では API + chapter HTML を並列取得して 1 round-trip 分節約する。
 	const [body, chapterData] = await Promise.all([
 		getJson(apiUrl, undefined, opts),
 		extracted.chapter != null
@@ -486,42 +481,26 @@ export async function summarize(url: URL, opts?: GeneralScrapingOptions): Promis
 	]);
 
 	const novel = parseNovelApiResponse(body);
-	// `_embedBaseUrl` は `summaly()` が `SummalyOptions.embedBaseUrl` を transparent 伝搬する
-	// internal フィールド (`GeneralScrapingOptions` の JSDoc 参照)。
-	// 設定されていれば `Summary.player.url` を `<base>/embed?url=...` で組み立てる。
 	const embedBaseUrl = opts?._embedBaseUrl;
 	let summary: Summary;
 	if (novel !== null) {
 		summary = buildSummaryFromApi(novel, resolvedUrl, extracted.isR18, embedBaseUrl);
 	} else {
-		// allcount=0 = なろう公式 API の index に載っていない。古い作品 / API インデックス漏れ等で
-		// HTML ページは正常に存在し OGP も完備しているケースがある (本番ログで `n3862be` 等で観測)。
-		//
-		// **HTML 専用 scrape にフォールバック**: chapter URL の場合は chapter ページの HTML だと
-		// h1 が「各話タイトル」になってしまい作品メタが取れないため、作品トップ URL に切り替えて
-		// fetch する。chapter なしの場合は url そのまま (=作品トップ)。
-		// 最終 fallback として `general()` で OGP scrape する。renderEmbed (/embed) は API データに
-		// 完全依存するため allcount=0 では throw のまま。
+		// allcount=0: API インデックスに無い作品は作品トップ HTML から抽出する。
 		const fallbackUrl = extracted.chapter != null
 			? new URL(`https://${resolvedUrl.hostname}/${extracted.ncode}/`)
 			: resolvedUrl;
-		const fromHtml = await fetchNovelFromHtml(fallbackUrl, opts);
+		const { novel: fromHtml, res } = await fetchNovelFromHtml(fallbackUrl, opts);
 		if (fromHtml !== null) {
 			summary = buildSummaryFromApi(fromHtml, resolvedUrl, extracted.isR18, embedBaseUrl);
+		} else if (fallbackUrl.href === resolvedUrl.href) {
+			// 既に同じ URL を取得済みなので二重スクレイプせず parseGeneral へ渡す
+			return parseGeneral(resolvedUrl, res, opts);
 		} else {
-			return general(resolvedUrl, { ...opts, pinnedUserAgent: 'Twitterbot/1.0' });
+			return general(resolvedUrl, { ...opts, pinnedUserAgent: TWITTER_BOT_UA });
 		}
 	}
 
-	// **chapter URL では description を「各話タイトル + 本文先頭」に上書き** (kakuyomu と同パターン)。
-	// - title + body 両方 → `「<title>」 / <body 80 文字 clip>` (本文先頭をあらすじ代わりに)
-	// - title だけ取れた → `「<title>」` (本文取得失敗、構造変更時)
-	// - body だけ取れた (h1 / og:title 不在) → `<body 80 文字 clip>` (タイトル無し)
-	// - 両方 null → API 由来の作品あらすじを維持 (`buildSummaryFromApi` の composeDescription 結果)
-	//
-	// **escape 不要の理由**: `summary.description` はプレーンテキストとして Misskey クライアント側で
-	// textContent / v-text 相当で表示されるため、HTML として解釈されない。embed HTML には別途
-	// `composeEmbedHtml` で escapeHtml を通すため XSS 経路にもならない。
 	if (chapterData !== null) {
 		const titlePart = chapterData.title != null ? `「${chapterData.title}」` : '';
 		const bodyPart = chapterData.body != null ? clip(chapterData.body, STORY_CARD_CLIP_LENGTH) : '';
@@ -538,15 +517,16 @@ export async function summarize(url: URL, opts?: GeneralScrapingOptions): Promis
 }
 
 export async function renderEmbed(url: URL, opts?: GeneralScrapingOptions): Promise<EmbedRenderResult> {
-	const extracted = extractNcodeAndR18(url);
-	if (extracted === null) {
-		throw new Error('syosetu renderEmbed: invalid URL (test() を通った URL のはずだが ncode が抽出できない)');
+	const resolvedUrl = unwrapAgeAuthUrl(url);
+	if (resolvedUrl === null) {
+		throw new Error('syosetu renderEmbed: invalid URL (ageauth unwrap failed)');
 	}
-	const resolvedUrl = unwrapAgeAuthUrl(url) ?? url;
+	const extracted = extractNcodeAndR18(resolvedUrl);
+	if (extracted === null) {
+		throw new Error('syosetu renderEmbed: invalid URL (ncode が抽出できない)');
+	}
 	const apiUrl = buildApiUrl(extracted.ncode, extracted.isR18);
 
-	// chapter URL なら各話タイトル + 本文も並列取得して embed HTML に反映する。
-	// summarize() と同じ構造 (API + chapter HTML 並列、catch で失敗を nullable に)。
 	const [body, chapterData] = await Promise.all([
 		getJson(apiUrl, undefined, opts),
 		extracted.chapter != null
@@ -554,10 +534,17 @@ export async function renderEmbed(url: URL, opts?: GeneralScrapingOptions): Prom
 			: Promise.resolve(null),
 	]);
 
-	const novel = parseNovelApiResponse(body);
+	let novel = parseNovelApiResponse(body);
 	if (novel === null) {
-		// allcount=0 = 作品が見つからない / 削除済み。renderEmbed の null 返却は型契約上禁止
-		// なので throw して /embed 側で 500 エラーに変換させる。
+		// summarize() と同様に allcount=0 作品は作品トップ HTML へフォールバックする
+		// (card で player.url を返したのに /embed が必ず 500 になる不整合を防ぐ)
+		const fallbackUrl = extracted.chapter != null
+			? new URL(`https://${resolvedUrl.hostname}/${extracted.ncode}/`)
+			: resolvedUrl;
+		const { novel: fromHtml } = await fetchNovelFromHtml(fallbackUrl, opts);
+		novel = fromHtml;
+	}
+	if (novel === null) {
 		throw new Error('syosetu renderEmbed: 作品が見つかりません (allcount=0)');
 	}
 	const html = composeEmbedHtml(

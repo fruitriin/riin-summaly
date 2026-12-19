@@ -1,21 +1,13 @@
-import { escapeHtml } from '@/utils/escape-html.js';
+import type Summary from '@/summary.js';
+import type { EmbedRenderResult } from '@/iplugin.js';
+import { escapeAttr, escapeHtml } from '@/utils/escape-html.js';
+import { pickHttpsUrl } from '@/utils/scaled-iframe-embed.js';
 
 /**
- * NSFW プラグイン共通: `/embed` 用 HTML 生成 (phase15.6、dmm.ts から移動)。
+ * NSFW プラグイン共通: `/embed` 用 HTML 生成。
  *
- * すべてのユーザー入力 (title / description / sitename / thumbnail) は `escapeHtml` を通す。
- *
- * **CSP 設計**: 呼出側 (Fastify `/embed` ハンドラ) で `default-src 'none'` を強制することで
- * 外部 fetch / `<script>` / inline event handler を構造的に閉じ、`img-src https:` で画像のみ
- * https: 経由で許可、`style-src 'unsafe-inline'` で本ファイル内の `<style>` のみ許可する設計。
- * escape との二重防御で XSS が成立しない。
- *
+ * すべてのユーザー入力 (title / description / sitename / thumbnail) は `escapeHtml` / `escapeAttr` を通す。
  * 採用プラグイン: `dmm` / `dlsite` / `iwara` / `komiflo` / `nijie`。
- *
- * @param input.title 作品タイトル (escapeHtml される)
- * @param input.description 作品あらすじ / 説明 (escapeHtml される、空文字なら出力しない)
- * @param input.thumbnail 作品サムネ URL (`pickHttpsImage` で `https:` のみ通す、それ以外は `<img>` 出さない)
- * @param input.sitename サイト名 (escapeHtml される)
  */
 export function composeNsfwEmbedHtml(input: {
 	title: string;
@@ -26,7 +18,7 @@ export function composeNsfwEmbedHtml(input: {
 	const titleSafe = escapeHtml(input.title !== '' ? input.title : '(タイトル不明)');
 	const descriptionSafe = escapeHtml(input.description);
 	const sitenameSafe = escapeHtml(input.sitename);
-	const thumbnailSafe = pickHttpsImage(input.thumbnail);
+	const thumbnailSafe = pickHttpsUrl(input.thumbnail);
 
 	return `<!DOCTYPE html>
 <html lang="ja">
@@ -47,17 +39,23 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Hiragino Kak
 <body>
 <div class="title">${titleSafe}</div>
 <div class="sitename">${sitenameSafe}</div>
-${thumbnailSafe != null ? `<div class="thumb"><img src="${escapeHtml(thumbnailSafe)}" alt=""></div>` : ''}
+${thumbnailSafe != null ? `<div class="thumb"><img src="${escapeAttr(thumbnailSafe)}" alt=""></div>` : ''}
 ${descriptionSafe !== '' ? `<div class="description">${descriptionSafe}</div>` : ''}
 </body>
 </html>`;
 }
 
 /**
- * `<img src>` に流す URL を `https:` のみに制限する簡易 sanitize。
- * embed HTML 側の CSP `img-src https:` で構造的にも閉じているが、二重防御で `<img>` 自体出さない。
+ * NSFW プラグイン共通: 抑制前の生 Summary から `EmbedRenderResult` を組み立てる。
  */
-export function pickHttpsImage(value: string | null | undefined): string | null {
-	if (value == null || value === '') return null;
-	return /^https:/i.test(value) ? value : null;
+export function buildNsfwEmbedResult(summary: Summary, fallbackSitename: string): EmbedRenderResult {
+	const body = composeNsfwEmbedHtml({
+		title: summary.title ?? '',
+		description: summary.description ?? '',
+		thumbnail: summary.thumbnail,
+		sitename: summary.sitename ?? fallbackSitename,
+	});
+	return { body, width: 3, height: 2 };
 }
+
+export { pickHttpsUrl as pickHttpsImage };

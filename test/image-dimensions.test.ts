@@ -251,4 +251,13 @@ describe('getImageDimensions: WebP VP8 lossy 縦長 (PR #2 review カバレッ�
 		expect(portrait).toEqual({ width: 562, height: 1000 });
 		expect(portrait!.height > portrait!.width).toBe(true);
 	});
+
+	test('JPEG SOS (0xFF 0xDA) 以降のスキャンデータ内の偽 SOF マーカーを無視する', () => {
+		const fakeJpeg = Buffer.from([
+			0xff, 0xd8, // SOI
+			0xff, 0xda, 0x00, 0x02, // SOS
+			0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x10, 0x00, 0x20, // SOS 後の偽 SOF0
+		]);
+		expect(getImageDimensions(fakeJpeg)).toBeNull();
+	});
 });

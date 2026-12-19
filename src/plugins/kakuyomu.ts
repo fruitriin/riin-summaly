@@ -26,6 +26,8 @@ import { type GeneralScrapingOptions } from '@/general.js';
 import { scpaping } from '@/utils/got.js';
 import { clip } from '@/utils/clip.js';
 import { escapeHtml } from '@/utils/escape-html.js';
+import { composeEmbedPlayerUrl } from '@/utils/embed-player-url.js';
+import { TWITTER_BOT_UA } from '@/utils/user-agents.js';
 import { getKakuyomuGenreName } from '@/utils/kakuyomu-genres.js';
 
 export const name = 'kakuyomu';
@@ -110,11 +112,14 @@ function parseNextData(raw: string): unknown {
 // 悪意ある深いネスト JSON で stack overflow を起こさせない構造的防御 (security review M-1)。
 const APOLLO_WALK_MAX_DEPTH = 50;
 
-export function findWorkInApolloState(state: unknown, workId: string): { work: KakuyomuWork; state: unknown } | null {
-	const target = `Work:${workId}`;
+function walkApolloByKey<R>(
+	root: unknown,
+	key: string,
+	extract: (value: unknown, container: Record<string, unknown>) => R | null,
+): R | null {
 	const visited = new WeakSet<object>();
 
-	function walk(o: unknown, depth: number): KakuyomuWork | null {
+	function walk(o: unknown, depth: number): R | null {
 		if (depth > APOLLO_WALK_MAX_DEPTH) return null;
 		if (o == null || typeof o !== 'object') return null;
 		if (visited.has(o)) return null;
@@ -127,13 +132,9 @@ export function findWorkInApolloState(state: unknown, workId: string): { work: K
 			return null;
 		}
 		const obj = o as Record<string, unknown>;
-		// `target` は `Work:<数字>` 形式なのでプロトタイプキー (`__proto__` 等) と衝突しない。
-		// 念のため hasOwnProperty で構造的に絞る (security review L-1 / 一貫性のため)。
-		if (Object.prototype.hasOwnProperty.call(obj, target)) {
-			const direct = obj[target];
-			if (direct != null && typeof direct === 'object' && (direct as KakuyomuWork).__typename === 'Work') {
-				return direct as KakuyomuWork;
-			}
+		if (Object.hasOwn(obj, key)) {
+			const matched = extract(obj[key], obj);
+			if (matched !== null) return matched;
 		}
 		for (const v of Object.values(obj)) {
 			const r = walk(v, depth + 1);
@@ -142,8 +143,17 @@ export function findWorkInApolloState(state: unknown, workId: string): { work: K
 		return null;
 	}
 
-	const work = walk(state, 0);
-	return work != null ? { work, state } : null;
+	return walk(root, 0);
+}
+
+export function findWorkInApolloState(state: unknown, workId: string): { work: KakuyomuWork; state: unknown } | null {
+	const target = `Work:${workId}`;
+	return walkApolloByKey(state, target, (direct, container) => {
+		if (direct != null && typeof direct === 'object' && (direct as KakuyomuWork).__typename === 'Work') {
+			return { work: direct as KakuyomuWork, state: container };
+		}
+		return null;
+	});
 }
 
 /**
@@ -151,39 +161,13 @@ export function findWorkInApolloState(state: unknown, workId: string): { work: K
  * 見つからなければ null。
  */
 export function lookupAuthorName(state: unknown, userAccountRef: string): string | null {
-	const visited = new WeakSet<object>();
-
-	function walk(o: unknown, depth: number): string | null {
-		if (depth > APOLLO_WALK_MAX_DEPTH) return null;
-		if (o == null || typeof o !== 'object') return null;
-		if (visited.has(o)) return null;
-		visited.add(o);
-		if (Array.isArray(o)) {
-			for (const x of o) {
-				const r = walk(x, depth + 1);
-				if (r !== null) return r;
-			}
-			return null;
-		}
-		const obj = o as Record<string, unknown>;
-		// `userAccountRef` が `__proto__` 等のプロトタイプキーだった場合に `Object.prototype` を
-		// 参照しないよう、`hasOwnProperty` で自身プロパティのみに絞る (security review L-1)。
-		// 別経路でプロトタイプ汚染が起きていても構造的に防げる defense-in-depth。
-		if (Object.prototype.hasOwnProperty.call(obj, userAccountRef)) {
-			const direct = obj[userAccountRef];
-			if (direct != null && typeof direct === 'object') {
-				const name = (direct as Record<string, unknown>).name;
-				if (typeof name === 'string' && name !== '') return name;
-			}
-		}
-		for (const v of Object.values(obj)) {
-			const r = walk(v, depth + 1);
-			if (r !== null) return r;
+	return walkApolloByKey(state, userAccountRef, (direct) => {
+		if (direct != null && typeof direct === 'object') {
+			const name = (direct as Record<string, unknown>).name;
+			if (typeof name === 'string' && name !== '') return name;
 		}
 		return null;
-	}
-
-	return walk(state, 0);
+	});
 }
 
 /**
@@ -235,23 +219,12 @@ function composeStatusLabel(work: KakuyomuWork): string {
 
 /**
  * card style 用 description を組み立てる。
- * **あらすじだけ** を返す方針 (Misskey カード幅で description が複数要素入るとあらすじが
- * 見切れるため、メタ情報は embed iframe に集約。syosetu プラグインと同じ設計)。
- * 例: `あらすじ: 異世界に転生した主人公が、運命の少女と出会い世界を救うまでの…`
- *
- * `catchphrase` (キャッチコピー) → `introduction` (あらすじ本文) の順でフォールバック。
- * 両方 null なら空文字を返す。
- */
-/**
- * card style 用 description を組み立てる。
  *
  * - **work URL**: `あらすじ: <catchphrase or introduction の 80 文字 clip>` (作品全体のあらすじ)
  * - **episode URL** (各話):
  *   - `episodeBody` が取れた場合: `「<各話タイトル>」 / <本文先頭 80 文字 clip>` (各話の冒頭)
  *   - `episodeBody` が無い場合: `「<各話タイトル>」 / あらすじ: <作品あらすじ 80 文字 clip>` (作品 fallback)
  *   - `episodeTitle` だけある場合: `「<各話タイトル>」` (本文 + あらすじ両方無し)
- *
- * 各話 URL では「あらすじ: 」ラベルを付けない (本文先頭であって「あらすじ」ではないため誤解を避ける)。
  */
 export function composeDescription(
 	work: KakuyomuWork,
@@ -272,14 +245,6 @@ export function composeDescription(
 		return summaryPart !== '' ? `${titlePart} / ${summaryPart}` : titlePart;
 	}
 	return summaryPart;
-}
-
-/**
- * `/embed` 用の player URL を組み立てる。`embedBaseUrl` 未指定なら null。
- */
-function composePlayerUrl(url: URL, embedBaseUrl: string | undefined): string | null {
-	if (embedBaseUrl == null || embedBaseUrl === '') return null;
-	return `${embedBaseUrl.replace(/\/$/, '')}/embed?url=${encodeURIComponent(url.href)}`;
 }
 
 /** tagLabels (配列) を上位 5 件のカンマ区切りに整形 */
@@ -370,13 +335,15 @@ ${lastPubSafe !== '' ? `<div class="tags">最終話: ${lastPubSafe}</div>` : ''}
  */
 export function buildSummaryFromWork(
 	work: KakuyomuWork,
-	authorName: string | null,
+	_authorName: string | null,
 	url: URL,
 	embedBaseUrl: string | undefined,
+	episodeTitle: string | null = null,
+	episodeBody: string | null = null,
 ): Summary {
 	const title = asString(work.title) ?? '(タイトル不明)';
-	const description = composeDescription(work);
-	const playerUrl = composePlayerUrl(url, embedBaseUrl);
+	const description = composeDescription(work, episodeTitle, episodeBody);
+	const playerUrl = composeEmbedPlayerUrl(url, embedBaseUrl);
 	const thumbnail = asString(work.ogImageUrl) ?? SITE_LOGO;
 	const sensitive = asBoolean(work.isSexual) === true;
 	return {
@@ -433,11 +400,8 @@ export function extractEpisodeTitleFromOg(ogTitle: string): string | null {
  * 全文取得しても問題ない (cheerio の text() でテキストノード抽出するだけなので軽量)。
  */
 export function extractEpisodeBody($: CheerioAPI): string | null {
-	// `widget-episodeBody` (class) と `js-episode-body` (class) どちらでもマッチさせる。
-	// JS フックを兼ねる `js-episode-body` の方が変更耐性が高い可能性あり。
-	const $body = $('.widget-episodeBody').first().length > 0
-		? $('.widget-episodeBody').first()
-		: $('.js-episode-body').first();
+	const $widget = $('.widget-episodeBody').first();
+	const $body = $widget.length > 0 ? $widget : $('.js-episode-body').first();
 	if ($body.length === 0) return null;
 	const paragraphs: string[] = [];
 	$body.find('p').each((_, p) => {
@@ -462,7 +426,7 @@ async function fetchEpisodeData(
 	opts: GeneralScrapingOptions | undefined,
 ): Promise<{ title: string | null; body: string | null } | null> {
 	try {
-		const res = await scpaping(episodeUrl.href, { ...opts, pinnedUserAgent: 'Twitterbot/1.0' });
+		const res = await scpaping(episodeUrl.href, { ...opts, pinnedUserAgent: TWITTER_BOT_UA });
 		const ogTitle = res.$('meta[property="og:title"]').attr('content')?.trim() ?? '';
 		const title = extractEpisodeTitleFromOg(ogTitle);
 		const body = extractEpisodeBody(res.$);
@@ -482,18 +446,22 @@ async function fetchEpisodeData(
  * categorize → リトライ経路でも同 UA で叩かれる)。カクヨムが `Twitterbot/1.0` を弾くようになった
  * 場合は本ファイルの UA を差し替えて対処する前提。
  */
-async function fetchWorkData(workUrl: URL, opts: GeneralScrapingOptions | undefined): Promise<{ work: KakuyomuWork; authorName: string | null } | null> {
-	const res = await scpaping(workUrl.href, { ...opts, pinnedUserAgent: 'Twitterbot/1.0' });
+async function fetchWorkData(
+	workUrl: URL,
+	workId: string,
+	opts: GeneralScrapingOptions | undefined,
+): Promise<{ work: KakuyomuWork; authorName: string | null } | null> {
+	const res = await scpaping(workUrl.href, { ...opts, pinnedUserAgent: TWITTER_BOT_UA });
 	const state = extractApolloState(res.$);
 	if (state == null) return null;
-	const extracted = extractWorkAndEpisode(workUrl);
-	if (extracted == null) return null;
-	const found = findWorkInApolloState(state, extracted.workId);
+	const found = findWorkInApolloState(state, workId);
 	if (found == null) return null;
 	let authorName: string | null = null;
 	const authorRef = found.work.author;
 	if (authorRef != null && typeof authorRef === 'object' && '__ref' in authorRef && typeof (authorRef as { __ref: unknown }).__ref === 'string') {
-		authorName = lookupAuthorName(found.state, (authorRef as { __ref: string }).__ref);
+		const ref = (authorRef as { __ref: string }).__ref;
+		// Work と同じ正規化キャッシュ辞書から O(1) で引き、無ければルート state にフォールバック
+		authorName = lookupAuthorName(found.state, ref) ?? lookupAuthorName(state, ref);
 	}
 	return { work: found.work, authorName };
 }
@@ -506,7 +474,7 @@ export async function summarize(url: URL, opts?: GeneralScrapingOptions): Promis
 	// episode URL の場合は同時に episode HTML から `{ title, body }` を抽出 (本文 1 行目をあらすじ代わりに使う)。
 	const workTopUrl = new URL(`https://${url.hostname}/works/${extracted.workId}`);
 	const [workData, episodeData] = await Promise.all([
-		fetchWorkData(workTopUrl, opts),
+		fetchWorkData(workTopUrl, extracted.workId, opts),
 		extracted.episodeId != null
 			? fetchEpisodeData(url, opts)
 			: Promise.resolve(null),
@@ -517,16 +485,14 @@ export async function summarize(url: URL, opts?: GeneralScrapingOptions): Promis
 	// `_embedBaseUrl` は `summaly()` が `SummalyOptions.embedBaseUrl` を transparent 伝搬する
 	// internal フィールド (`GeneralScrapingOptions` の JSDoc 参照)。
 	const embedBaseUrl = opts?._embedBaseUrl;
-	const summary = buildSummaryFromWork(workData.work, workData.authorName, url, embedBaseUrl);
-
-	// episode URL では `composeDescription` を episode title + body 込みで再生成。
-	// **escape 不要の理由**: `summary.description` はプレーンテキストとして Misskey クライアント側で
-	// textContent / v-text 相当で表示されるため、HTML として解釈されない。embed HTML には
-	// `description` ではなく別途取得した `episodeBody` が流入する (composeEmbedHtml 参照) ので XSS 経路にもならない。
-	if (episodeData != null) {
-		summary.description = composeDescription(workData.work, episodeData.title, episodeData.body);
-	}
-	return summary;
+	return buildSummaryFromWork(
+		workData.work,
+		workData.authorName,
+		url,
+		embedBaseUrl,
+		episodeData?.title ?? null,
+		episodeData?.body ?? null,
+	);
 }
 
 export async function renderEmbed(url: URL, opts?: GeneralScrapingOptions): Promise<EmbedRenderResult> {
@@ -538,7 +504,7 @@ export async function renderEmbed(url: URL, opts?: GeneralScrapingOptions): Prom
 	// summarize() と同じ構造 (作品トップから work data + episode HTML から og:title + 本文抽出)。
 	const workTopUrl = new URL(`https://${url.hostname}/works/${extracted.workId}`);
 	const [workData, episodeData] = await Promise.all([
-		fetchWorkData(workTopUrl, opts),
+		fetchWorkData(workTopUrl, extracted.workId, opts),
 		extracted.episodeId != null
 			? fetchEpisodeData(url, opts)
 			: Promise.resolve(null),
@@ -556,5 +522,3 @@ export async function renderEmbed(url: URL, opts?: GeneralScrapingOptions): Prom
 	);
 	return { body: html, width: 3, height: 2 };
 }
-
-export const skipRedirectResolution = false;

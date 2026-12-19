@@ -20,13 +20,11 @@ export const name = 'nitori';
  * 自動学習するが、ニトリは JSON API のため `getJson` (経路学習キャッシュ非統合) しか選択肢が無く、
  * かつ TLS + UA の二重 block で経路が curl_cffi に一意確定するため hardcode で十分。
  *
- * `getJson` の経路学習キャッシュ統合は phase15.5 (仮) で別途検討。
- *
- * **運用要件 (Fastify モード前提)**:
- * - `[scraping.curl_cffi]` で `enabled = true` + `domains = ["nitori-net.jp"]`
+ * **運用要件**:
+ * - `[scraping.curl_cffi]` で `enabled = true`
  * - production server に `uv` をインストール + `cd tools/curl-cffi-fetcher && uv sync`
  *
- * curl_cffi 設定が無効/対象外なら明示エラーを throw する (silent fail を避ける)。
+ * curl_cffi 設定が無効なら明示エラーを throw する (silent fail を避ける)。
  */
 const NITORI_HOST = /^(?:www\.)?nitori-net\.jp$/;
 const PRODUCT_PATH = /^\/ec\/product\/([^/]+)\/?$/;
@@ -141,13 +139,19 @@ export function buildSummaryFromApi(body: unknown): Summary {
 		? stripAndTruncate(rawDescription)
 		: null;
 
-	const mediasList = b.skuData?.mediasList;
-	const firstImage = Array.isArray(mediasList)
-		? mediasList.find(m => m.type === 'image' && typeof m.url === 'string')
-		: undefined;
-	const thumbnailFromMedia = firstImage != null && typeof firstImage.url === 'string'
-		? firstImage.url
-		: null;
+	const mediasList: unknown = b.skuData?.mediasList;
+	let thumbnailFromMedia: string | null = null;
+	if (Array.isArray(mediasList)) {
+		for (const item of mediasList) {
+			if (item != null && typeof item === 'object') {
+				const m = item as Record<string, unknown>;
+				if (m.type === 'image' && typeof m.url === 'string' && m.url.length > 0) {
+					thumbnailFromMedia = m.url;
+					break;
+				}
+			}
+		}
+	}
 
 	const brandIcon = typeof b.brand?.imageUrl === 'string' && b.brand.imageUrl.length > 0
 		? b.brand.imageUrl
