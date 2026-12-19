@@ -144,7 +144,8 @@ summaly のキャッシュ・流量制御は **4 段重ね** で考えるのが�
 
 `inMemoryCache: true` でプロセス内に `lru-cache` ベースのキャッシュを持ちます。Misskey の Got / node-fetch は `Cache-Control` を解釈しないので、**前段プロキシなしの構成では事実上必須の設定** です。
 
-- **キャッシュキー**: URL（フラグメント `#...` を除去）+ NULL byte + `lang` クエリ値。`ja` と `en` は別エントリ
+- **キャッシュキー**: URL（フラグメント `#...` 除去、定番トラッキングパラメータ `utm_*` / `fbclid` 等およびホスト限定共有パラメータ `si` / `s` / `t` 等の除外、残クエリのキーソート）+ NULL byte + `lang` クエリ値。`ja` と `en` は別エントリ。origin への取得先 URL 自体は変更しない
+- **プライバシー保護**: キャッシュ格納・返却時の `Summary.url` からも同一ルールでトラッキングパラメータを除去する（最初のリクエスト者の `fbclid` / `utm_*` 等を後続ユーザーへ漏らさない）
 - **TTL**: 成功は `cacheMaxAge`、エラーは `cacheErrorMaxAge`
 - **エントリ上限**: `inMemoryCacheMaxEntries`（デフォルト 1000）。1 エントリは数 KB だが、長い `description` や `data:` thumbnail で大きくなる可能性あり
 - **`X-Cache` ヘッダ**: `HIT` / `MISS` / `HIT-COALESCED` が付く（dedup・LRU 共に無効時は付かない）
@@ -160,7 +161,7 @@ summaly のキャッシュ・流量制御は **4 段重ね** で考えるのが�
 
 - **動作**: 先頭リクエストが origin にスクレイピング中、後続の同 URL リクエストは Promise を共有して待機。完了時に全 waiter が同じ結果を受け取る
 - **`inMemoryCache` とは独立**: dedup だけ有効・キャッシュ無効でも「並列の集中」は止まる。両方有効が推奨（最初の集中は dedup、後続の重複は LRU で吸収）
-- **キャッシュキー**: LRU キャッシュと同一（URL（フラグメント除去）+ `lang`）
+- **キャッシュキー**: LRU キャッシュと同一（トラッキングパラメータ除外・クエリソート・フラグメント除去済み URL + `lang`）
 - **エラー時**: 先頭リクエストの error が全 waiter に伝搬し、各 waiter が同じ `errorPayload` をレスポンスする
 - **`X-Cache: HIT-COALESCED`**: 並列待ちで取得したリクエストにこのヘッダが付き、dedup 効果を可視化できる
 - **完全に従来挙動に戻すには `inFlightDedup: false`**: dedup と LRU 両方を無効化したい場合は両方 `false` を明示

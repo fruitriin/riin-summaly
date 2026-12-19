@@ -2470,6 +2470,43 @@ describe('local tests', () => {
 			expect(r2.headers['x-cache']).toBe('HIT');
 			expect(getOriginHits()).toBe(hitsAfter1);
 		});
+
+		test('トラッキングクエリ違いは同一キャッシュを共有し、origin へ元 URL を送りつつ返却 summary.url から除去する', async () => {
+			const receivedUrls: string[] = [];
+			app = fastify();
+			app.get('/', (req, reply) => {
+				receivedUrls.push(req.url);
+				const content = fs.readFileSync(_dirname + '/htmls/basic.html');
+				reply.header('content-length', content.length);
+				reply.header('content-type', 'text/html');
+				return reply.send(content);
+			});
+			await app.listen({ port });
+
+			proxyApp = fastify();
+			await proxyApp.register(summalyPlugin, { inMemoryCache: true });
+			await proxyApp.listen({ port: proxyPort });
+
+			const r1 = await proxyApp.inject({
+				method: 'GET',
+				url: '/',
+				query: { url: `${host}/?id=42&utm_source=a&fbclid=secretA` },
+			});
+			expect(r1.statusCode).toBe(200);
+			expect(r1.headers['x-cache']).toBe('MISS');
+			expect(receivedUrls).toEqual(['/?id=42&utm_source=a&fbclid=secretA']);
+			expect(JSON.parse(r1.body).url).toBe(`${host}/?id=42`);
+
+			const r2 = await proxyApp.inject({
+				method: 'GET',
+				url: '/',
+				query: { url: `${host}/?utm_source=b&id=42` },
+			});
+			expect(r2.statusCode).toBe(200);
+			expect(r2.headers['x-cache']).toBe('HIT');
+			expect(receivedUrls).toHaveLength(1);
+			expect(JSON.parse(r2.body).url).toBe(`${host}/?id=42`);
+		});
 	});
 
 	describe('Fastify in-flight dedup (phase4.2)', () => {
@@ -2630,6 +2667,36 @@ describe('local tests', () => {
 			const r = await proxyApp!.inject({ method: 'GET', url: '/', query: { url: host } });
 			expect(r.statusCode).toBe(200);
 			expect(r.headers['x-cache']).toBe('MISS');
+		});
+
+		test('トラッキングクエリ違いの並列リクエストは HIT-COALESCED を共有し、summary.url からトラッキングを除去する', async () => {
+			const receivedUrls: string[] = [];
+			app = fastify();
+			app.get('/', async (req, reply) => {
+				receivedUrls.push(req.url);
+				await new Promise(r => setTimeout(r, 200));
+				const content = fs.readFileSync(_dirname + '/htmls/basic.html');
+				reply.header('content-length', content.length);
+				reply.header('content-type', 'text/html');
+				return reply.send(content);
+			});
+			await app.listen({ port });
+
+			proxyApp = fastify();
+			await proxyApp.register(summalyPlugin, { inMemoryCache: true });
+			await proxyApp.listen({ port: proxyPort });
+
+			const responses = await Promise.all([
+				proxyApp.inject({ method: 'GET', url: '/', query: { url: `${host}/?id=1&utm_source=a` } }),
+				proxyApp.inject({ method: 'GET', url: '/', query: { url: `${host}/?utm_source=b&id=1` } }),
+			]);
+			expect(responses.every(r => r.statusCode === 200)).toBe(true);
+			expect(receivedUrls).toHaveLength(1);
+			const cacheHeaders = responses.map(r => r.headers['x-cache']).sort();
+			expect(cacheHeaders).toEqual(['HIT-COALESCED', 'MISS']);
+			for (const res of responses) {
+				expect(JSON.parse(res.body).url).toBe(`${host}/?id=1`);
+			}
 		});
 	});
 

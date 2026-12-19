@@ -30,6 +30,7 @@ import {
 	setActiveCache,
 	type CacheRecordingState,
 } from '@/utils/domain-strategy-cache.js';
+import { buildCacheKey, stripTrackingParams } from '@/utils/cache-key.js';
 
 // 公開型として再 export（消費者が SerializableError['category'] でなく直接の名前で参照できるよう）
 export type { SummalyErrorCategory };
@@ -324,24 +325,6 @@ const DEFAULT_PARSE_FAILURE_LOG_SAMPLES_PER_GROUP = 5;
 type CacheEntry =
 	| { kind: 'success'; value: SummalyResult }
 	| { kind: 'error'; error: SerializableError };
-
-/**
- * Fastify モードのインメモリキャッシュキーを生成する。
- * URL のフラグメントを除き、`lang` を含めることで言語別の汚染を防ぐ。
- * 区切りに NULL byte (`\0`) を使うことで `lang` に空白などが入っても URL 部と衝突しない。
- * （クエリ順正規化等の過剰正規化はキャッシュヒット率と引き換えに「異なる結果を返すべき URL」を
- * 同一視するリスクがあるため第一版では行わない）
- */
-function normalizeCacheKey(url: string, lang: string | undefined): string | null {
-	let normalized: URL;
-	try {
-		normalized = new URL(url);
-	} catch {
-		return null;
-	}
-	normalized.hash = '';
-	return `${normalized.href}\0${lang ?? ''}`;
-}
 
 /**
  * Fastify モードのエラーレスポンスに乗せるシリアライズ済みエラー。
@@ -770,8 +753,8 @@ export default function (fastify: FastifyInstance, options: SummalyOptions, done
 		}
 
 		const lang = req.query.lang as string | undefined;
-		// normalizeCacheKey が null を返す（不正 URL）場合は LRU / dedup どちらもスキップして summaly() に委ねる
-		const cacheKey = emitCacheHeader ? normalizeCacheKey(url, lang) : null;
+		// buildCacheKey が null を返す（不正 URL）場合は LRU / dedup どちらもスキップして summaly() に委ねる
+		const cacheKey = emitCacheHeader ? buildCacheKey(url, lang) : null;
 
 		// 1. LRU キャッシュヒット
 		if (cache && cacheKey != null) {
@@ -804,7 +787,13 @@ export default function (fastify: FastifyInstance, options: SummalyOptions, done
 					_cacheRecording: recState,
 				});
 				logHedgeIfFired(req, url, recState);
-				return { kind: 'success', value: summary };
+				// 最初のリクエスト者のトラッキングパラメータが後続ユーザーへ漏れないよう、
+				// キャッシュ格納・返却する `url` からのみ除去する（origin へ渡す `url` は不変）。
+				const sanitizedSummary: SummalyResult = {
+					...summary,
+					url: stripTrackingParams(summary.url),
+				};
+				return { kind: 'success', value: sanitizedSummary };
 			} catch (e) {
 				logHedgeIfFired(req, url, recState);
 				// pino へエラーを構造化ログ出力。

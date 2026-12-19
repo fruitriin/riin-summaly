@@ -1,5 +1,6 @@
 (unreleased)
 ------------------
+* **enhance (cache / privacy)**: Fastify モードのキャッシュキー正規化と返却 `Summary.url` からのトラッキングパラメータ除外を追加 (phase21.2)。`utm_*`・`fbclid`・`gclid` 等の汎用計測パラメータとホスト限定共有パラメータ（YouTube/Spotify の `si` / `feature` / `pp`、X/Twitter の `s` / `t` / `ref_src` / `ref_url`、Shazam の `referrer`）を保守的な許可リストで除外し、残クエリをキーソートして LRU キャッシュ・in-flight dedup のヒット率を改善。origin への取得先 URL は変更しない一方、キャッシュ格納・返却する `Summary.url` からも同一ルールで除去し、ユーザー間のトラッキングパラメータ漏洩を防止。`src/utils/cache-key.ts`（`stripTrackingParams` / `normalizeUrlForCacheKey` / `buildCacheKey`）を新設
 * **enhance (runtime / security / plugins / config)**: プロジェクト全体の最適化とバグ・セキュリティ修正を実施。主な挙動変更:
   - **encoding (`src/utils/encoding.ts`)**: WHATWG Encoding 準拠で判定順を **BOM → `Content-Type` の `charset` → `<meta charset>` (先頭 4 KiB、未検出時は 64 KiB) → `jschardet` (先頭 64 KiB) → `utf-8`** に変更（以前は `Content-Type` を見ていなかった）。UTF-8 高速パス（先頭 BOM 除去付き）と組込 `TextDecoder('iso-2022-jp')` への移行により `encoding-japanese` 等の未使用依存 6 件を削除
   - **plugin: wikipedia (`src/plugins/wikipedia.ts`)**: MediaWiki API が `missing` を返した存在しない記事で空カードではなく `null` を返すように変更（`summaly()` 経由では `failed summarize` を throw）
