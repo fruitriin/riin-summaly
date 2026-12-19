@@ -13,14 +13,15 @@ import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSy
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-/** 学習対象の取得経路。`scpaping` カスケードの段ごとに対応する。 */
-export type DomainStrategy = 'default' | 'fallback_ua' | 'proxy' | 'curl_cffi';
+/** 学習対象の取得経路。`scpaping` の各取得経路に対応する。 */
+export type DomainStrategy = 'default' | 'fallback_ua' | 'proxy' | 'curl_cffi' | 'home_relay';
 
 const VALID_STRATEGIES: ReadonlySet<string> = new Set<DomainStrategy>([
 	'default',
 	'fallback_ua',
 	'proxy',
 	'curl_cffi',
+	'home_relay',
 ]);
 
 export interface DomainStrategyEntry {

@@ -249,6 +249,7 @@ async function fetchByStrategy(
 	fallback: FallbackUaConfig | undefined,
 	proxyCfg: import('@/utils/proxy-fallback.js').ProxyFallbackConfig | undefined,
 	curlCffiCfg: import('@/utils/curl-cffi-fetch.js').CurlCffiFallbackConfig | undefined,
+	homeRelayCfg: import('@/utils/home-relay.js').HomeRelayConfig | undefined,
 	signal: AbortSignal,
 ): Promise<Got.Response<string> | null> {
 	if (strategy === 'default') {
@@ -269,12 +270,19 @@ async function fetchByStrategy(
 		const { viaProxyWorker } = await import('@/utils/proxy-fallback.js');
 		return await viaProxyWorker({ ...args, method: 'GET' }, proxyCfg, signal);
 	}
-	// strategy === 'curl_cffi' (DomainStrategy のユニオン型を網羅)
-	if (curlCffiCfg == null || !curlCffiCfg.enabled) return null;
+	if (strategy === 'curl_cffi') {
+		if (curlCffiCfg == null || !curlCffiCfg.enabled) return null;
+		const targetUrl = new URL(args.url);
+		if (targetUrl.protocol !== 'https:') return null;
+		const { viaCurlCffi } = await import('@/utils/curl-cffi-fetch.js');
+		return await viaCurlCffi({ ...args, method: 'GET' }, curlCffiCfg, signal);
+	}
+	// strategy === 'home_relay'
+	if (homeRelayCfg == null || !homeRelayCfg.enabled || homeRelayCfg.secret === '') return null;
 	const targetUrl = new URL(args.url);
 	if (targetUrl.protocol !== 'https:') return null;
-	const { viaCurlCffi } = await import('@/utils/curl-cffi-fetch.js');
-	return await viaCurlCffi({ ...args, method: 'GET' }, curlCffiCfg, signal);
+	const { viaHomeRelay } = await import('@/utils/home-relay.js');
+	return await viaHomeRelay({ ...args, method: 'GET' }, homeRelayCfg, signal);
 }
 
 /**
@@ -303,6 +311,7 @@ async function fetchResponse(
 	fallback: FallbackUaConfig | undefined,
 	proxyCfg: import('@/utils/proxy-fallback.js').ProxyFallbackConfig | undefined,
 	curlCffiCfg: import('@/utils/curl-cffi-fetch.js').CurlCffiFallbackConfig | undefined,
+	homeRelayCfg: import('@/utils/home-relay.js').HomeRelayConfig | undefined,
 ): Promise<Got.Response<string>> {
 	// 経路学習キャッシュ fast path
 	//
@@ -345,15 +354,31 @@ async function fetchResponse(
 	} catch { /* URL parse 失敗時は抑制機構をバイパス (取得自体は下流で失敗する) */ }
 	const suppressed = suppressHost != null && suppressCache.isSuppressed(suppressHost);
 
-	const challengers = suppressed ? [] : ALL_STRATEGIES.filter((s) => s !== champion);
+	const homeRelayEnabled = homeRelayCfg?.enabled === true && homeRelayCfg.secret !== '';
+	const onlyOnFallback = homeRelayCfg?.onlyOnFallback ?? true;
+	let challengers: DomainStrategy[];
+	let fallbackChallengers: DomainStrategy[] = [];
+	if (suppressed) {
+		challengers = [];
+	} else if (!homeRelayEnabled) {
+		// 無効時は home_relay を候補から外し、outcomes や実行コストへの影響をゼロにする
+		challengers = ALL_STRATEGIES.filter((s) => s !== champion && s !== 'home_relay');
+	} else if (champion === 'home_relay') {
+		challengers = ALL_STRATEGIES.filter((s) => s !== 'home_relay');
+	} else if (onlyOnFallback) {
+		challengers = ALL_STRATEGIES.filter((s) => s !== champion && s !== 'home_relay');
+		fallbackChallengers = ['home_relay'];
+	} else {
+		challengers = ALL_STRATEGIES.filter((s) => s !== champion);
+	}
 	const thresholdMs = opts?.hedgedThresholdMs ?? DEFAULT_HEDGED_THRESHOLD_MS;
 
 	const fetcher: FetchStrategyFn<Got.Response<string>> = (strategy, signal) =>
-		fetchByStrategy(args, strategy, fallback, proxyCfg, curlCffiCfg, signal);
+		fetchByStrategy(args, strategy, fallback, proxyCfg, curlCffiCfg, homeRelayCfg, signal);
 
 	try {
 		const result = await hedgedRace(
-			{ champion, challengers, thresholdMs, isFinalError },
+			{ champion, challengers, fallbackChallengers, thresholdMs, isFinalError },
 			fetcher,
 			() => true, // HTTP 層では取得成功 = valid (thin 判定は summary 層)
 		);
@@ -445,7 +470,8 @@ export async function scpaping(
 	// 段階構造: ① default UA → ② fallback UA → ③ proxy worker → ④ curl_cffi
 	const curlCffiCfg = opts?.curlCffiFallback;
 	const proxyCfg = opts?.proxyFallback;
-	const response = await fetchResponse(args, opts, fallback, proxyCfg, curlCffiCfg);
+	const homeRelayCfg = opts?.homeRelay;
+	const response = await fetchResponse(args, opts, fallback, proxyCfg, curlCffiCfg, homeRelayCfg);
 
 	// PDF レスポンスは別パスで処理する。
 	// enablePdf が真のときのみ typeFilter で application/pdf を許可しているため、

@@ -21,13 +21,15 @@ import type { DomainStrategy } from '@/utils/domain-strategy-cache.js';
 /**
  * 全 strategy 一覧。`challengers` は通常 `ALL_STRATEGIES - champion` で導出する。
  */
-export const ALL_STRATEGIES: readonly DomainStrategy[] = ['default', 'fallback_ua', 'proxy', 'curl_cffi'];
+export const ALL_STRATEGIES: readonly DomainStrategy[] = ['default', 'fallback_ua', 'proxy', 'curl_cffi', 'home_relay'];
 
 export interface HedgedRaceConfig {
 	/** 第一候補。即起動 */
 	champion: DomainStrategy;
 	/** 並列発火対象 (= ALL_STRATEGIES - champion - 起動不可な経路) */
 	challengers: readonly DomainStrategy[];
+	/** Stage 1 (champion + challengers) がすべて失敗・invalid だったときだけ起動する 2 段目候補 */
+	fallbackChallengers?: readonly DomainStrategy[];
 	/**
 	 * champion 起動から N ms 経過したら challengers を並列起動 (default 5000)。
 	 * 0 にすると champion と challengers が同時起動 (= 完全並列。debug / explore 用途)。
@@ -272,8 +274,8 @@ export async function hedgedRace<T>(
 				outcomes: { ...outcomes },
 			};
 		} catch {
-			// Promise.any が AggregateError で reject = 全経路が error / gate_failed / invalid
-			// 全 settled を集めて、最速の thin (= invalid だが result あり) を返す
+			// Promise.any が AggregateError で reject = Stage 1 全経路が error / gate_failed / invalid
+			// 全 settled を集めて outcomes を確定させる
 			const settledList = await Promise.all(inFlight);
 
 			// outcomes に反映
@@ -283,6 +285,62 @@ export async function hedgedRace<T>(
 					? 'error'
 					: (s.result == null ? 'gate_failed' : 'invalid');
 			}
+
+			// Stage 2: 自宅回線リレーなど帯域保護したい経路を、Stage 1 全滅時のみ発火する
+			const fallbackStrategies = config.fallbackChallengers ?? [];
+			let stage2Fired = false;
+			if (fallbackStrategies.length > 0) {
+				stage2Fired = true;
+				const stage2Promises = fallbackStrategies.map(launchStrategy);
+				const stage2Wrappers = stage2Promises.map((p) =>
+					p.then(async (settled) => {
+						if (settled.error != null) throw settled.error;
+						if (settled.result == null) throw new Error('gate_failed');
+						const valid = await classifyValidity(settled.result, isValidResponse);
+						if (!valid) {
+							if (outcomes[settled.strategy] == null) {
+								outcomes[settled.strategy] = 'invalid';
+							}
+							throw new Error('invalid');
+						}
+						return settled;
+					}),
+				);
+				stage2Wrappers.forEach((w) => { w.catch(() => { /* noop */ }); });
+
+				try {
+					const stage2Winner = await Promise.any(stage2Wrappers);
+					outcomes[stage2Winner.strategy] = 'valid';
+					winnerStrategy = stage2Winner.strategy;
+					for (const [s, ac] of aborters) {
+						if (s !== stage2Winner.strategy) {
+							if (outcomes[s] == null) {
+								outcomes[s] = 'aborted';
+							}
+							ac.abort();
+						}
+					}
+					return {
+						response: stage2Winner.result as T,
+						winnerStrategy: stage2Winner.strategy,
+						hedgeFired: true,
+						latencyMs: { ...latencyMs },
+						outcomes: { ...outcomes },
+					};
+				} catch {
+					const stage2Settled = await Promise.all(stage2Promises);
+					for (const s of stage2Settled) {
+						if (outcomes[s.strategy] == null) {
+							outcomes[s.strategy] = s.error != null
+								? 'error'
+								: (s.result == null ? 'gate_failed' : 'invalid');
+						}
+						settledList.push(s);
+					}
+				}
+			}
+
+			const anyHedgeFired = fired || stage2Fired;
 
 			// 最速の invalid (= thin だが result あり) を選ぶ
 			const invalidsWithResult = settledList
@@ -294,7 +352,7 @@ export async function hedgedRace<T>(
 				return {
 					response: winner.result as T,
 					winnerStrategy: winner.strategy,
-					hedgeFired: fired,
+					hedgeFired: anyHedgeFired,
 					latencyMs,
 					outcomes,
 				};
@@ -306,7 +364,7 @@ export async function hedgedRace<T>(
 				return {
 					response: championInvalidResult,
 					winnerStrategy: config.champion,
-					hedgeFired: fired,
+					hedgeFired: anyHedgeFired,
 					latencyMs,
 					outcomes,
 				};
@@ -322,7 +380,7 @@ export async function hedgedRace<T>(
 			}
 			// hedge 情報 (hedgeFired / outcomes / latencyMs) を error に載せて catch 側に伝える。
 			// hedge fire しているケース (= 全 challenger fail で error 集約) でも本番診断が可能。
-			const hedgeInfo = { hedgeFired: fired, outcomes: { ...outcomes }, latencyMs: { ...latencyMs } };
+			const hedgeInfo = { hedgeFired: anyHedgeFired, outcomes: { ...outcomes }, latencyMs: { ...latencyMs } };
 			if (causes.length === 0) {
 				// 全 gate_failed (= config 上使える経路がなかった、champion も即時 gate_failed だった)
 				throw new HedgedRaceAllFailedError(

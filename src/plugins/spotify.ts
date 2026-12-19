@@ -80,6 +80,7 @@ async function fetchArtist(url: URL, opts?: GeneralScrapingOptions): Promise<str
 			operationTimeout,
 			proxyFallback: undefined,
 			curlCffiFallback: undefined,
+			homeRelay: undefined,
 			_cacheRecording: undefined,
 		});
 		return extractArtist($);

@@ -126,6 +126,68 @@ type CurlCffiCliResponse =
 	};
 
 /**
+ * CLI / デーモン応答の JSON を検証し、`Got.Response<string>` 形式に整形する共通ヘルパ。
+ */
+export function formatCurlCffiResponse(
+	cliResult: CurlCffiCliResponse,
+	args: GotOptions,
+	maxBytes: number,
+	label = 'curl_cffi',
+): Got.Response<string> {
+	if ('error' in cliResult) {
+		// `ssrf_blocked` は categorizeError 側で Private IP rejected として分類されるメッセージに揃える
+		if (cliResult.category === 'ssrf_blocked') {
+			throw new Error(`Private IP rejected: ${cliResult.error}`);
+		}
+		throw new Error(`${label} (${cliResult.category}): ${cliResult.error}`);
+	}
+
+	if (cliResult.status >= 400) {
+		throw new StatusError(
+			`${cliResult.status} (via ${label})`,
+			cliResult.status,
+			`${label} error`,
+		);
+	}
+
+	if (args.typeFilter != null) {
+		const ct = cliResult.content_type;
+		if (ct === '' || !ct.match(args.typeFilter)) {
+			throw new Error(`Rejected by type filter ${ct} (via ${label})`);
+		}
+	}
+
+	// Python 側で既にデコード済みの文字列を UTF-8 として扱い、二重デコードを避ける
+	const rawBody = Buffer.from(cliResult.body, 'utf8');
+	if (rawBody.byteLength > maxBytes) {
+		throw new Error(`maxSize exceeded (${rawBody.byteLength} > ${maxBytes}) on response (via ${label})`);
+	}
+
+	let resolvedUrl = args.url;
+	if (cliResult.final_url !== '') {
+		try {
+			const parsed = new URL(cliResult.final_url);
+			if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+				resolvedUrl = cliResult.final_url;
+			}
+		} catch {
+			// 不正な URL は無視
+		}
+	}
+
+	return {
+		[PREDECODED_UTF8]: true,
+		body: cliResult.body,
+		rawBody,
+		headers: cliResult.headers,
+		statusCode: cliResult.status,
+		statusMessage: '',
+		url: resolvedUrl,
+		ip: undefined,
+	} as unknown as Got.Response<string>;
+}
+
+/**
  * `tools/curl-cffi-fetcher/` の Python CLI を `uv run fetch <url>` で起動し、
  * stdout の JSON をパースして `Got.Response<string>` 形式で返す。
  *
@@ -162,63 +224,7 @@ export async function viaCurlCffi(
 		)
 		: await runCurlCffiCli(args.url, cfg, responseTimeoutSec, maxBytes, overrideHeaders, externalSignal);
 
-	if ('error' in cliResult) {
-		// CLI のエラー category を Node 側で適切に分類できる形に変換。
-		// `ssrf_blocked` は Node 側 `categorizeError` で「Private IP rejected」相当に拾われるよう、
-		// Error message に `Private IP rejected` を含める形にして category 復元できるようにする。
-		if (cliResult.category === 'ssrf_blocked') {
-			throw new Error(`Private IP rejected: ${cliResult.error}`);
-		}
-		throw new Error(`curl_cffi (${cliResult.category}): ${cliResult.error}`);
-	}
-
-	if (cliResult.status >= 400) {
-		throw new StatusError(
-			`${cliResult.status} (via curl_cffi)`,
-			cliResult.status,
-			'curl_cffi error',
-		);
-	}
-
-	// content-type の type filter 再検証 (defense-in-depth)。
-	if (args.typeFilter != null) {
-		const ct = cliResult.content_type;
-		if (ct === '' || !ct.match(args.typeFilter)) {
-			throw new Error(`Rejected by type filter ${ct} (via curl_cffi)`);
-		}
-	}
-
-	// **エンコーディング契約**: `cliResult.body` は CLI (`fetch.py`) 側で `curl_cffi` の
-	// `response.text` (Content-Type の charset または chardet で検出してデコード済み) として
-	// Python str を JSON 文字列に乗せて渡されてくる。**Node 側では UTF-8 として固定的に扱う**
-	// 設計選択 (二重デコードを避ける)。
-	const rawBody = Buffer.from(cliResult.body, 'utf8');
-	if (rawBody.byteLength > maxBytes) {
-		throw new Error(`maxSize exceeded (${rawBody.byteLength} > ${maxBytes}) on response (via curl_cffi)`);
-	}
-
-	let resolvedUrl = args.url;
-	if (cliResult.final_url !== '') {
-		try {
-			const parsed = new URL(cliResult.final_url);
-			if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-				resolvedUrl = cliResult.final_url;
-			}
-		} catch {
-			// 不正な URL は無視
-		}
-	}
-
-	return {
-		[PREDECODED_UTF8]: true,
-		body: cliResult.body,
-		rawBody,
-		headers: cliResult.headers,
-		statusCode: cliResult.status,
-		statusMessage: '',
-		url: resolvedUrl,
-		ip: undefined,
-	} as unknown as Got.Response<string>;
+	return formatCurlCffiResponse(cliResult, args, maxBytes, 'curl_cffi');
 }
 
 /**
@@ -393,9 +399,11 @@ export async function viaCurlCffiDaemon(
 	overrideHeaders: Record<string, string> = {},
 	externalSignal?: AbortSignal,
 	effectiveTimeoutMs?: number,
+	options?: { label?: string; explicitSecret?: string },
 ): Promise<CurlCffiCliResponse> {
+	const label = options?.label ?? 'curl_cffi daemon';
 	if (externalSignal?.aborted) {
-		throw new HedgeAbortedError('curl_cffi daemon aborted by external signal');
+		throw new HedgeAbortedError(`${label} aborted by external signal`);
 	}
 
 	// Node 側の中断時刻を超えてデーモンが取得を続けスロットを占有しないよう timeout を揃える
@@ -410,7 +418,10 @@ export async function viaCurlCffiDaemon(
 		max_bytes: maxBytes,
 		headers: overrideHeaders,
 	});
-	const secret = resolveCurlCffiDaemonSecret(cfg.daemonSecret);
+	// home_relay など別シークレット体系の呼出元が SUMMALY_CURL_CFFI_SECRET で上書きされないようにする
+	const secret = options?.explicitSecret !== undefined
+		? options.explicitSecret
+		: resolveCurlCffiDaemonSecret(cfg.daemonSecret);
 	const headers: Record<string, string> = {
 		'content-type': 'application/json',
 		...(secret ? signDaemonRequest('POST', '/fetch', rawBody, secret) : {}),
@@ -457,7 +468,7 @@ export async function viaCurlCffiDaemon(
 				totalBytes += chunk.byteLength;
 				if (totalBytes > maxResponseBytes) {
 					ac.abort();
-					settle(() => reject(new Error(`maxSize exceeded (${totalBytes} > ${maxResponseBytes}) on curl_cffi daemon response`)));
+					settle(() => reject(new Error(`maxSize exceeded (${totalBytes} > ${maxResponseBytes}) on ${label} response`)));
 					return;
 				}
 				chunks.push(chunk);
@@ -473,23 +484,26 @@ export async function viaCurlCffiDaemon(
 			});
 		});
 
+		if (statusCode === 429) {
+			throw new StatusError(`429 (${label} rate limited)`, 429, 'Too Many Requests');
+		}
 		if (statusCode === 503) {
-			throw new Error('curl_cffi daemon overloaded (503)');
+			throw new Error(`${label} overloaded (503)`);
 		}
 		if (statusCode === 403) {
-			throw new Error('curl_cffi daemon authentication failed (403)');
+			throw new Error(`${label} authentication failed (403)`);
 		}
 		if (statusCode >= 400) {
-			throw new Error(`curl_cffi daemon error (HTTP ${statusCode}): ${rawResponse.slice(0, 300)}`);
+			throw new Error(`${label} error (HTTP ${statusCode}): ${rawResponse.slice(0, 300)}`);
 		}
 		try {
 			return JSON.parse(rawResponse) as CurlCffiCliResponse;
 		} catch (e) {
-			throw new Error(`curl_cffi daemon: malformed JSON: ${e instanceof Error ? e.message : String(e)}`);
+			throw new Error(`${label}: malformed JSON: ${e instanceof Error ? e.message : String(e)}`);
 		}
 	} catch (err) {
 		if (abortState.external || externalSignal?.aborted) {
-			throw new HedgeAbortedError('curl_cffi daemon aborted by external signal');
+			throw new HedgeAbortedError(`${label} aborted by external signal`);
 		}
 		throw err;
 	} finally {
