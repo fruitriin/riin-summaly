@@ -1,16 +1,14 @@
-# summaly Fastify モードの設定例 (phase16.3 整理版)。
+# summaly Fastify モードの設定例。
 # 運用時は `cp config.example.toml config.toml` で複製して値を調整する。
 # `pnpm serve [config.toml]` で読み込まれる。
 #
-# **基本方針** (phase16.3 + phase16.4):
+# **基本方針**:
 # - 各機能は `enabled = true/false` で有効化を明示する (デフォルト値で動かしたいなら enabled だけ書けば OK)
 # - 旧バージョンとの互換性は維持しない。未知キーは起動失敗 (DEPRECATED.md 参照)
-# - 経路依存 fail-fast: `[scraping.strategy_cache]` の bootstrap が proxy/curl_cffi 経路を要求する場合、
-#   該当セクションが `enabled = true` でないと起動失敗する (黙って動かない状態を防ぐ)
-# - **起動時 healthcheck (phase16.4)**: 各機能の `enabled = true` 時、`url` / `secret` /
-#   `projectDir` / `uvPath` が placeholder のままだったり、uv が PATH に無い等を起動時に検出して
-#   fail-fast。本ファイルでは「enabled = true 時に必須な項目」を placeholder 値のまま (コメント無し)
-#   で書いてあるので、`enabled = true` にして起動 → 具体的なエラーで何を埋めるべきか分かる UX。
+# - **起動時 healthcheck**: 各機能の `enabled = true` 時、`url` / `secret` / `projectDir` / `publicUrl` が
+#   placeholder のままだったり、`uv` / `tools/curl-cffi-fetcher` が動作しない場合に起動時 fail-fast。
+#   本ファイルでは「enabled = true 時に必須な項目」を placeholder 値のまま書いてあるので、
+#   `enabled = true` にして起動すれば何を埋めるべきかがエラーメッセージで分かる。
 #
 # 環境変数との関係:
 #   - `SUMMALY_CONFIG_PATH`           : ファイルパスを上書き (CLI 引数 > env > "./config.toml")
@@ -28,20 +26,20 @@ port = 3000
 [summaly]
 # 共通 SummalyOptions (リクエスト個別の挙動)。
 # 全項目デフォルト値があるので、必要な値だけ override する。
-# userAgent = "SummalyBot/5.4"           # 省略すると `SummalyBot/<version>` が使われる
+# userAgent = "Mozilla/5.0 (compatible; SummalyBot/5.3.0; +https://github.com/fruitriin/riin-summaly)"
 # responseTimeout = 20000                # ミリ秒。フェーズごと (DNS解決・接続・レスポンス各々)
 # operationTimeout = 60000               # ミリ秒。リクエスト全体
 # contentLengthLimit = 10485760          # 10 MiB。受信前 + 受信中の両方で監視
 # contentLengthRequired = false          # true で Content-Length 未指定のレスポンスを拒否
-# useRange = true                        # phase16.3 で internal default を true に変更。明示 false で off
+# useRange = true                        # デフォルト true。明示 false で off
 
 [summaly.cache]
 # Cache-Control ヘッダ + プロセス内 LRU + in-flight dedup。
 # Misskey の Got/node-fetch は Cache-Control を解釈しないので summaly 側で持つのが事実上必須。
 # maxAge = 604800                          # 成功レスポンスの max-age (秒)。デフォルト 1 週間
 # errorMaxAge = 3600                     # エラーレスポンスの max-age (秒、デフォルト 1 時間)
-# inMemory = true                          # プロセス内 LRU キャッシュを有効化
-# inMemoryMaxEntries = 1000              # LRU の最大エントリ数 (1 エントリ数 KB 想定)
+# inMemory = false                         # デフォルト false。本番サーバでは true を推奨
+# inMemoryMaxEntries = 1000              # LRU の最大エントリ数 (正整数。1 エントリ数 KB 想定)
 # inFlightDedup = true                     # 同一 URL の並列リクエストを 1 本化 (thundering herd 緩和)
 
 [summaly.pdf]
@@ -49,25 +47,19 @@ port = 3000
 enabled = false
 
 [scraping.strategy_cache]
-# 経路学習キャッシュ (phase14)。host + path prefix 単位で「成功した取得経路」(default / fallback_ua /
+# 経路学習キャッシュ。host + path prefix 単位で「成功した取得経路」(default / fallback_ua /
 # proxy / curl_cffi) を学習し、JSONL で永続化する。bootstrap (`data/domain-strategy-bootstrap.jsonl`、
 # yodobashi → curl_cffi、sqex → proxy 等) を npm 同梱しているので、新規環境でも初日から最適経路で動く。
-# phase20.4: リンクごとにパスが変わるサイト (redd.it 等の短縮 URL 型) は、異なるパスで同じ経路が
+# リンクごとにパスが変わるサイト (redd.it 等の短縮 URL 型) は、異なるパスで同じ経路が
 # 3 回勝った時点で host 全体に自動一般化される (host レベル昇格)。
-#
-# **経路依存 fail-fast (phase16.3)**: bootstrap に proxy / curl_cffi 経路 entry がある状態で対応する
-# 経路 (`[scraping.proxy]` / `[scraping.curl_cffi]`) が `enabled = false` だと **起動失敗** する。
-# 黙って動かない状態を防ぐため、bootstrap と enabled は整合させる必要がある。
-#
-# 初期状態は `enabled = false` (proxy / curl_cffi が未セットアップだから)。
-# proxy + curl_cffi の両方を `enabled = true` にしてから本セクションも `enabled = true` に切り替える。
+# 無効化された経路の bootstrap エントリは hedged race で gate_failed (中立) としてスキップされる。
 enabled = false
 # runtimePath = "/var/cache/summaly/domain-strategy.jsonl" # 学習結果の永続化先。省略時は in-memory のみ
 
 [scraping.proxy]
-# Cloudflare Workers Free にデプロイした outbound proxy 経由のフォールバック (phase12.1)。
-# Vultr Tokyo IP からの amazon.co.jp / sqex 等が IP レピュテーション層で 500 になる問題を救援する。
-# 発火対象 host はコード側で bootstrap.jsonl から自動導出される (`domains` 設定は不要)。
+# Cloudflare Workers Free にデプロイした outbound proxy 経由のフォールバック。
+# Vultr Tokyo IP からの amazon.co.jp / sqex 等が IP レピュテーション層で遮断される問題を救援する。
+# hedged race の challenger として全 https: URL に対して並列発火する (`domains` 設定は不要)。
 #
 # **シークレット**: `secret` を TOML 直書きせず env `SUMMALY_PROXY_SECRET` 経由が推奨。
 #
@@ -79,11 +71,11 @@ url = "https://summaly-proxy.<your>.workers.dev"
 secret = "..."                          # 推奨: env SUMMALY_PROXY_SECRET 経由
 
 [scraping.curl_cffi]
-# curl_cffi (libcurl-impersonate) を使った TLS layer bot block 救援フォールバック (phase12.5)。
+# curl_cffi (libcurl-impersonate) を使った TLS layer bot block 救援フォールバック。
 # proxy fallback でも救えない TLS フィンガープリント切断 (yodobashi 級の HTTP/2 INTERNAL_ERROR /
 # 即時切断) に対し、`tools/curl-cffi-fetcher/` の Python CLI を spawn して
 # Chrome / Firefox / Safari の TLS フィンガープリントを偽装してリトライする。
-# 発火対象 host はコード側で bootstrap.jsonl から自動導出される (`domains` 設定は不要)。
+# hedged race の challenger として全 https: URL に対して並列発火する (`domains` 設定は不要)。
 #
 # **運用要件**: production server に `uv` (Python パッケージマネージャ) を別途インストールし、
 # `cd tools/curl-cffi-fetcher && uv sync` で依存解決しておく必要がある。
@@ -161,13 +153,9 @@ parseFailureLog = false
 # parseFailureLogBlockedJsonlPath = "/var/log/summaly/parse-failures-blocked.jsonl"
 
 [embed]
-# プレーヤー iframe として読まれる JS なし HTML+CSS を返すエンドポイント (phase13.1)。
-# 対応プラグイン (現状 syosetu / kakuyomu) で `renderEmbed` を実装したものが自動で対象になる。
-#
-# **phase16.3 変更**:
-# - publicUrl は `[server]` から `[embed]` に移動 (embed でしか使わないため)
-# - allowedPlugins は廃止。`[plugins].allowed` × `renderEmbed` 実装プラグインから自動構成される。
-#   embed 対応プラグインを部分的に除外したい場合は `[plugins].allowed` から外す
+# プレーヤー iframe として読まれる JS なし HTML+CSS を返すエンドポイント。
+# `renderEmbed` を実装したプラグイン (syosetu / kakuyomu / google-drive / dmm / dlsite / iwara / komiflo / nijie)
+# のうち、`[plugins].allowed` に含まれるものが自動で対象になる。
 enabled = false
-publicUrl = "https://summaly.example.com"   # https: 必須。embed 機能を使う場合は必須
-# frameAncestors = ["*"]                      # iframe を読み込んで良いオリジン (CSP frame-ancestors)。商用は明示制限推奨
+publicUrl = "https://summaly.<your-domain>.com" # https: 必須。embed 機能を使う場合は実 URL に書き換える
+# frameAncestors = ["*"]                        # iframe を読み込んで良いオリジン (CSP frame-ancestors)。商用は明示制限推奨

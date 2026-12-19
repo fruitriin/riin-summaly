@@ -15,13 +15,13 @@ phase12.1 [Plan](../../docs/plans/phase12.1-cf-workers-proxy-fallback.md) は **
 tools/cf-proxy-worker/
 ├── package.json     — wrangler / workers-types のみ。**summaly 本体の package.json には影響しない**
 ├── tsconfig.json    — Workers 専用 (lib: ES2022, types: workers-types)
-├── wrangler.toml    — Free プラン用設定 + ALLOWED_DOMAINS / MAX_BODY_BYTES env vars
-├── src/index.ts     — ~150 行: HMAC 検証 + URL allowlist + fetch 透過
+├── wrangler.toml    — Free プラン用設定 + MAX_BODY_BYTES / TIMESTAMP_WINDOW_MS env vars
+├── src/index.ts     — HMAC 検証 + HTTPS 限定手動リダイレクト追跡 + fetch 透過
 ├── sign.mjs         — curl テスト用の HMAC 署名生成スクリプト (Node std crypto)
 └── README.md        — 本ファイル
 ```
 
-`tools/` ディレクトリは summaly のルート `package.json` の `files: ["built", "LICENSE"]` 対象外なので、**npm publish には含まれない**（summaly を `npm install` する利用者は影響を受けない）。
+`tools/` ディレクトリは summaly のルート `package.json` の `files: ["built", "data", "LICENSE"]` 対象外なので、**npm publish には含まれない**（summaly を `npm install` する利用者は影響を受けない）。
 
 ## デプロイ手順 (オーナー実行)
 
@@ -121,14 +121,14 @@ node sign.mjs "https://www.example.com/" "http://localhost:8787" | bash
 
 オープンプロキシ化を防ぐため、以下を多層で適用:
 
-1. **HTTPS 限定** — `target.protocol !== 'https:'` は 403
+1. **HTTPS 限定（リダイレクト各ホップ含む）** — `target.protocol !== 'https:'` は 403。リダイレクトは手動で最大 5 ホップまで追い、各ホップで `https:` を検証（なおプライベート IP 宛ての接続遮断は Cloudflare Workers ランタイム側が担保）
 2. **HMAC-SHA256 + 共有シークレット** — `target_url\ntimestamp` を署名。秘密鍵を知らないと有効リクエストを作れない
 3. **タイムスタンプ窓 ±5 分** — replay 攻撃の有効期間を 5 分に限定
-4. **ドメイン allowlist (Worker 側)** — `wrangler.toml` の `ALLOWED_DOMAINS` env var (Worker 環境変数で上書き可)
-5. **ドメイン allowlist (summaly 側)** — `[scraping.proxy].domains` で独立に持つ。Worker 側と summaly 側の **両方で許可されないと通らない**
-6. **受信ボディ上限** — `MAX_BODY_BYTES` (デフォルト 5 MiB)、巨大ファイル送り込み防止
-7. **定数時間比較** — HMAC 検証でタイミング攻撃を防ぐ
-8. **403 で詳細を返さない** — attacker に情報を与えない（理由は Worker のログに残るだけ）
+4. **受信ボディ上限** — `MAX_BODY_BYTES` (デフォルト 5 MiB)、巨大ファイル送り込み防止
+5. **定数時間比較** — HMAC 検証でタイミング攻撃を防ぐ
+6. **403 で詳細を返さない** — attacker に情報を与えない（理由は Worker のログに残るだけ）
+
+> 旧設計にあった Worker 側 `ALLOWED_DOMAINS` および summaly 側 `[scraping.proxy].domains` は hedged race 移行 (phase18.1) に伴い撤廃されました。シークレット漏洩時は `wrangler secret put SHARED_SECRET` でローテーションしてください。
 
 ## Free プランの上限
 

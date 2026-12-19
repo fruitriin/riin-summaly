@@ -8,16 +8,16 @@ riin-summaly の進化過程で削除された機能・設定の一覧と、運�
 |:--|:--|:--|:--|
 | fastify-cli `--options summaly-config.json` | phase8.1 (リリース 5.4) | TOML config (`pnpm serve config.toml`) | [↓](#fastify-cli---options-summaly-configjson-phase81--リリース-54-で廃止) |
 | `/__diagnostics/parse-failures` HTTP エンドポイント | phase11.5 | `parseFailureLogJsonlPath` (JSONL + `cat \| jq`) | [↓](#__diagnosticsparse-failures-http-エンドポイント-phase115-で廃止) |
-| `parseFailureLogEndpoint` TOML 設定キー | phase11.5 | (silent ignore、移行不要) | [↓](#parsefailurelogendpoint-toml-設定キー-phase115-で廃止) |
+| `parseFailureLogEndpoint` TOML 設定キー | phase11.5 (phase16.3 で起動失敗化) | 削除 (`config.toml` から削除必須) | [↓](#parsefailurelogendpoint-toml-設定キー-phase115-で廃止) |
 | `forceCurlCffiFallback` / `forceProxyFallback` プラグインフラグ | phase14 Step 4 | `data/domain-strategy-bootstrap.jsonl` のエントリ | [↓](#forcecurlcffifallback--forceproxyfallback-プラグインフラグ-phase14-step-4-で廃止) |
 | `[server].publicUrl` TOML キー | phase16.3 | `[embed].publicUrl` | [↓](#serverpubliurl-phase163-で-embedpubliurl-に移動) |
 | `[embed].allowedPlugins` TOML キー | phase16.3 | `[plugins].allowed` × `renderEmbed` 実装プラグインから auto-fill | [↓](#embedallowedplugins-phase163-で削除) |
-| `[scraping.proxy].categories` / `domains` TOML キー | phase16.3 | コード側 default 固定 + bootstrap.jsonl から自動導出 | [↓](#scrapingproxycategories--domains--scrapingcurl_cfficategories--domains--scrapingfallbackcategories-phase163-で削除) |
-| `[scraping.curl_cffi].categories` / `domains` TOML キー | phase16.3 | 同上 | [↑](#scrapingproxycategories--domains--scrapingcurl_cfficategories--domains--scrapingfallbackcategories-phase163-で削除) |
-| `[scraping.fallback].categories` TOML キー | phase16.3 | コード側 default 固定 | [↑](#scrapingproxycategories--domains--scrapingcurl_cfficategories--domains--scrapingfallbackcategories-phase163-で削除) |
-| 旧キー silent ignore (smol-toml の標準挙動) | phase16.3 | 全セクション expectKnownKeys で起動失敗化 | [↓](#旧キー-silent-ignore-phase163-で-fail-fast-起動失敗-に変更) |
+| `[scraping.proxy].categories` / `domains` TOML キー | phase16.3 (phase18.1 で内部フィールドも撤廃) | 削除 (hedged race で `enabled = true` 時に自動候補化) | [↓](#scrapingproxycategories--domains--scrapingcurl_cfficategories--domains--scrapingfallbackcategories-phase163-で削除) |
+| `[scraping.curl_cffi].categories` / `domains` TOML キー | phase16.3 (phase18.1 で内部フィールドも撤廃) | 同上 | [↑](#scrapingproxycategories--domains--scrapingcurl_cfficategories--domains--scrapingfallbackcategories-phase163-で削除) |
+| `[scraping.fallback].categories` TOML キー | phase16.3 (phase18.1 で内部フィールドも撤廃) | 同上 | [↑](#scrapingproxycategories--domains--scrapingcurl_cfficategories--domains--scrapingfallbackcategories-phase163-で削除) |
+| 旧キー silent ignore (smol-toml の標準挙動) | phase16.3 | 全セクション `expectKnownKeys` で起動失敗化 | [↓](#旧キー-silent-ignore-phase163-で-fail-fast-起動失敗-に変更) |
 | 旧 cascade 関数 (`getResponseWithFallback` / `getResponseWithProxyFallback` / `getResponseWithCurlCffiFallback`) + `StrategyTracker` 型 | phase18.1 | hedge race (`fetchByStrategy` から `viaProxyWorker` / `viaCurlCffi` 直接呼び) | [↓](#旧-cascade-関数--strategytracker-phase181-で削除) |
-| `ProxyFallbackConfig.domains` / `CurlCffiFallbackConfig.domains` 内部フィールド + bootstrap 自動導出 + 経路依存 fail-fast | phase18.1 | フィールド自体撤廃 (hedge race ですべての URL に対して並列発火、Worker 側 ALLOWED_DOMAINS が最終防衛、curl_cffi 側 SSRF ガード `assert_public_ip` で防御) | [↓](#proxyfallbackconfigdomains--curlcffifallbackconfigdomains--bootstrap-自動導出--経路依存-fail-fast-phase181-で撤廃) |
+| `ProxyFallbackConfig.domains` / `CurlCffiFallbackConfig.domains` 内部フィールド + bootstrap 自動導出 + 経路依存 fail-fast + Worker `ALLOWED_DOMAINS` | phase18.1 | 撤廃 (hedge race ですべての `https:` URL に並列発火。Worker は HMAC-SHA256 + 5 分タイムスタンプ窓、curl_cffi は `assert_public_ip` で防御) | [↓](#proxyfallbackconfigdomains--curlcffifallbackconfigdomains--bootstrap-自動導出--経路依存-fail-fast-phase181-で撤廃) |
 
 ---
 
@@ -127,8 +127,8 @@ tail -f /var/log/summaly/parse-failures.jsonl | jq -c '.'
 
 ### 移行手順
 
-1. `config.toml` から `parseFailureLogEndpoint = true` を削除 (silent ignore されるので残しても可)
-2. `[diagnostics] parseFailureLogJsonlPath = "/var/log/summaly/parse-failures.jsonl"` を追加 (未設定なら集約はメモリ上のみで再起動時に消える)
+1. `config.toml` から `parseFailureLogEndpoint = true` を削除（phase16.3 以降は未知キーとして起動失敗になるため必須）
+2. `[diagnostics] parseFailureLogJsonlPath` / `parseFailureLogBlockedJsonlPath` を設定（省略時はデフォルトの `./data/parse-failures*.jsonl` を使用）
 3. ログディレクトリを `mkdir -p /var/log/summaly && chown summaly:summaly /var/log/summaly && chmod 750 /var/log/summaly` で準備
 4. 既存の curl ベースの監視スクリプトを `cat | jq` ベースに書き換え
 
@@ -146,13 +146,11 @@ tail -f /var/log/summaly/parse-failures.jsonl | jq -c '.'
 
 上記 HTTP エンドポイント廃止に伴い、対応する TOML キーも実装から削除されました。
 
-**smol-toml は unknown key を silent ignore する** ため、既存ユーザーの `config.toml` に `parseFailureLogEndpoint = true` が残っていても **起動失敗しません** (forward-compat 設計)。`(cfg.summaly).parseFailureLogEndpoint` は実装側で undefined になり、エンドポイント有効化されないだけです。
+phase11.5 当初は smol-toml の既定挙動で silent ignore されていましたが、**phase16.3 の `expectKnownKeys` 導入以降は `config.toml` に残っていると起動時エラーになります**。
 
 ### 移行手順
 
-不要 (削除しても残しても挙動同一)。クリーンナップしたい場合は `config.toml` から該当行を削除。
-
-[test/config-loader.test.ts](test/config-loader.test.ts) に forward-compat テストを置いており、smol-toml の挙動変更で気付けない壊れ方を防いでいます。
+`config.toml` から `parseFailureLogEndpoint` 行を削除してください。
 
 ---
 
@@ -311,18 +309,16 @@ categories = ["bot_blocked", "connection_dropped"]
 [scraping.proxy]
 enabled = true
 url = "https://x.workers.dev"
-# categories はコード側 default `['origin_error', 'bot_blocked']` 固定
-# domains は data/domain-strategy-bootstrap.jsonl から `strategy === "proxy"` の host を自動導出
 
 [scraping.curl_cffi]
 enabled = true
 projectDir = "/path/to/curl-cffi-fetcher"
-# 同上 (domains は bootstrap から自動導出)
 
 [scraping.fallback]
 enabled = true
-# categories はコード側 default `['bot_blocked', 'connection_dropped']` 固定
 ```
+
+> phase16.3 時点では bootstrap.jsonl からの `domains` 自動導出と経路依存 fail-fast が導入されましたが、その後 **phase18.1 の hedged race 移行で両機能とも撤廃** され、現在は `enabled = true` であれば全 `https:` URL で並列候補に入ります。
 
 ### 廃止理由
 
@@ -411,7 +407,7 @@ const result = await hedgedRace(
 
 ### 旧
 
-phase14〜phase16.3 の設計では、proxy / curl_cffi の `domains` 配列で host allowlist を持っていた。phase16.3 で TOML キーは silent ignore に変更したが、内部フィールドは温存し `bin/config-loader.ts` で **bootstrap.jsonl から自動導出** する仕組みになっていた。
+phase14〜phase16.3 の設計では、proxy / curl_cffi の `domains` 配列で host allowlist を持っていた。phase16.3 で TOML キーは未知キーとして起動失敗化しつつ、内部フィールドは温存し `bin/config-loader.ts` で **bootstrap.jsonl から自動導出** する仕組みになっていた。
 
 ```typescript
 // 旧: src/utils/proxy-fallback.ts ProxyFallbackConfig
@@ -447,11 +443,11 @@ hedge race の `fetchByStrategy` で「`enabled === true` + `https:` 」だけ�
 
 - **並列発火モデルとの矛盾**: domains allowlist は cascade 時代の「特定ホストだけ proxy で救援」発想。hedge race では「全 URL で全経路試す」が前提なので allowlist が機能しない
 - **bootstrap 自動導出の運用負担**: 「bootstrap entry がない host で proxy/curl_cffi が呼ばれない」隠れ仕様で、本番で「monotaro が phase18 hedge race でも救援されない」原因究明が困難に
-- **SSRF 防御は別経路で確保**: proxy → Worker 側 `ALLOWED_DOMAINS` (オープンプロキシ化防止)、curl_cffi → Python 側 `assert_public_ip` (private IP rejection)
+- **SSRF / 悪用防御は別経路で確保**: proxy → Worker 側 HMAC-SHA256 + 5 分タイムスタンプ窓 + 全ホップ `https:` 限定（`ALLOWED_DOMAINS` も phase18.1 で撤廃）、curl_cffi → Python 側 `assert_public_ip` (private / CGNAT IP rejection)
 
 ### 移行手順
 
-`config.toml` の `[scraping.proxy].domains` / `[scraping.curl_cffi].domains` / `[scraping.proxy].categories` / `[scraping.curl_cffi].categories` キーは **silent ignore** (起動失敗にしない、forward-compat)。明示的な削除は不要だが、不要キーとして掃除推奨。
+`config.toml` に `[scraping.proxy].domains` / `[scraping.curl_cffi].domains` / `[scraping.proxy].categories` / `[scraping.curl_cffi].categories` / `[scraping.fallback].categories` が残っている場合は、`expectKnownKeys` により起動時エラーになるため **削除が必須** です。
 
 bootstrap 自動導出が無くなったため、**bootstrap entry なしでも proxy / curl_cffi 経路は発火する**。逆に「bootstrap に書いてないと curl_cffi が動かなかった」サイト (monotaro 等) は phase18.1 で自動救援されるようになる。
 

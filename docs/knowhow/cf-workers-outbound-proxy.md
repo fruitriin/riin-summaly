@@ -257,7 +257,7 @@ StatusError: 500 Internal Server Error
 
 **根本原因**: 本番 Worker が **HMAC-based** から **token-based** にスキーマ変更されていて、summaly 側 (HMAC を送る) と非互換だった。さらに secret も不一致のケースがあった。
 
-**段階的切り分け手順** (`tools/cf-proxy-worker/test-auth-stages.sh` で自動化):
+**段階的切り分け手順** (デバッグ時は以下 4 段階で段階的に認証チェックを有効化して確認):
 
 | Stage | コメントアウトを外す範囲 | 期待動作 |
 |---|---|---|
@@ -348,5 +348,4 @@ ssh summaly "curl -sS -L ... | grep -oE '<title[^>]*>[^<]+</title>'"  # → 404 
 - [amazon-url-normalization.md](amazon-url-normalization.md) — Amazon URL の canonical 化と短縮 URL 対応 (phase12.1 followup の Amazon 特化編)
 - [docs/plans/phase12.1-cf-workers-proxy-fallback.md](../plans/phase12.1-cf-workers-proxy-fallback.md) — Plan
 - [tools/cf-proxy-worker/README.md](../../tools/cf-proxy-worker/README.md) — Worker デプロイ手順
-- [tools/cf-proxy-worker/test-auth-stages.sh](../../tools/cf-proxy-worker/test-auth-stages.sh) — 認証段階的復活デバッグ
 - [src/utils/proxy-fallback.ts](../../src/utils/proxy-fallback.ts) — summaly 側組み込み

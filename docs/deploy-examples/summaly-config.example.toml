@@ -1,4 +1,4 @@
-# summaly Fastify モードの設定例 (deploy 向け、phase16.3 整理版)。
+# summaly Fastify モードの設定例 (deploy 向け)。
 # `pnpm serve /etc/summaly/config.toml` で読み込む想定。
 # 詳細は /config.example.toml またはリポジトリの docs/SETUP.md を参照。
 
@@ -19,27 +19,28 @@ inFlightDedup = true
 enabled = false
 
 [scraping.strategy_cache]
-# 経路学習キャッシュ (phase14)。bootstrap (`data/domain-strategy-bootstrap.jsonl`、yodobashi → curl_cffi、
+# 経路学習キャッシュ。bootstrap (`data/domain-strategy-bootstrap.jsonl`、yodobashi → curl_cffi、
 # sqex → proxy 等) を npm 同梱しており、新規環境でも初日から最適経路で動く。
-# **経路依存 fail-fast (phase16.3)**: bootstrap 経路と対応セクションの enabled が不整合だと起動失敗。
-# proxy + curl_cffi の両方を有効化してから enabled = true に切り替える。
+# 無効化された経路のエントリは hedged race で中立スキップされる。
 enabled = false
 # runtimePath = "/var/cache/summaly/domain-strategy.jsonl"  # 学習結果の永続化先 (省略時 in-memory)
 
 [scraping.proxy]
-# CF Workers proxy 経由の救援 (phase12.1)。Amazon class IP block 用。
+# CF Workers proxy 経由の救援。Amazon class IP block 用。
 # secret は env SUMMALY_PROXY_SECRET 経由で渡す (TOML 直書き避け)。
 # Worker のデプロイ手順は tools/cf-proxy-worker/README.md 参照。
-# 発火対象 host は bootstrap.jsonl から自動導出される (phase16.3、`domains` 設定不要)。
+# hedged race の challenger として全 https: URL に対して並列発火する (`domains` 設定不要)。
 enabled = false
-# url = "https://summaly-proxy.<your>.workers.dev"
+url = "https://summaly-proxy.<your>.workers.dev"
+secret = "..."                          # 推奨: env SUMMALY_PROXY_SECRET 経由
 
 [scraping.curl_cffi]
-# curl_cffi (libcurl-impersonate) で TLS フィンガープリント偽装救援 (phase12.5、yodobashi 等)。
+# curl_cffi (libcurl-impersonate) で TLS フィンガープリント偽装救援 (yodobashi 等)。
 # **運用要件**: production server に `uv` インストール + `cd tools/curl-cffi-fetcher && uv sync` 必須。
-# 発火対象 host は bootstrap.jsonl から自動導出される (phase16.3、`domains` 設定不要)。
+# hedged race の challenger として全 https: URL に対して並列発火する (`domains` 設定不要)。
 enabled = false
-# projectDir = "/path/to/summaly/tools/curl-cffi-fetcher"
+projectDir = "/path/to/summaly/tools/curl-cffi-fetcher"
+uvPath = "/root/.local/bin/uv"          # PATH 上に uv があれば省略可
 
 [scraping.fallback]
 # phase18 hedge race の fallback_ua 経路として並列発火する (旧 phase11.9 cascade を継承)。
@@ -83,8 +84,8 @@ parseFailureLog = false
 # parseFailureLogBlockedJsonlPath = "/var/log/summaly/parse-failures-blocked.jsonl"
 
 [embed]
-# `/embed` エンドポイント (phase13.1)。renderEmbed 実装プラグイン (syosetu / kakuyomu) で
-# iframe HTML を返す。phase16.3 で publicUrl が embed 配下に移動、allowedPlugins は廃止。
+# `/embed` エンドポイント。renderEmbed 実装プラグイン (syosetu / kakuyomu / google-drive /
+# dmm / dlsite / iwara / komiflo / nijie) のうち `[plugins].allowed` に含まれるものが自動で対象になる。
 enabled = false
-# publicUrl = "https://summaly.example.com"   # https: 必須
-# frameAncestors = ["*"]                      # 商用運用は ["https://misskey.example.com"] 等で制限
+publicUrl = "https://summaly.<your-domain>.com"   # https: 必須
+# frameAncestors = ["*"]                          # 商用運用は ["https://misskey.example.com"] 等で制限

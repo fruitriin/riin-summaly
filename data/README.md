@@ -54,4 +54,4 @@
 
 - 削除されたサイトのエントリを残しておいても無害 (lookup 時は HTTP リクエストでエラーになり cache 側で N 連続失敗で破棄される)
 - 巨大化した場合は手動で整理。1 サイト = 1〜数行が標準
-- **PR レビュー時のチェック**: 新規エントリが `curl_cffi` / `proxy` であれば、対応する config (`[scraping.curl_cffi].domains` / `[scraping.proxy].domains`) にも対象 host が含まれているか確認 (allowlist 通らないと bootstrap 値があっても fast path で gate-fail neutral fallthrough になる)
+- **PR レビュー時のチェック**: 新規エントリが `curl_cffi` / `proxy` であれば、該当経路 (`[scraping.curl_cffi]` / `[scraping.proxy]`) で実機取得できることを確認する (`domains` allowlist は廃止済みで、有効化された経路は hedged race の challenger として全 `https:` URL に並列発火する)

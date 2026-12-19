@@ -5,7 +5,7 @@
 
 phase 番号は **着手順**（数値が小さいほど先）。同じ大番号内（例: 2.1 と 2.2）は並列着手可能。
 
-## 現在のフェーズ: phase20.6 完了 (2026-12-19)。auto-run 可能タスクは phase16.5 / 16.6 (低優先) のみ残
+## 現在のフェーズ: phase20.6 完了 (2026-12-19)。auto-run 可能タスクは phase16.6 (低優先) のみ残
 
 > **次サイクル候補消化状況** (`docs/knowhow/addf-dev-operation-patterns.md` 「auto-run 可能タスクが尽きたときの運用」参照):
 > 1. **Plan の半自動 Step を切り分けて API 部分だけ実装** — 候補なし (phase14 Step 5 API は実装済)
@@ -26,7 +26,7 @@ phase 番号は **着手順**（数値が小さいほど先）。同じ大番号
 | — | 11.8 | [docs/plans/phase11.8-fastify-error-logging.md](docs/plans/phase11.8-fastify-error-logging.md) — Fastify モードのエラー観測性回復（500 を pino ログに出す） | S | 完了 (2026-05-05) |
 | — | 11.1 | [docs/plans/phase11.1-deps-update.md](docs/plans/phase11.1-deps-update.md) — 依存更新（patch/minor 安全帯 + major 個別検証） | S〜M | 完了 (2026-05-05、eslint 10 のみ次回送り) |
 | — | 11.3 | [docs/plans/phase11.3-scpaping-follow-redirect.md](docs/plans/phase11.3-scpaping-follow-redirect.md) — Fastify モードで scpaping のリダイレクト follow が無効化されているバグ修正（[riin-summaly#1](https://github.com/fruitriin/riin-summaly/issues/1) 真因） | S | 完了 (2026-05-05) |
-| — | 11.9 | [docs/plans/phase11.9-bot-block-ua-retry.md](docs/plans/phase11.9-bot-block-ua-retry.md) — bot block 対策（複合 UA + フォールバック UA リトライ）。`SummalyBot` 文字列で WAF に弾かれるサイトを救援（実証 2/3 救える） | M | 完了 (2026-05-05、pino fallback フィールドは phase11.6 に廆す) |
+| — | 11.9 | [docs/plans/phase11.9-bot-block-ua-retry.md](docs/plans/phase11.9-bot-block-ua-retry.md) — bot block 対策（複合 UA + フォールバック UA リトライ）。`SummalyBot` 文字列で WAF に弾かれるサイトを救援（実証 2/3 救える） | M | 完了 (2026-05-05、pino fallback フィールドは phase11.6 に移す) |
 | — | 12.1 | [docs/plans/phase12.1-cf-workers-proxy-fallback.md](docs/plans/phase12.1-cf-workers-proxy-fallback.md) — Cloudflare Workers Free を outbound proxy として使い、Amazon class の IP block を救援。実験ステップ (Step 1.3) で GO/NO-GO 判定する設計 | M〜L | 完了 (2026-05-05 GO 確定 → 2026-05-06 followup #1〜#4 で `Rejected by type filter undefined` / 長 query / bare hostname / amzn.asia 短縮 URL すべて本番救援動作確認済み。Step 5 pino fallback フィールドのみ phase11.6 deferral と合流予定) |
 | — | 12.5 | [docs/plans/phase12.5-curl-cffi-fetcher.md](docs/plans/phase12.5-curl-cffi-fetcher.md) — `curl_cffi` (libcurl-impersonate) で Chrome TLS フィンガープリントを偽装し、yodobashi 級の TLS layer bot block を救援 | M〜L | 完了 (Step 1+2+3 完了 2026-05-06、daemon 化検討のみ将来課題) |
 | — | 12.6 | [docs/plans/phase12.6-sqex-store-proxy.md](docs/plans/phase12.6-sqex-store-proxy.md) — Square Enix e-STORE (`store.jp.square-enix.com`) 救援。`forceProxyFallback` フラグ新設 + sqex プラグイン追加。データセンター IP を CDN 段で広く弾く新パターン (HTTP 200 + 正規 404 ページボディ、エラーシグナル無し) を救援 | S〜M | 完了 (2026-05-07、本番デプロイ + 動作確認は運用者側) |
@@ -41,12 +41,12 @@ phase 番号は **着手順**（数値が小さいほど先）。同じ大番号
 | — | 16.2 | [docs/plans/phase16.2-deprecated-md.md](docs/plans/phase16.2-deprecated-md.md) — 廃止された機能の経緯記述を `DEPRECATED.md` に集約。旧 fastify-cli / 診断エンドポイント / parseFailureLogEndpoint / forceX プラグインフラグの 4 機能について「旧 / 新 / 廃止理由 / 移行手順」を一貫構成で記載、各 docs からは 1 行サマリ + リンクに簡素化 | S〜M | 完了 (2026-05-09) |
 | — | 16.3 | [docs/plans/phase16.3-config-cleanup.md](docs/plans/phase16.3-config-cleanup.md) — config 整理 + 経路依存 fail-fast (breaking)。`[server].publicUrl` → `[embed].publicUrl` 移動 / `[embed].allowedPlugins` 削除 / `[scraping.proxy]` / `[scraping.curl_cffi]` / `[scraping.fallback]` の `categories` / `domains` TOML キー削除 (コード側固定 + bootstrap 自動導出) / `expectKnownKeys` 全セクション起動失敗化 / 経路依存 fail-fast / `useRange` default true / `parseFailureLog` ペア + デフォルト | M〜L | 完了 (2026-05-09) |
 | — | 16.4 | [docs/plans/phase16.4-startup-healthcheck.md](docs/plans/phase16.4-startup-healthcheck.md) — 起動時 healthcheck (placeholder + 疎通検証)。`enabled = true` の各機能設定値が placeholder のまま (`<your>` / `/path/to/` / `...`) や uv が PATH に無い等を起動時 fail-fast。example で必須キーを placeholder で残しておけるようにする UX 改善 | S〜M | 完了 (2026-05-09) |
-| 低 | 16.5 | docs/SETUP.md の `[scraping.proxy]` / `[scraping.curl_cffi]` / `[scraping.fallback]` セクションの詳細表 (`categories` / `domains` 設定例) を全面整理。phase16.3 で表面的整合性のみ取った状態のため、内部仕様の説明として残すか / 削除するか判断 | S | 未着手 |
+| — | 16.5 | docs/SETUP.md の `[scraping.proxy]` / `[scraping.curl_cffi]` / `[scraping.fallback]` セクションおよび関連ドキュメントを hedged race / phase18.1 / phase20.3–20.5 実態に合わせて全面整理 | S | 完了 |
 | 低 | 16.6 | proxy 実 HTTP 疎通テスト。Worker 側に `/health` endpoint 追加 + summaly 起動時に HMAC なしで GET → 200 確認。phase16.4 では placeholder 検出のみで止めた、実 HTTP は別 phase | S〜M | 未着手 |
 | 低 | 17.1 | [docs/plans/phase17.1-addf-upstream-prune-stale-markers.md](docs/plans/phase17.1-addf-upstream-prune-stale-markers.md) — `prune-stale-markers` スキルを ADDF 本体に upstream。summaly 側で実証済 (src/+bin/ で 156→5 件、96.8% 削減)。ADDF 利用プロジェクト全般の履歴マーカー累積問題への横展開 | S〜M | 未着手 (着手トリガー: ADDF 本体への寄与タイミング、急がない) |
 | — | 18 | [docs/plans/phase18-hedged-fallback.md](docs/plans/phase18-hedged-fallback.md) — Hedged fallback (champion / challenger 並列発火) で経路選定を全自動化。第一候補 (champion) 失敗 or 5 秒遅延で残り全 strategy を `Promise.any` 並列発火、最速 valid 結果を採用 + 即昇格 (1 回で promotion、N 連続要件なし、降格・除外なし)。Python 側 SSRF ガード追加 (`assert_public_ip`)。`[scraping.fallback].hedgedThresholdMs` 新規 (default 5000)。**経路問題だけのサイト (monotaro クラス) は plugin / config 編集なしで自動救援される**。phase18.1 で healthcheck `uv run fetch --help` / monotaro fail mode J 整理 / Worker `ALLOWED_DOMAINS` 撤廃まで派生対応済 | M〜L | 完了 (2026-05-10、Step 1〜7 + phase18.1 派生まで完了 619 件 pass。`domains` 物理撤廃 / プラグイン棚卸し / 本番デプロイ動作確認は将来 phase or 運用者範囲) |
 | — | 19.2 | [docs/plans/phase19.2-500-error-hardening.md](docs/plans/phase19.2-500-error-hardening.md) — 本番 500 エラー根絶。256h ログ分析で error 308 件中 199 件 (65%) が `getOEmbedPlayer` の `body.html` 型ガード欠落 (fixupx.com 154 件)、6 件が `parseGeneral` の無防備 `new URL` (og:image 等)。残り 103 件は外部要因 (TLS 証明書 / curl_cffi HTTP/2 切断) を `categorizeError` に `tls_error` 等で取り込み warn 降格、「error = 真のバグ」の観測規約を回復 | S〜M | 完了 (2026-07-29、Bug A/B 修正 + tls_error 新設 + 729 件 pass。本番デプロイ + 1 週間後の error 再集計は運用者側) |
-| 中 | 19.1 | [docs/plans/phase19.1-plugin-google-drive.md](docs/plans/phase19.1-plugin-google-drive.md) — Google Drive プレビュープラグイン (iframe player)。`drive.google.com/file/d/<id>/...` を `…/preview` iframe player で返す (video / PDF / 画像 / Docs 全種別)。oEmbed 不在のため player URL を pure 構築、`skipRedirectResolution = true`、title/thumbnail は匿名メタ取得不可で null。**Google Photos は `x-frame-options: SAMEORIGIN` で iframe 不可のため本 phase スコープ外** (Playwright 導入後に card 表示で再検討) | S | 完了 (2026-06-01、Step 1〜4 + E2E 検証完了 677 件 pass。レビュー W-1/W-2/S-1/S-3 対応済。本番デプロイは運用者側) |
+| — | 19.1 | [docs/plans/phase19.1-plugin-google-drive.md](docs/plans/phase19.1-plugin-google-drive.md) — Google Drive プレビュープラグイン (iframe player)。`drive.google.com/file/d/<id>/...` を `…/preview` iframe player で返す (video / PDF / 画像 / Docs 全種別)。oEmbed 不在のため player URL を pure 構築、`skipRedirectResolution = true`、title/thumbnail は匿名メタ取得不可で null。**Google Photos は `x-frame-options: SAMEORIGIN` で iframe 不可のため本 phase スコープ外** (Playwright 導入後に card 表示で再検討) | S | 完了 (2026-06-01、Step 1〜4 + E2E 検証完了 677 件 pass。レビュー W-1/W-2/S-1/S-3 対応済。本番デプロイは運用者側) |
 | — | 20.1 | [docs/plans/phase20.1-spotify-artist-description.md](docs/plans/phase20.1-spotify-artist-description.md) — Spotify アーティスト名補完。oEmbed に無いアーティスト情報を `facebookexternalhit` UA でのページ本体並行取得（`music:musician_description` → `og:description` 先頭セグメント）で補い `description` に格納。track / album パスのみ発火、短縮タイムアウト + proxy / curl_cffi / 経路学習キャッシュ記録の明示無効化で本体経路から分離。外部コントリビューション [PR #6](https://github.com/fruitriin/riin-summaly/pull/6) (@t1nyb0x) の追認 Plan | S | 完了 (2026-07-21、レビュー対応 2a178e9 + E2E 検証済 722 件 pass。本番デプロイは運用者側) |
 | — | 20.2 | [docs/plans/phase20.2-plugin-shazam.md](docs/plans/phase20.2-plugin-shazam.md) — Shazam プラグイン。`/track/<id>` が SNS bot UA 以外では ID と無関係な CDN キャッシュページ (別の曲) を 200 で返す問題を、FB UA 固定で `/song/...` への 307 を追って解決。`lang` → ロケール接頭辞。Facebook bot UA を `FACEBOOK_BOT_UA` として nintendo-store / dmm と共有 | S | 完了 (2026-12-05、本番デプロイは運用者側) |
 | — | 20.3 | [docs/plans/phase20.3-hedge-negative-cache.md](docs/plans/phase20.3-hedge-negative-cache.md) — hedge 負の学習 (勝者なし抑制キャッシュ) + blocked ログ cap 通知。本番 256h ログ分析で hedge fire 13,049 件の 79% (10,367 件) が全経路失敗 = 約 3〜4 万件の無駄アウトバウンド (playing-games.com 3,448 / skeb.jp 785 は全経路 429 で hedge が rate limit を自ら悪化)。勝者なし host を in-memory 短 TTL で記憶し challenger fan-out を抑制 (champion は常時発火 = 復活検知)。付帯: `JsonlAppender` cap 到達の 1 回警告 (blocked JSONL が 2026-07-07 から silent skip 中だった) | M | 完了 (2026-07-29、749 件 pass。SETUP.md 記載は phase16.5 に合流。本番デプロイ + 1 週間後の hedge 勝者なし率再集計は運用者側) |
@@ -58,7 +58,7 @@ phase 番号は **着手順**（数値が小さいほど先）。同じ大番号
 
 > **2026-05-08**: Playwright モード (fail mode I 対策) は [docs/plans/phase15.1-playwright-fallback.md](docs/plans/phase15.1-playwright-fallback.md) に Plan 昇格しました。phase14 経路学習キャッシュに統合する設計方針 (旧 `forcePlaywrightFallback` フラグ案は廃止、`'playwright'` strategy を bootstrap JSONL に追加する形に変更)。着手トリガーは引き続き「fail mode I の発生頻度が無視できないレベル」または「個人的に preview したい SPA EC が増えた時」。
 
-- **phase15.5 候補 (Plan 未起票): `getJson` の経路学習キャッシュ統合**: phase15.4 (nitori) で「JSON API も TLS layer block 配下にあり curl_cffi 経由が必要」というパターンが発見された。現状 `getJson` は `getResponse` 直接呼びで経路学習キャッシュ非統合のため、ニトリプラグインは `viaCurlCffi` 直接呼びの個別 hardcode 方式を取った。同種ケース (TLS 配下 JSON API) が再発したり、`getJson` 利用箇所 (spotify / komiflo / twitter / npmjs / youtube / syosetu) で経路学習キャッシュの便益が見えたら、`getJson` 内部を `fetchResponse` 経路 (typeFilter を JSON 用に上書き) に書き換えることで全プラグイン透過的に経路学習キャッシュ恩恵を受けられる。**着手トリガー**: 同種ケース再発 / `getJson` 利用箇所での経路問題発覚 (e.g. komiflo の `api.komiflo.com` 経由が将来 bot block されるケース等)。サイズ M (`getJson` 改修 + 6 プラグインの副作用評価)
+- **将来候補 (Plan 未起票): `getJson` の経路学習キャッシュ統合**: phase15.4 (nitori) で「JSON API も TLS layer block 配下にあり curl_cffi 経由が必要」というパターンが発見された。現状 `getJson` は `getResponse` 直接呼びで経路学習キャッシュ非統合のため、ニトリプラグインは `viaCurlCffi` 直接呼びの個別 hardcode 方式を取った。同種ケース (TLS 配下 JSON API) が再発したり、`getJson` 利用箇所 (spotify / komiflo / twitter / npmjs / youtube / syosetu) で経路学習キャッシュの便益が見えたら、`getJson` 内部を `fetchResponse` 経路 (typeFilter を JSON 用に上書き) に書き換えることで全プラグイン透過的に経路学習キャッシュ恩恵を受けられる。**着手トリガー**: 同種ケース再発 / `getJson` 利用箇所での経路問題発覚 (e.g. komiflo の `api.komiflo.com` 経由が将来 bot block されるケース等)。サイズ M (`getJson` 改修 + 6 プラグインの副作用評価)
 
 ### 外部リポ連携（summaly スコープ外）
 
@@ -96,7 +96,7 @@ phase11.5 完了（診断エンドポイント廃止）
 phase11.6 完了（迂回候補ログ）
 phase11.7 完了（favicon サムネ）
 phase11.8 完了（エラーログ出力）
-phase11.9 完了（bot block UA リトライ、pino fallback フィールドは phase11.6 に廆す）
+phase11.9 完了（bot block UA リトライ、pino fallback フィールドは phase11.6 に移す）
    ↓
 phase12.1 完了（CF Workers proxy fallback、Step 1〜7 + dev 統合 + E2E 検証済、pino fallback のみ phase11.6 と合流予定）
 phase12.2 完了（youtube /live/ URL 対応）
@@ -111,6 +111,17 @@ phase14   ほぼ完了（Step 1+2+3+4+6+7+5 部分 (`/api/strategy-cache`) 完�
 phase15.1 未着手（Playwright モード、fail mode I 救援。着手トリガー: 発生頻度月 N 件 / 個人的に preview したい SPA EC 増加）
    ↓
 phase18   完了（Hedged fallback、champion / challenger 並列発火で経路選定全自動化、BREAKING、phase18.1 派生対応含む）
+   ↓
+phase19.1 完了（google-drive プラグイン + /embed CSS cqi scale ラップ）
+phase19.2 完了（500 エラー根絶 + tls_error 新設）
+   ↓
+phase20.1 完了（Spotify アーティスト名補完）
+phase20.2 完了（Shazam プラグイン）
+phase20.3 完了（hedge 負の学習 + JsonlAppender cap 警告）
+phase20.4 完了（経路学習キャッシュ host レベル昇格）
+phase20.5 完了（pinnedUserAgent 分離）
+phase20.6 完了（twitter プラグインを X 本体の OGP 取得へ移行）
+phase16.5 完了（docs/SETUP.md 全面整理）
 ```
 
 ---

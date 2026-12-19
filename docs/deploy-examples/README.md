@@ -65,8 +65,9 @@ inMemory = true             # Misskey の Got/node-fetch は Cache-Control を�
 inFlightDedup = true        # ストリーミング由来の thundering herd を 1 本化（デフォルト true）
 
 [diagnostics]
-parseFailureLog = true                                   # プラグイン化候補のドメイン発見器
+parseFailureLog = true                                   # プラグイン化候補のドメイン発見器（Path 両方省略で ./data/parse-failures*.jsonl を自動適用）
 parseFailureLogJsonlPath = "/var/log/summaly/parse-failures.jsonl"
+parseFailureLogBlockedJsonlPath = "/var/log/summaly/parse-failures-blocked.jsonl"
 ```
 
 集約データの参照は **JSONL ファイルを `cat | jq` する運用**:
