@@ -534,9 +534,9 @@ describe('local tests', () => {
 			expect((await summaly(`${host}/normal-title`)).title).toBe('Original Page Title');
 		});
 
-		test('敵対的 JSON-LD の javascript: 画像 URL は拒否され apple-touch-icon へフォールバックする', async () => {
+		test('敵対的 JSON-LD の javascript: / data: 画像 URL は拒否され apple-touch-icon へフォールバックする', async () => {
 			app = fastify();
-			app.get('/evil-image', (_req, reply) => {
+			app.get('/evil-js', (_req, reply) => {
 				const html = '<html><head><title>Safe Page</title>'
 					+ '<link rel="apple-touch-icon" href="/safe-touch.png">'
 					+ '<script type="application/ld+json">'
@@ -546,9 +546,20 @@ describe('local tests', () => {
 				reply.header('content-length', Buffer.byteLength(html));
 				return reply.send(html);
 			});
+			app.get('/evil-data', (_req, reply) => {
+				const html = '<html><head><title>Safe Page</title>'
+					+ '<link rel="apple-touch-icon" href="/safe-touch.png">'
+					+ '<script type="application/ld+json">'
+					+ JSON.stringify({ '@type': 'Article', image: 'data:image/png;base64,AAA' })
+					+ '</script></head><body>x</body></html>';
+				reply.header('content-type', 'text/html');
+				reply.header('content-length', Buffer.byteLength(html));
+				return reply.send(html);
+			});
 			await app.listen({ port });
 
-			expect((await summaly(`${host}/evil-image`)).thumbnail).toBe(`${host}/safe-touch.png`);
+			expect((await summaly(`${host}/evil-js`)).thumbnail).toBe(`${host}/safe-touch.png`);
+			expect((await summaly(`${host}/evil-data`)).thumbnail).toBe(`${host}/safe-touch.png`);
 		});
 	});
 

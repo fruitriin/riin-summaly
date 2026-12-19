@@ -172,6 +172,70 @@ describe('json-ld (phase21.1)', () => {
 			expect(extractJsonLdFallback(cheerio.load(`<script type="application/ld+json">${JSON.stringify(nodes)}</script>`)).title).toBeUndefined();
 		});
 
+		test('深さ 2 万の入れ子 image / publisher 配列でも例外を投げない', () => {
+			const depth = 20_000;
+			const open = '['.repeat(depth);
+			const close = ']'.repeat(depth);
+			const html = `<script type="application/ld+json">{"@type":"Article","image":${open}"https://a.example/x.png"${close},"publisher":${open}"Example"${close}}</script>`;
+			expect(() => extractJsonLdFallback(cheerio.load(html))).not.toThrow();
+			expect(extractJsonLdFallback(cheerio.load(html))).toEqual({
+				title: undefined,
+				description: undefined,
+				thumbnail: undefined,
+				sitename: undefined,
+			});
+		});
+
+		test('非 http(s) スキームの画像候補をスキップして後続の有効な画像を採用する', () => {
+			const html1 = `<script type="application/ld+json">${JSON.stringify({
+				'@type': 'Article',
+				thumbnailUrl: 'javascript:x',
+				image: 'https://a/b.png',
+			})}</script>`;
+			expect(extractJsonLdFallback(cheerio.load(html1)).thumbnail).toBe('https://a/b.png');
+
+			const html2 = `<script type="application/ld+json">${JSON.stringify({
+				'@type': 'Article',
+				image: ['data:image/png;base64,AAA', 'java\tscript:alert(1)', 'https://', 'https://a/c.png'],
+			})}</script>`;
+			expect(extractJsonLdFallback(cheerio.load(html2)).thumbnail).toBe('https://a/c.png');
+
+			for (const rel of ['/img/a.png', 'sub/a.png', '//cdn.example/a.png']) {
+				const relHtml = `<script type="application/ld+json">${JSON.stringify({
+					'@type': 'Article',
+					image: rel,
+				})}</script>`;
+				expect(extractJsonLdFallback(cheerio.load(relHtml)).thumbnail).toBe(rel);
+			}
+		});
+
+		test('parseGeneral: 通常の <title> は上書きされず、相対 image は解決され、javascript:/data: 画像は apple-touch-icon を潰さない', async () => {
+			const normalRes = {
+				$: cheerio.load('<html><head><title>Normal Article Title</title>'
+					+ '<meta property="og:site_name" content="Example Site">'
+					+ '<script type="application/ld+json">{"@type":"Article","headline":"LD Title","image":"img/photo.jpg"}</script>'
+					+ '</head><body>x</body></html>'),
+				body: '',
+				response: { headers: {} },
+			} as unknown as Parameters<typeof parseGeneral>[1];
+			const normalSummary = await parseGeneral('https://example.com/posts/123', normalRes);
+			expect(normalSummary?.title).toBe('Normal Article Title');
+			expect(normalSummary?.thumbnail).toBe('https://example.com/posts/img/photo.jpg');
+
+			for (const badImage of ['javascript:alert(1)', 'data:image/png;base64,AAA']) {
+				const badRes = {
+					$: cheerio.load('<html><head><title>Safe</title>'
+						+ '<link rel="apple-touch-icon" href="/touch.png">'
+						+ `<script type="application/ld+json">${JSON.stringify({ '@type': 'Article', image: badImage })}</script>`
+						+ '</head><body>x</body></html>'),
+					body: '',
+					response: { headers: {} },
+				} as unknown as Parameters<typeof parseGeneral>[1];
+				const badSummary = await parseGeneral('https://example.com/safe', badRes);
+				expect(badSummary?.thumbnail).toBe('https://example.com/touch.png');
+			}
+		});
+
 		test('OGP 4 項目が完備されている場合は parseGeneral() が JSON.parse を一切呼ばない', async () => {
 			const html = '<html><head>'
 				+ '<meta property="og:title" content="OG Title">'
