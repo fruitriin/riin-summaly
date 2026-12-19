@@ -52,15 +52,20 @@ Misskey に投稿される URL には共有ボタン由来のトラッキング�
 ## 実装ステップ
 
 ### Step 1: `src/utils/cache-key.ts` 実装 (S)
-- [ ] `stripTrackingParams(rawUrl: string)`・`normalizeUrlForCacheKey(rawUrl: string)`・`buildCacheKey(rawUrl: string, lang?: string)` を実装
-- [ ] `src/index.ts` の既存 `normalizeCacheKey` を差し替え、キャッシュ格納時の `summary.url` にも `stripTrackingParams` を適用（origin 取得時の `url` は変更しない）
+- [x] `stripTrackingParams(rawUrl: string)`・`normalizeUrlForCacheKey(rawUrl: string)`・`buildCacheKey(rawUrl: string, lang?: string)` を実装
+- [x] `src/index.ts` の既存 `normalizeCacheKey` を差し替え、キャッシュ格納時の `summary.url` にも `stripTrackingParams` を適用（origin 取得時の `url` は変更しない）
 
 ### Step 2: テスト・ドキュメント・品質ゲート (S)
-- [ ] `test/cache-key.test.ts` に単体テスト追加（`utm_*` / `fbclid` / クエリ順序違い / ホスト限定 `si`・`s`・`t` / 汎用サイトでの `s`・`t` 保持 / 不正 URL）
-- [ ] `test/index.test.ts` に統合テストを追加:
+- [x] `test/cache-key.test.ts` に単体テスト追加（`utm_*` / `fbclid` / クエリ順序違い / ホスト限定 `si`・`s`・`t` / 汎用サイトでの `s`・`t` 保持 / 不正 URL）
+- [x] `test/index.test.ts` に統合テストを追加:
   - `?utm_source=a` と `?utm_source=b` が LRU HIT および in-flight `HIT-COALESCED` を共有すること
   - origin には最初のリクエストの元クエリ付き URL がそのまま届く一方、キャッシュ返却される `summary.url` からは `fbclid` / `utm_source` が除去されていること
-- [ ] `docs/SETUP.md` / `CHANGELOG.md` を更新し、全検証通過
+- [x] `docs/SETUP.md` / `CHANGELOG.md` を更新し、全検証通過
+
+## 実装完了メモ (2026-12-20)
+
+- r1 レビュー M-1 の指摘を受け、`stripTrackingParams` は `URLSearchParams` 再シリアライズを使わず、生クエリ文字列を `&` 分割して非該当要素を元の表記のまま再連結する方式に変更した（`?flag` / `/a/b` / `~*` / `%20` / `+` を保持し、`%75tm_source` のようなエンコード済みキーも除外）。
+- r2 レビューで `VERDICT: APPROVE`（Critical/High/Medium 0 件）。Low 記録: トラッキングパラメータ削除時のみ空要素（`&&`）が詰められる（実害なし・対応不要）。
 
 ## 検証
 
