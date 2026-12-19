@@ -340,6 +340,7 @@ interface SummalyPlugin {
 | `flickr` | `(www.)?flickr.com/photos/<user>/<id>` | `https://www.flickr.com/services/oembed/?format=json` | `allowPlayer: false`（`type: photo` のカード専用、高解像度 `url` を `thumbnail` へ） |
 
 いずれも `skipRedirectResolution = true` を宣言し、HTML 本体の取得を省略して 1 リクエストで処理します。`allowedIframeHosts` に一致しない iframe `src` は安全のため `null` として拒否します。
+oEmbed には NSFW 情報がないため、これらのプラグインでは `sensitive` は常に `false` になります。
 
 ### shazam
 

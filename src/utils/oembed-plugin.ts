@@ -1,8 +1,9 @@
 import * as cheerio from 'cheerio';
 import type Summary from '@/summary.js';
-import type { GeneralScrapingOptions } from '@/general.js';
+import { general, type GeneralScrapingOptions } from '@/general.js';
 import { getJson } from '@/utils/got.js';
 import { PLAYER_ALLOW_OEMBED } from '@/utils/player-allow.js';
+import { StatusError } from '@/utils/status-error.js';
 
 function parsePositiveDimension(primary: string | undefined, fallback: unknown): number | null {
 	if (primary !== undefined && primary !== '') {
@@ -91,7 +92,7 @@ export function buildSummaryFromOEmbedResponse(
 	if (opts.requiredType !== undefined && o.type !== opts.requiredType) return null;
 
 	const title = asNonEmptyString(o.title);
-	const thumbnail = (o.type === 'photo' ? asHttpUrlString(o.url) : null) ?? asNonEmptyString(o.thumbnail_url);
+	const thumbnail = (o.type === 'photo' ? asHttpUrlString(o.url) : null) ?? asHttpUrlString(o.thumbnail_url);
 	const sitename = (opts.useProviderName ? asNonEmptyString(o.provider_name) : null) ?? opts.defaultSitename;
 
 	if (opts.allowPlayer === false) {
@@ -130,6 +131,10 @@ export function buildSummaryFromOEmbedResponse(
 		return null;
 	}
 
+	if (parsedPlayerUrl.username !== '' || parsedPlayerUrl.password !== '' || parsedPlayerUrl.port !== '') {
+		return null;
+	}
+
 	if (opts.allowedIframeHosts !== undefined) {
 		const allowed = new Set(opts.allowedIframeHosts.map(h => h.toLowerCase()));
 		if (!allowed.has(parsedPlayerUrl.hostname.toLowerCase())) {
@@ -146,7 +151,7 @@ export function buildSummaryFromOEmbedResponse(
 		description: null,
 		thumbnail,
 		player: {
-			url: playerUrlRaw,
+			url: parsedPlayerUrl.href,
 			width,
 			height,
 			allow: [...PLAYER_ALLOW_OEMBED],
@@ -165,6 +170,13 @@ export function buildOEmbedEndpointUrl(endpoint: string, targetUrl: URL): string
 	const u = new URL(endpoint);
 	u.searchParams.set('url', targetUrl.href);
 	return u.href;
+}
+
+function isPrivateIpError(err: unknown): boolean {
+	if (err instanceof StatusError && (err.statusMessage === 'Private IP Rejected' || err.statusMessage === 'Invalid IP')) {
+		return true;
+	}
+	return err instanceof Error && /Private IP rejected|Invalid IP/i.test(err.message);
 }
 
 /**
@@ -219,8 +231,18 @@ export function createOEmbedPlugin(spec: OEmbedProviderSpec): OEmbedPlugin {
 
 	const summarize = async (url: URL, opts?: GeneralScrapingOptions): Promise<Summary | null> => {
 		const oEmbedUrl = buildOEmbedEndpointUrl(spec.endpoint, url);
-		const oEmbed = await getJson(oEmbedUrl, undefined, opts);
-		return buildSummaryFromOEmbed(oEmbed);
+		try {
+			const oEmbed = await getJson(oEmbedUrl, undefined, opts);
+			const summary = buildSummaryFromOEmbed(oEmbed);
+			if (summary != null) {
+				return summary;
+			}
+		} catch (e) {
+			if (isPrivateIpError(e)) {
+				throw e;
+			}
+		}
+		return await general(url, opts);
 	};
 
 	if (spec.skipRedirectResolution === true) {

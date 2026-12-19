@@ -1,9 +1,23 @@
-import { describe, expect, test } from 'vitest';
+import { beforeEach, describe, expect, test, vi } from 'vitest';
+
+vi.mock('@/utils/got.js', () => ({
+	getJson: vi.fn(),
+}));
+vi.mock('@/general.js', () => ({
+	general: vi.fn(),
+}));
+
+import { general } from '@/general.js';
+import { getJson } from '@/utils/got.js';
+import { StatusError } from '@/utils/status-error.js';
 import {
 	buildOEmbedEndpointUrl,
 	buildSummaryFromOEmbedResponse,
 	createOEmbedPlugin,
 } from '@/utils/oembed-plugin.js';
+
+const getJsonMock = vi.mocked(getJson);
+const generalMock = vi.mocked(general);
 import * as vimeo from '@/plugins/vimeo.js';
 import * as soundcloud from '@/plugins/soundcloud.js';
 import * as speakerdeck from '@/plugins/speakerdeck.js';
@@ -56,24 +70,115 @@ describe('oembed-plugin factory (phase21.4)', () => {
 		expect(parsed.searchParams.get('url')).toBe('https://soundcloud.com/forss/flickermood');
 	});
 
-	test('allowedIframeHosts に一致しない iframe src や非 https: src を拒否する', () => {
+	test('allowedIframeHosts に一致しない iframe src・userinfo・非標準ポート・非 https:・複数 iframe を拒否し、有効時は正規化 href を返す', () => {
 		const baseOpts = {
 			requiredType: 'video' as const,
 			icon: 'https://vimeo.com/favicon.ico',
 			defaultSitename: 'Vimeo',
 			allowedIframeHosts: ['player.vimeo.com'],
 		};
-		expect(buildSummaryFromOEmbedResponse({
-			type: 'video',
-			title: 'Evil',
-			html: '<iframe src="https://evil.example/video/1" width="480" height="270"></iframe>',
-		}, baseOpts)).toBeNull();
+		for (const badSrc of [
+			'https://evil.example/video/1',
+			'http://player.vimeo.com/video/1',
+			'https://user:pw@player.vimeo.com/video/1',
+			'https://player.vimeo.com:8443/video/1',
+			'https://player.vimeo.com@evil.com/video/1',
+			'https://player.vimeo.com.evil.com/video/1',
+		]) {
+			expect(buildSummaryFromOEmbedResponse({
+				type: 'video',
+				title: 'Bad',
+				html: `<iframe src="${badSrc}" width="480" height="270"></iframe>`,
+			}, baseOpts)).toBeNull();
+		}
 
 		expect(buildSummaryFromOEmbedResponse({
 			type: 'video',
-			title: 'Insecure',
-			html: '<iframe src="http://player.vimeo.com/video/1" width="480" height="270"></iframe>',
+			title: 'Multiple iframes',
+			html: '<iframe src="https://player.vimeo.com/video/1"></iframe><iframe src="https://player.vimeo.com/video/2"></iframe>',
 		}, baseOpts)).toBeNull();
+
+		const normalized = buildSummaryFromOEmbedResponse({
+			type: 'video',
+			title: 'Valid',
+			html: '<iframe src="https://player.vimeo.com/video/1?app_id=123#t=1" width="480" height="270"></iframe>',
+		}, baseOpts);
+		expect(normalized?.player.url).toBe('https://player.vimeo.com/video/1?app_id=123#t=1');
+	});
+
+	test('thumbnail_url は http(s) のみ採用し javascript: / data: は null にする', () => {
+		const opts = {
+			requiredType: 'video' as const,
+			icon: 'https://vimeo.com/favicon.ico',
+			defaultSitename: 'Vimeo',
+			allowedIframeHosts: ['player.vimeo.com'],
+		};
+		for (const badThumb of ['javascript:alert(1)', 'data:image/png;base64,AAA']) {
+			const summary = buildSummaryFromOEmbedResponse({
+				type: 'video',
+				title: 'Video',
+				thumbnail_url: badThumb,
+				html: '<iframe src="https://player.vimeo.com/video/1" width="480" height="270"></iframe>',
+			}, opts);
+			expect(summary?.thumbnail).toBeNull();
+		}
+	});
+
+	describe('summarize の general() フォールバックと SSRF エラー再 throw', () => {
+		const fallbackSummary = {
+			title: 'Fallback Title',
+			icon: 'https://vimeo.com/favicon.ico',
+			description: 'Fallback Desc',
+			thumbnail: null,
+			player: { url: null, width: null, height: null, allow: [] },
+			sitename: 'Vimeo',
+			activityPub: null,
+			fediverseCreator: null,
+		};
+
+		beforeEach(() => {
+			getJsonMock.mockReset();
+			generalMock.mockReset();
+			generalMock.mockResolvedValue(fallbackSummary);
+		});
+
+		test('getJson が 404 / 403 で reject した場合は general(url, opts) へフォールバックする', async () => {
+			const url = new URL('https://vimeo.com/76979871');
+			const opts = { lang: 'ja' };
+
+			getJsonMock.mockRejectedValueOnce(new StatusError('404 Not Found', 404, 'Not Found'));
+			expect(await vimeo.summarize(url, opts)).toEqual(fallbackSummary);
+			expect(generalMock).toHaveBeenLastCalledWith(url, opts);
+
+			getJsonMock.mockRejectedValueOnce(new StatusError('403 Forbidden', 403, 'Forbidden'));
+			expect(await vimeo.summarize(url, opts)).toEqual(fallbackSummary);
+			expect(generalMock).toHaveBeenLastCalledWith(url, opts);
+			expect(generalMock).toHaveBeenCalledTimes(2);
+		});
+
+		test('type 不一致で buildSummaryFromOEmbed が null を返した場合は general(url, opts) へフォールバックする', async () => {
+			const url = new URL('https://vimeo.com/76979871');
+			const opts = { lang: 'en' };
+			getJsonMock.mockResolvedValueOnce({ type: 'link', title: 'Not a video' });
+
+			expect(await vimeo.summarize(url, opts)).toEqual(fallbackSummary);
+			expect(generalMock).toHaveBeenCalledTimes(1);
+			expect(generalMock).toHaveBeenCalledWith(url, opts);
+		});
+
+		test('Private IP / Invalid IP のエラーはフォールバックせず再 throw する', async () => {
+			const url = new URL('https://vimeo.com/76979871');
+
+			const privateErr = new StatusError('Private IP rejected 127.0.0.1', 400, 'Private IP Rejected');
+			getJsonMock.mockRejectedValueOnce(privateErr);
+			await expect(vimeo.summarize(url)).rejects.toBe(privateErr);
+
+			const invalidIpErr = new StatusError('Invalid IP ::1', 500, 'Invalid IP');
+			getJsonMock.mockRejectedValueOnce(invalidIpErr);
+			await expect(vimeo.summarize(url)).rejects.toBe(invalidIpErr);
+
+			expect(generalMock).not.toHaveBeenCalled();
+		});
 	});
 
 	test('allowPlayer: false で blockquote+script 型をカード化し、空レスポンスは null を返す', () => {
