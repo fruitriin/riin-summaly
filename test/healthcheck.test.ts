@@ -3,7 +3,7 @@
  */
 
 import { describe, expect, test, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, rmSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, rmSync, mkdirSync, writeFileSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runConfigHealthchecks } from '../bin/healthcheck.js';
@@ -111,6 +111,37 @@ describe('runConfigHealthchecks — curl_cffi', () => {
 			timeoutMs: 30000,
 		};
 		expect(() => runConfigHealthchecks(cfg)).toThrow(/uv が実行できません|uv 実行で例外/);
+	});
+
+	test('projectDir がディレクトリではなくファイルの場合は起動失敗', () => {
+		const cfg = emptyConfig();
+		const filePath = join(tmpDir, 'not-a-dir');
+		writeFileSync(filePath, 'hello', 'utf8');
+		cfg.summaly.curlCffiFallback = {
+			enabled: true,
+			projectDir: filePath,
+			uvPath: 'uv',
+			impersonate: 'chrome120',
+			timeoutMs: 30000,
+		};
+		expect(() => runConfigHealthchecks(cfg)).toThrow(/ディレクトリではありません/);
+	});
+
+	test('fake uv が `run --no-sync fetch --help` で非 0 終了したら起動失敗', () => {
+		const cfg = emptyConfig();
+		const subDir = join(tmpDir, 'curl-cffi-fetcher');
+		mkdirSync(subDir);
+		const fakeUv = join(tmpDir, 'fake-uv.sh');
+		writeFileSync(fakeUv, '#!/bin/sh\necho "venv missing" >&2\nexit 1\n', 'utf8');
+		chmodSync(fakeUv, 0o755);
+		cfg.summaly.curlCffiFallback = {
+			enabled: true,
+			projectDir: subDir,
+			uvPath: fakeUv,
+			impersonate: 'chrome120',
+			timeoutMs: 30000,
+		};
+		expect(() => runConfigHealthchecks(cfg)).toThrow(/uv run --no-sync fetch --help/);
 	});
 
 	test('curlCffiFallback 未設定なら何もチェックしない', () => {

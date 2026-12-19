@@ -17,6 +17,8 @@ import './setup-version.js';
 import process from 'node:process';
 import Fastify from 'fastify';
 import Summaly from '../src/index.js';
+import { destroyDefaultAgents } from '../src/utils/agent.js';
+import { killActiveCurlCffiProcesses } from '../src/utils/curl-cffi-fetch.js';
 import { parseTomlConfig } from './config-loader.js';
 import { runConfigHealthchecks } from './healthcheck.js';
 
@@ -57,13 +59,20 @@ await app.register(Summaly, cfg.summaly);
 const host = cfg.server.host ?? '127.0.0.1';
 const port = cfg.server.port ?? 3000;
 
+let shuttingDown = false;
 const shutdown = async (signal: string): Promise<void> => {
+	if (shuttingDown) return;
+	shuttingDown = true;
 	app.log.info(`received ${signal}, closing...`);
 	try {
 		await app.close();
+		killActiveCurlCffiProcesses();
+		destroyDefaultAgents();
 		process.exit(0);
 	} catch (e) {
 		app.log.error(e);
+		killActiveCurlCffiProcesses();
+		destroyDefaultAgents();
 		process.exit(1);
 	}
 };

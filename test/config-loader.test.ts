@@ -337,39 +337,14 @@ describe('parseTomlConfigString — [scraping.proxy] (phase12.1, phase16.3 で d
 		const prev = process.env.SUMMALY_PROXY_SECRET;
 		process.env.SUMMALY_PROXY_SECRET = 'env-secret';
 		try {
-			// strategy_cache 無効で bootstrap 読まないが、proxy enabled=true で domains 空エラーが出るので
-			// bootstrap 不在のテスト用 path を渡して空でも成立させる
 			const cfg = parseTomlConfigString(`
 				[scraping.strategy_cache]
-				enabled = true
-				bootstrapPath = "/tmp/nonexistent-bootstrap-${Date.now()}.jsonl"
+				enabled = false
 
 				[scraping.proxy]
 				enabled = true
 				url = "https://x.workers.dev"
 				secret = "config-secret"
-			`);
-			// bootstrap 不在なので domains が空 → そもそも proxyFallback は domain check で起動失敗するはず
-			// 修正: 非存在 bootstrap だと domains 空で起動失敗。secret 優先テストとしては bootstrap 不在では確認不能
-			// 同梱 bootstrap を使い curl_cffi も同時 enable する形で書き直す
-			void cfg;
-		} catch {
-			// 上記は domains 空で起動失敗するためここに来る (= proxy.secret テストとしては別の経路)
-		}
-		// 同梱 bootstrap + curl_cffi 同時有効化で本来の secret 優先確認
-		try {
-			const cfg = parseTomlConfigString(`
-				[scraping.strategy_cache]
-				enabled = true
-
-				[scraping.proxy]
-				enabled = true
-				url = "https://x.workers.dev"
-				secret = "config-secret"
-
-				[scraping.curl_cffi]
-				enabled = true
-				projectDir = "/path"
 			`);
 			expect(cfg.summaly.proxyFallback?.secret).toBe('env-secret');
 		} finally {
@@ -507,12 +482,56 @@ describe('parseTomlConfigString — [embed] (phase13.1, phase16.3 改修)', () =
 		`)).toThrow(/embed\.publicUrl.*https:/);
 	});
 
-	test('frameAncestors の origin only 検証 (CSP インジェクション防御)', () => {
+	test('frameAncestors の origin only 検証 (CSP インジェクション / userinfo / trailing slash 防御)', () => {
 		expect(() => parseTomlConfigString(`
 			[embed]
 			enabled = true
 			frameAncestors = ["https://example.com; script-src *"]
-		`)).toThrow(/embed\.frameAncestors.*must be a URL/);
+		`)).toThrow(/embed\.frameAncestors/);
+		expect(() => parseTomlConfigString(`
+			[embed]
+			enabled = true
+			frameAncestors = ["https://user:pass@example.com"]
+		`)).toThrow(/embed\.frameAncestors/);
+		expect(() => parseTomlConfigString(`
+			[embed]
+			enabled = true
+			frameAncestors = ["https://example.com/"]
+		`)).toThrow(/embed\.frameAncestors/);
+	});
+
+	test('inMemoryMaxEntries は正の整数のみ許可する', () => {
+		expect(() => parseTomlConfigString(`
+			[summaly.cache]
+			inMemoryMaxEntries = 0
+		`)).toThrow(/inMemoryMaxEntries/);
+		expect(() => parseTomlConfigString(`
+			[summaly.cache]
+			inMemoryMaxEntries = 1.5
+		`)).toThrow(/inMemoryMaxEntries/);
+	});
+
+	test('scraping.proxy.url が不正 URL なら起動失敗（placeholder URL は healthcheck 側へ通す）', () => {
+		expect(() => parseTomlConfigString(`
+			[scraping.proxy]
+			enabled = true
+			url = "not-a-url"
+			secret = "real-secret"
+		`)).toThrow(/scraping\.proxy\.url/);
+		expect(() => parseTomlConfigString(`
+			[scraping.proxy]
+			enabled = true
+			url = "ftp://example.com"
+			secret = "real-secret"
+		`)).toThrow(/scraping\.proxy\.url/);
+		// `<your>` を含む placeholder は config-loader を通過し、healthcheck が対処案内付きエラーを出す
+		const placeholderCfg = parseTomlConfigString(`
+			[scraping.proxy]
+			enabled = true
+			url = "https://summaly-proxy.<your>.workers.dev"
+			secret = "real-secret"
+		`);
+		expect(placeholderCfg.summaly.proxyFallback?.url).toBe('https://summaly-proxy.<your>.workers.dev');
 	});
 });
 
