@@ -15,6 +15,7 @@ import {
 	type FetchStrategyFn,
 } from '@/utils/hedged-fetch.js';
 import { getHedgeSuppressCache, DEFAULT_HEDGE_SUPPRESS_TTL_MS } from '@/utils/hedge-suppress.js';
+import { resetIconCache } from '@/utils/icon-cache.js';
 
 /**
  * Hedged race の champion 単独猶予期間 (phase18)。
@@ -81,6 +82,8 @@ export let agent: Got.Agents = {};
 export function setAgent(_agent: Got.Agents) {
 	// eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
 	agent = _agent || {};
+	// 外部 agent の設定・解除で SSRF 境界が変わるため favicon キャッシュを連動リセットする
+	resetIconCache();
 }
 
 /**
@@ -88,7 +91,7 @@ export function setAgent(_agent: Got.Agents) {
  * SSRF ガード解除判定とデフォルト agent 選択の両方からこの関数を参照することで、
  * ロジックの分散を防ぐ。
  */
-function isExternalAgentSet(): boolean {
+export function isExternalAgentSet(): boolean {
 	return Object.keys(agent).length > 0;
 }
 

@@ -4,10 +4,12 @@ import { beforeEach, describe, expect, test, vi } from 'vitest';
 vi.mock('@/utils/got.js', () => ({
 	get: vi.fn(),
 	head: vi.fn().mockRejectedValue(new Error('not mocked')),
+	isExternalAgentSet: vi.fn(() => false),
 	scpaping: vi.fn(),
 }));
 
 import { get, scpaping } from '@/utils/got.js';
+import { resetIconCache } from '@/utils/icon-cache.js';
 import { summarize, test as matchTest } from '@/plugins/twitter.js';
 import { TWITTER_BOT_UA } from '@/utils/user-agents.js';
 
@@ -48,6 +50,7 @@ describe('twitter (X) プラグイン', () => {
 	beforeEach(() => {
 		scpapingMock.mockReset();
 		getMock.mockReset();
+		resetIconCache();
 	});
 
 	test('test() は (twitter|x).com/<user>/status/<id> にマッチする', () => {

@@ -19,7 +19,7 @@ import fastify, { type FastifyBaseLogger, type FastifyInstance } from 'fastify';
 import summalyPlugin, { summaly, summalyDefaultOptions, type SummalyOptions } from '@/index.js';
 import type Summary from '@/summary.js';
 import { StatusError } from '@/utils/status-error.js';
-import { getJson } from '@/utils/got.js';
+import { getJson, setAgent } from '@/utils/got.js';
 import { KNOWN_SHORT_HOSTS } from '@/utils/short-urls.js';
 import { BROWSER_UA } from '@/utils/user-agents.js';
 import { plugins as builtinPlugins } from '@/plugins/index.js';
@@ -28,6 +28,7 @@ import { sanitizeUrl } from '@/utils/sanitize-url.js';
 import { detectEncoding, toUtf8 } from '@/utils/encoding.js';
 import { destroyDefaultAgents } from '@/utils/agent.js';
 import { resetHedgeSuppressCache } from '@/utils/hedge-suppress.js';
+import { resetIconCache } from '@/utils/icon-cache.js';
 import * as iconv from 'iconv-lite';
 
 const _filename = fileURLToPath(import.meta.url);
@@ -63,6 +64,8 @@ afterEach(async () => {
 	// hedge 抑制キャッシュ (phase20.3) はモジュールシングルトンのため、全経路失敗するテストが
 	// 'localhost' を抑制登録すると後続テストの challenger fan-out 期待が崩れる。毎テスト後にリセット
 	resetHedgeSuppressCache();
+	// favicon 検証キャッシュ (phase21.3) は同一 localhost URL を使う連続テスト間で汚染しうるため毎テスト後にリセット
+	resetIconCache();
 	if (app != null) {
 		await app.close();
 		app = null;
@@ -335,6 +338,97 @@ describe('local tests', () => {
 			expect(summary.title).toBe('Broken Favicon');
 			expect(summary.icon).toBeNull();
 			expect(summary.thumbnail).toBeNull();
+		});
+	});
+
+	describe('favicon HEAD キャッシュ (phase21.3)', () => {
+		test('同一ホストの 2 記事目で HTML は 2 回取得し、/favicon.ico への HEAD は 1 回のみで完了する', async () => {
+			let htmlHits = 0;
+			let faviconHeadHits = 0;
+			app = fastify();
+			for (const path of ['/page1', '/page2']) {
+				app.get(path, (req, reply) => {
+					if (req.method === 'GET') htmlHits++;
+					const html = `<html><head><title>${path}</title><link rel="icon" href="/favicon.ico"></head><body>x</body></html>`;
+					reply.header('content-type', 'text/html');
+					reply.header('content-length', html.length);
+					return reply.send(html);
+				});
+			}
+			app.head('/favicon.ico', (_req, reply) => {
+				faviconHeadHits++;
+				return reply.status(200).header('content-type', 'image/x-icon').send();
+			});
+			await app.listen({ port });
+
+			const s1 = await summaly(`${host}/page1`);
+			const s2 = await summaly(`${host}/page2`);
+			expect(s1.icon).toBe(`${host}/favicon.ico`);
+			expect(s2.icon).toBe(`${host}/favicon.ico`);
+			expect(htmlHits).toBe(2);
+			expect(faviconHeadHits).toBe(1);
+		});
+
+		test('/favicon.ico が 404 のとき 2 ページ目以降 HEAD が飛ばない（ネガティブキャッシュ）', async () => {
+			let faviconHeadHits = 0;
+			app = fastify();
+			for (const path of ['/p1', '/p2']) {
+				app.get(path, (_req, reply) => {
+					const html = `<html><head><title>${path}</title><link rel="icon" href="/favicon.ico"></head><body>x</body></html>`;
+					reply.header('content-type', 'text/html');
+					reply.header('content-length', html.length);
+					return reply.send(html);
+				});
+			}
+			app.head('/favicon.ico', (_req, reply) => {
+				faviconHeadHits++;
+				return reply.status(404).send();
+			});
+			await app.listen({ port });
+
+			const s1 = await summaly(`${host}/p1`);
+			const s2 = await summaly(`${host}/p2`);
+			expect(s1.icon).toBeNull();
+			expect(s2.icon).toBeNull();
+			expect(faviconHeadHits).toBe(1);
+		});
+
+		test('setAgent() 設定中はキャッシュをバイパスし、切替時にリセットされる', async () => {
+			let faviconHeadHits = 0;
+			app = fastify();
+			app.get('/', (_req, reply) => {
+				const html = '<html><head><title>Agent</title><link rel="icon" href="/favicon.ico"></head><body>x</body></html>';
+				reply.header('content-type', 'text/html');
+				reply.header('content-length', html.length);
+				return reply.send(html);
+			});
+			app.head('/favicon.ico', (_req, reply) => {
+				faviconHeadHits++;
+				return reply.status(200).header('content-type', 'image/x-icon').send();
+			});
+			await app.listen({ port });
+
+			const customAgent = new httpAgent();
+			try {
+				// 通常経路でキャッシュを温める（HEAD: 1）
+				await summaly(host);
+				expect(faviconHeadHits).toBe(1);
+
+				// 外部 agent 設定でキャッシュがリセットされ、設定中は毎回 HEAD が飛ぶ（HEAD: 2, 3）
+				setAgent({ http: customAgent });
+				await summaly(host);
+				await summaly(host);
+				expect(faviconHeadHits).toBe(3);
+
+				// 外部 agent 解除でもリセットされ、次の通常リクエストが再検証する（HEAD: 4）、その次は HIT（HEAD: 4）
+				setAgent({});
+				await summaly(host);
+				await summaly(host);
+				expect(faviconHeadHits).toBe(4);
+			} finally {
+				setAgent({});
+				customAgent.destroy();
+			}
 		});
 	});
 
