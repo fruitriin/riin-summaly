@@ -704,6 +704,7 @@ class TestHomeRelayGuards(unittest.TestCase):
             local_nic_refresh_sec=15.0,
             local_ip_provider=lambda: nic_ips[0],
             monotonic=lambda: now[0],
+            async_refresh=False,
         )
 
         # 同一 /64 プレフィックス内の別機器は拒否、別プレフィックスは許可
@@ -749,6 +750,7 @@ class TestHomeRelayGuards(unittest.TestCase):
             refresh_interval_sec=300.0,
             wan_ip_provider=lambda: wan_seq[0],
             monotonic=lambda: now[0],
+            async_refresh=False,
         )
 
         # 初期 WAN IP は拒否
@@ -774,6 +776,7 @@ class TestHomeRelayGuards(unittest.TestCase):
             ipv6_prefix_len=64,
             local_nic_refresh_sec=0.0,
             local_ip_provider=lambda: nic_ips[0],
+            async_refresh=False,
         )
 
         def fake_getaddrinfo(host: str, _port: Any):
@@ -799,6 +802,162 @@ class TestHomeRelayGuards(unittest.TestCase):
         self.assertEqual(exit_code, 5)
         self.assertEqual(payload["category"], "ssrf_blocked")
         self.assertIn("denied network rejected", payload["error"])
+
+    def test_nat64_embedded_ipv4_rejected_in_public_and_deny_checks(self) -> None:
+        # 64:ff9b::c0a8:101 は 192.168.1.1、64:ff9b::7f00:1 は 127.0.0.1
+        for bad in ("64:ff9b::c0a8:101", "64:ff9b::7f00:1"):
+            with self.assertRaisesRegex(PermissionError, "private IP rejected"):
+                fetch_mod.assert_public_ip(f"https://[{bad}]/", strict_public_ip=True)
+
+        # 64:ff9b::5db8:d82a は 93.184.216.42（public だが拒否 CIDR に一致）
+        deny = daemon.parse_deny_cidrs("93.184.216.42/32")
+        with self.assertRaisesRegex(PermissionError, "denied network rejected"):
+            fetch_mod.assert_public_ip("https://[64:ff9b::5db8:d82a]/", strict_public_ip=True, deny_networks=deny)
+
+    def test_local_nic_detection_failure_and_empty_drop_retain_previous(self) -> None:
+        with (
+            patch("builtins.open", side_effect=OSError("no procfs")),
+            patch.object(daemon.subprocess, "run", side_effect=OSError("no cmd")),
+            patch.object(socket, "getaddrinfo", side_effect=socket.gaierror("fail")),
+        ):
+            self.assertIsNone(daemon.detect_local_global_ips())
+
+        now = [0.0]
+        nic_seq: list[list[str] | None] = [["2606:2800:220:1::10"]]
+        stderr_buf = io.StringIO()
+        with patch("sys.stderr", stderr_buf):
+            deny_list = daemon.HomeNetworkDenyList(
+                detect_local_nic=True,
+                ipv6_prefix_len=64,
+                local_nic_refresh_sec=10.0,
+                local_ip_provider=lambda: nic_seq[0],
+                monotonic=lambda: now[0],
+                async_refresh=False,
+            )
+            # 検出失敗 (None) 時も前回プレフィックスを保持し警告は 1 回
+            nic_seq[0] = None
+            now[0] = 11.0
+            with self.assertRaisesRegex(PermissionError, "denied network rejected"):
+                fetch_mod.assert_public_ip("https://[2606:2800:220:1::99]/", deny_networks=deny_list.get_networks())
+
+            # 1 件以上あった状態から 0 件 ([]) に落ちた場合も前回プレフィックスを保持
+            nic_seq[0] = []
+            now[0] = 22.0
+            with self.assertRaisesRegex(PermissionError, "denied network rejected"):
+                fetch_mod.assert_public_ip("https://[2606:2800:220:1::99]/", deny_networks=deny_list.get_networks())
+
+        self.assertEqual(stderr_buf.getvalue().count("WARNING:"), 1)
+
+    def test_async_refresh_does_not_block_and_wan_fetch_disables_proxy(self) -> None:
+        now = [0.0]
+        calls = [0]
+        entered = threading.Event()
+        release = threading.Event()
+
+        def wan_provider() -> str | None:
+            calls[0] += 1
+            if calls[0] == 1:
+                return "93.184.216.42"
+            entered.set()
+            release.wait(timeout=2.0)
+            return "1.0.0.1"
+
+        deny_list = daemon.HomeNetworkDenyList(
+            detect_local_nic=False,
+            refresh_interval_sec=10.0,
+            wan_ip_provider=wan_provider,
+            monotonic=lambda: now[0],
+            async_refresh=True,
+        )
+        now[0] = 11.0
+        start = time.monotonic()
+        snap = deny_list.get_networks()
+        elapsed = time.monotonic() - start
+        self.assertLess(elapsed, 0.2)
+        self.assertEqual([str(n) for n in snap], ["93.184.216.42/32"])
+        self.assertTrue(entered.wait(timeout=1.0))
+        release.set()
+        # バックグラウンド差し替え完了を短時間待つ
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            if "1.0.0.1/32" in [str(n) for n in deny_list.get_networks()]:
+                break
+            time.sleep(0.01)
+        self.assertEqual([str(n) for n in deny_list.get_networks()], ["1.0.0.1/32"])
+
+        # fetch_wan_ip_from_url は ProxyHandler({}) で環境変数プロキシを無効化する
+        captured_handlers: list[Any] = []
+
+        class FakeResp:
+            def __enter__(self) -> FakeResp:
+                return self
+
+            def __exit__(self, *_a: Any) -> bool:
+                return False
+
+            def read(self, _n: int) -> bytes:
+                return b"93.184.216.42\n"
+
+        class FakeOpener:
+            def open(self, _req: Any, timeout: float = 5.0) -> FakeResp:
+                return FakeResp()
+
+        def fake_build_opener(*handlers: Any) -> FakeOpener:
+            captured_handlers.extend(handlers)
+            return FakeOpener()
+
+        with (
+            patch.dict(os.environ, {"HTTPS_PROXY": "http://127.0.0.1:1"}),
+            patch.object(daemon.urllib.request, "build_opener", side_effect=fake_build_opener),
+        ):
+            self.assertEqual(daemon.fetch_wan_ip_from_url("https://ip.example/"), "93.184.216.42")
+        self.assertTrue(any(isinstance(h, daemon.urllib.request.ProxyHandler) and h.proxies == {} for h in captured_handlers))
+
+    def test_validate_home_relay_options_enforces_wan_and_caps(self) -> None:
+        with self.assertRaisesRegex(ValueError, "WAN IPv4 hairpin"):
+            daemon.validate_home_relay_options(
+                max_concurrency=4,
+                rate_limit_per_min=60,
+                ipv6_prefix_len=64,
+                has_wan_protection=False,
+                allow_no_wan_protection=False,
+            )
+        with self.assertRaisesRegex(ValueError, "ipv6-prefix-len"):
+            daemon.validate_home_relay_options(
+                max_concurrency=4,
+                rate_limit_per_min=60,
+                ipv6_prefix_len=128,
+                has_wan_protection=True,
+                allow_no_wan_protection=False,
+            )
+        with self.assertRaisesRegex(ValueError, "rate-limit-per-min"):
+            daemon.validate_home_relay_options(
+                max_concurrency=4,
+                rate_limit_per_min=0,
+                ipv6_prefix_len=64,
+                has_wan_protection=True,
+                allow_no_wan_protection=False,
+            )
+        with self.assertRaisesRegex(ValueError, "max-concurrency"):
+            daemon.validate_home_relay_options(
+                max_concurrency=32,
+                rate_limit_per_min=60,
+                ipv6_prefix_len=64,
+                has_wan_protection=True,
+                allow_no_wan_protection=False,
+            )
+
+        stderr_buf = io.StringIO()
+        with patch("sys.stderr", stderr_buf):
+            daemon.validate_home_relay_options(
+                max_concurrency=4,
+                rate_limit_per_min=60,
+                ipv6_prefix_len=64,
+                has_wan_protection=False,
+                allow_no_wan_protection=True,
+            )
+        self.assertIn("WARNING", stderr_buf.getvalue())
+        self.assertIn("--allow-no-wan-protection", stderr_buf.getvalue())
 
     def test_require_auth_and_rate_limiter_on_daemon(self) -> None:
         with self.assertRaises(ValueError):

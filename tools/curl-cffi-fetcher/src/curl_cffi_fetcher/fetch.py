@@ -46,15 +46,29 @@ _HTTP2_ERROR_MARKERS = (
 )
 
 
+_NAT64_WELL_KNOWN_PREFIX = ipaddress.IPv6Network("64:ff9b::/96")
+
+
+def _unwrap_embedded_ipv4(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    """IPv4-mapped IPv6 および NAT64 (64:ff9b::/96) に埋め込まれた IPv4 を取り出す。"""
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return ip.ipv4_mapped
+        if ip in _NAT64_WELL_KNOWN_PREFIX:
+            return ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+    return ip
+
+
 def _is_public_ip(ip_str: str) -> bool:
-    """IP が public unicast かを判定する（private / loopback / link-local / CGNAT 等を拒否）。"""
+    """IP が public unicast かを判定する（private / loopback / link-local / CGNAT / NAT64 等を拒否）。"""
     try:
         ip = ipaddress.ip_address(ip_str)
     except ValueError:
         return False
-    # IPv4-mapped IPv6 (::ffff:127.0.0.1 等) は IPv4 に展開してから判定する
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        return _is_public_ip(str(ip.ipv4_mapped))
+    # IPv4-mapped IPv6 (::ffff:127.0.0.1 等) や NAT64 (64:ff9b::c0a8:101 等) は IPv4 に展開してから判定する
+    unwrapped = _unwrap_embedded_ipv4(ip)
+    if unwrapped is not ip:
+        return _is_public_ip(str(unwrapped))
     if not ip.is_global:
         return False
     if (
@@ -85,18 +99,19 @@ def normalize_hostname_ascii(host: str) -> str:
 
 
 def _matches_deny_networks(ip_str: str, deny_networks: Sequence[IPNetwork]) -> IPNetwork | None:
-    """IP が静的・動的な拒否 CIDR リストに一致するかを判定する（IPv4-mapped IPv6 を展開）。"""
+    """IP が静的・動的な拒否 CIDR リストに一致するかを判定する（IPv4-mapped IPv6 / NAT64 を展開）。"""
     if not deny_networks:
         return None
     try:
         ip = ipaddress.ip_address(ip_str)
     except ValueError:
         return None
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
+    unwrapped = _unwrap_embedded_ipv4(ip)
+    candidates = (ip, unwrapped) if unwrapped is not ip else (ip,)
     for net in deny_networks:
-        if ip.version == net.version and ip in net:
-            return net
+        for candidate in candidates:
+            if candidate.version == net.version and candidate in net:
+                return net
     return None
 
 

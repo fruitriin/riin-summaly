@@ -44,7 +44,9 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8788
 DEFAULT_MAX_CONCURRENCY = 16
 HOME_RELAY_DEFAULT_MAX_CONCURRENCY = 4
+HOME_RELAY_MAX_CONCURRENCY_CAP = 16
 HOME_RELAY_DEFAULT_RATE_LIMIT_PER_MIN = 60
+HOME_RELAY_MAX_IPV6_PREFIX_LEN = 64
 DEFAULT_DENY_REFRESH_INTERVAL_SEC = 300.0
 DEFAULT_LOCAL_NIC_REFRESH_INTERVAL_SEC = 15.0
 DEFAULT_MAX_CONNECTIONS_MULTIPLIER = 4
@@ -91,11 +93,16 @@ def _extract_addresses_from_text(text: str) -> list[str]:
     return found
 
 
-def detect_local_global_ips() -> list[str]:
-    """外部サービスへ問い合わせず、OS 情報から自ホストのグローバル IP 一覧を検出する。"""
+def detect_local_global_ips() -> list[str] | None:
+    """外部サービスへ問い合わせず、OS 情報から自ホストのグローバル IP 一覧を検出する。
+
+    全取得手段に失敗した場合は空リストではなく `None` を返し、呼び出し側で前回値を保持できるようにする。
+    """
     candidates: list[str] = []
+    succeeded = False
     try:
         with open("/proc/net/if_inet6", "r", encoding="utf-8") as fp:
+            succeeded = True
             for line in fp:
                 parts = line.split()
                 if parts and len(parts[0]) == 32:
@@ -109,18 +116,24 @@ def detect_local_global_ips() -> list[str]:
     for cmd in (["ip", "-o", "addr", "show"], ["ifconfig"]):
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=2.0, check=False)
-            if proc.returncode == 0 and proc.stdout:
-                candidates.extend(_extract_addresses_from_text(proc.stdout))
+            if proc.returncode == 0:
+                succeeded = True
+                if proc.stdout:
+                    candidates.extend(_extract_addresses_from_text(proc.stdout))
                 break
         except (OSError, subprocess.SubprocessError):
             continue
 
-    if not candidates:
+    if not succeeded:
         try:
             for _af, _socktype, _proto, _canon, sockaddr in socket.getaddrinfo(socket.gethostname(), None):
                 candidates.append(str(sockaddr[0]).split("%", 1)[0])
+            succeeded = True
         except OSError:
             pass
+
+    if not succeeded:
+        return None
 
     result: list[str] = []
     seen: set[str] = set()
@@ -133,13 +146,15 @@ def detect_local_global_ips() -> list[str]:
 
 
 def fetch_wan_ip_from_url(url: str, timeout: float = 5.0) -> str | None:
-    """オプトイン指定された HTTPS エンドポイントから WAN IP を取得する。"""
+    """オプトイン指定された HTTPS エンドポイントから WAN IP を取得する（環境変数プロキシは無視）。"""
     parsed = urlparse(url)
     if parsed.scheme != "https" or not parsed.hostname:
         raise ValueError(f"wan-ip-url must use https: scheme: {url!r}")
     req = urllib.request.Request(url, method="GET")
+    # HTTP_PROXY / HTTPS_PROXY 経由だとプロキシ側の IP を誤検出するため無効化する
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 — https 限定検証済み
+        with opener.open(req, timeout=timeout) as resp:  # noqa: S310 — https 限定検証済み
             text = resp.read(256).decode("ascii", errors="ignore").strip()
     except OSError as e:
         sys.stderr.write(f"[curl-cffi-daemon] WARNING: failed to detect WAN IP from {url}: {e}\n")
@@ -152,8 +167,40 @@ def fetch_wan_ip_from_url(url: str, timeout: float = 5.0) -> str | None:
     return text
 
 
+def validate_home_relay_options(
+    *,
+    max_concurrency: int,
+    rate_limit_per_min: int,
+    ipv6_prefix_len: int,
+    has_wan_protection: bool,
+    allow_no_wan_protection: bool,
+) -> None:
+    """--home-relay 起動時に安全設定を弱めるフラグ指定や WAN ヘアピン保護欠落を拒否する。"""
+    if ipv6_prefix_len > HOME_RELAY_MAX_IPV6_PREFIX_LEN:
+        raise ValueError(
+            f"--ipv6-prefix-len must be <= {HOME_RELAY_MAX_IPV6_PREFIX_LEN} in --home-relay mode, got {ipv6_prefix_len}"
+        )
+    if rate_limit_per_min < 1:
+        raise ValueError(f"--rate-limit-per-min must be >= 1 in --home-relay mode, got {rate_limit_per_min}")
+    if max_concurrency > HOME_RELAY_MAX_CONCURRENCY_CAP:
+        raise ValueError(
+            f"--max-concurrency must be <= {HOME_RELAY_MAX_CONCURRENCY_CAP} in --home-relay mode, got {max_concurrency}"
+        )
+    if not has_wan_protection:
+        if not allow_no_wan_protection:
+            raise ValueError(
+                "--home-relay requires --deny-cidrs or --wan-ip-url for WAN IPv4 hairpin protection "
+                "(or pass --allow-no-wan-protection explicitly)"
+            )
+        sys.stderr.write(
+            "[curl-cffi-daemon] WARNING: --allow-no-wan-protection is set; "
+            "WAN IPv4 hairpin protection is disabled\n"
+        )
+        sys.stderr.flush()
+
+
 class HomeNetworkDenyList:
-    """静的 CIDR + ローカル NIC プレフィックス + 任意 WAN IP を定期更新して保持する拒否リスト。"""
+    """静的 CIDR + ローカル NIC プレフィックス + 任意 WAN IP を非ブロッキングで更新する拒否リスト。"""
 
     def __init__(
         self,
@@ -164,9 +211,10 @@ class HomeNetworkDenyList:
         wan_ip_url: str | None = None,
         refresh_interval_sec: float = DEFAULT_DENY_REFRESH_INTERVAL_SEC,
         local_nic_refresh_sec: float = DEFAULT_LOCAL_NIC_REFRESH_INTERVAL_SEC,
-        local_ip_provider: Callable[[], Sequence[str]] | None = None,
+        local_ip_provider: Callable[[], Sequence[str] | None] | None = None,
         wan_ip_provider: Callable[[], str | None] | None = None,
         monotonic: Callable[[], float] = time.monotonic,
+        async_refresh: bool = True,
     ) -> None:
         if ipv6_prefix_len < 32 or ipv6_prefix_len > 128:
             raise ValueError(f"ipv6_prefix_len must be between 32 and 128, got {ipv6_prefix_len}")
@@ -186,15 +234,24 @@ class HomeNetworkDenyList:
         self._local_ip_provider = local_ip_provider or detect_local_global_ips
         self._wan_ip_provider = wan_ip_provider
         self._monotonic = monotonic
+        self._async_refresh = async_refresh
 
         self._lock = threading.Lock()
         self._local_networks: tuple[IPNetwork, ...] = ()
         self._wan_networks: tuple[IPNetwork, ...] = ()
         self._last_local_refresh: float | None = None
         self._last_wan_refresh: float | None = None
+        self._local_refreshing = False
+        self._wan_refreshing = False
+        self._local_warned = False
 
         self.refresh_local_nic(force=True)
         self.refresh_wan_ip(force=True)
+
+    @property
+    def local_networks(self) -> tuple[IPNetwork, ...]:
+        with self._lock:
+            return self._local_networks
 
     def _to_networks(self, ips: Sequence[str]) -> tuple[IPNetwork, ...]:
         nets: list[IPNetwork] = []
@@ -217,10 +274,66 @@ class HomeNetworkDenyList:
                 nets.append(net)
         return tuple(nets)
 
+    def _run_local_refresh(self) -> None:
+        warn_msg: str | None = None
+        try:
+            ips = self._local_ip_provider()
+        except Exception as e:  # noqa: BLE001 — 検出失敗で保護を落とさず前回値を保持する
+            ips = None
+            warn_msg = f"[curl-cffi-daemon] WARNING: local NIC refresh failed ({e}); keeping previous deny list\n"
+        with self._lock:
+            try:
+                if ips is None:
+                    if not self._local_warned:
+                        self._local_warned = True
+                        if warn_msg is None:
+                            warn_msg = "[curl-cffi-daemon] WARNING: local NIC detection failed; keeping previous deny list\n"
+                    else:
+                        warn_msg = None
+                else:
+                    new_nets = self._to_networks(ips)
+                    # 前回 1 件以上あったのに 0 件へ落ちた場合は一時異常とみなし前回値を保持する
+                    if not new_nets and self._local_networks:
+                        if not self._local_warned:
+                            self._local_warned = True
+                            warn_msg = "[curl-cffi-daemon] WARNING: local NIC detection returned 0 global IPs; keeping previous deny list\n"
+                    else:
+                        self._local_networks = new_nets
+                        if new_nets:
+                            self._local_warned = False
+            finally:
+                self._last_local_refresh = self._monotonic()
+                self._local_refreshing = False
+        if warn_msg is not None:
+            sys.stderr.write(warn_msg)
+            sys.stderr.flush()
+
+    def _run_wan_refresh(self) -> None:
+        try:
+            detected = (
+                self._wan_ip_provider()
+                if self._wan_ip_provider is not None
+                else fetch_wan_ip_from_url(self._wan_ip_url or "")
+            )
+        except Exception:  # noqa: BLE001 — 検出失敗で既存 WAN 保護を落とさない
+            detected = None
+        with self._lock:
+            try:
+                if detected is not None:
+                    new_nets = self._to_networks([detected])
+                    # 一時失敗や不正値で既存の WAN 保護を落とさない
+                    if new_nets:
+                        self._wan_networks = new_nets
+            finally:
+                self._last_wan_refresh = self._monotonic()
+                self._wan_refreshing = False
+
     def refresh_local_nic(self, force: bool = False) -> None:
         if not self._detect_local_nic:
             return
         with self._lock:
+            if self._local_refreshing:
+                return
             now = self._monotonic()
             if (
                 not force
@@ -228,14 +341,15 @@ class HomeNetworkDenyList:
                 and (now - self._last_local_refresh) < self._local_nic_refresh_sec
             ):
                 return
-            self._last_local_refresh = now
-            ips = self._local_ip_provider()
-            self._local_networks = self._to_networks(ips)
+            self._local_refreshing = True
+        self._run_local_refresh()
 
     def refresh_wan_ip(self, force: bool = False) -> None:
         if self._wan_ip_url is None and self._wan_ip_provider is None:
             return
         with self._lock:
+            if self._wan_refreshing:
+                return
             now = self._monotonic()
             if (
                 not force
@@ -243,29 +357,53 @@ class HomeNetworkDenyList:
                 and (now - self._last_wan_refresh) < self._refresh_interval_sec
             ):
                 return
-            self._last_wan_refresh = now
-            detected = (
-                self._wan_ip_provider()
-                if self._wan_ip_provider is not None
-                else fetch_wan_ip_from_url(self._wan_ip_url or "")
-            )
-            if detected is not None:
-                new_nets = self._to_networks([detected])
-                # 一時失敗や不正値で既存の WAN 保護を落とさない
-                if new_nets:
-                    self._wan_networks = new_nets
+            self._wan_refreshing = True
+        self._run_wan_refresh()
+
+    def _build_snapshot_locked(self) -> tuple[IPNetwork, ...]:
+        merged: list[IPNetwork] = []
+        seen: set[IPNetwork] = set()
+        for net in (*self._static, *self._local_networks, *self._wan_networks):
+            if net not in seen:
+                seen.add(net)
+                merged.append(net)
+        return tuple(merged)
 
     def get_networks(self) -> tuple[IPNetwork, ...]:
-        self.refresh_local_nic()
-        self.refresh_wan_ip()
+        start_local = False
+        start_wan = False
         with self._lock:
-            merged: list[IPNetwork] = []
-            seen: set[IPNetwork] = set()
-            for net in (*self._static, *self._local_networks, *self._wan_networks):
-                if net not in seen:
-                    seen.add(net)
-                    merged.append(net)
-            return tuple(merged)
+            now = self._monotonic()
+            if (
+                self._detect_local_nic
+                and not self._local_refreshing
+                and (self._last_local_refresh is None or (now - self._last_local_refresh) >= self._local_nic_refresh_sec)
+            ):
+                self._local_refreshing = True
+                start_local = True
+            if (
+                (self._wan_ip_url is not None or self._wan_ip_provider is not None)
+                and not self._wan_refreshing
+                and (self._last_wan_refresh is None or (now - self._last_wan_refresh) >= self._refresh_interval_sec)
+            ):
+                self._wan_refreshing = True
+                start_wan = True
+            snapshot = self._build_snapshot_locked()
+
+        if start_local or start_wan:
+            if self._async_refresh:
+                if start_local:
+                    threading.Thread(target=self._run_local_refresh, daemon=True).start()
+                if start_wan:
+                    threading.Thread(target=self._run_wan_refresh, daemon=True).start()
+                return snapshot
+            if start_local:
+                self._run_local_refresh()
+            if start_wan:
+                self._run_wan_refresh()
+            with self._lock:
+                return self._build_snapshot_locked()
+        return snapshot
 
 
 class SlidingWindowRateLimiter:
@@ -838,6 +976,11 @@ def main() -> None:
         default=None,
         help=f"毎分あたりの POST /fetch 上限 (0 で無制限、--home-relay 既定: {HOME_RELAY_DEFAULT_RATE_LIMIT_PER_MIN})",
     )
+    parser.add_argument(
+        "--allow-no-wan-protection",
+        action="store_true",
+        help="--home-relay 時に --deny-cidrs / --wan-ip-url 未指定でも警告付きで起動を許可する",
+    )
     args = parser.parse_args()
 
     is_home_relay = bool(args.home_relay)
@@ -856,6 +999,14 @@ def main() -> None:
     )
 
     static_deny = parse_deny_cidrs(args.deny_cidrs)
+    if is_home_relay:
+        validate_home_relay_options(
+            max_concurrency=effective_max_concurrency,
+            rate_limit_per_min=effective_rate_limit,
+            ipv6_prefix_len=args.ipv6_prefix_len,
+            has_wan_protection=bool(static_deny or args.wan_ip_url),
+            allow_no_wan_protection=bool(args.allow_no_wan_protection),
+        )
     deny_list = (
         HomeNetworkDenyList(
             static_networks=static_deny,
@@ -867,6 +1018,11 @@ def main() -> None:
         if (static_deny or deny_local_nic or args.wan_ip_url)
         else None
     )
+    if is_home_relay and deny_list is not None and not deny_list.local_networks and not static_deny:
+        sys.stderr.write(
+            "[curl-cffi-daemon] WARNING: local NIC detection returned 0 global IPs and --deny-cidrs is empty\n"
+        )
+        sys.stderr.flush()
 
     secret = (
         (os.environ.get("SUMMALY_HOME_RELAY_SECRET") or os.environ.get("SUMMALY_DAEMON_SECRET") or None)
@@ -899,6 +1055,10 @@ def main() -> None:
         f"(hmac={auth_desc}, max={effective_max_concurrency}, rpm={effective_rate_limit}, "
         f"strict_public_ip={strict_public_ip})\n"
     )
+    if deny_list is not None:
+        active_nets = deny_list.get_networks()
+        nets_str = ", ".join(str(n) for n in active_nets) if active_nets else "(none)"
+        sys.stderr.write(f"[curl-cffi-daemon] active deny networks ({len(active_nets)}): {nets_str}\n")
     sys.stderr.flush()
     try:
         server.serve_forever()
