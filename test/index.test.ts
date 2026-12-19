@@ -432,6 +432,126 @@ describe('local tests', () => {
 		});
 	});
 
+	describe('JSON-LD フォールバック抽出 (phase21.1)', () => {
+		test('OGP 無し・<body> 末尾 JSON-LD から title / description / thumbnail / sitename を補完する', async () => {
+			app = fastify();
+			app.get('/product', (_req, reply) => {
+				const html = '<html><head><title></title>'
+					+ '<link rel="apple-touch-icon" href="/touch.png">'
+					+ '<link rel="icon" href="/favicon.png">'
+					+ '</head><body><main>x</main>'
+					+ '<script type="application/ld+json">'
+					+ JSON.stringify({
+						'@context': 'https://schema.org',
+						'@type': 'Product',
+						name: 'Sample Gadget',
+						description: 'Gadget description from JSON-LD',
+						image: '/images/gadget.jpg',
+						publisher: { name: 'Gadget Shop' },
+					})
+					+ '</script></body></html>';
+				reply.header('content-type', 'text/html');
+				reply.header('content-length', Buffer.byteLength(html));
+				return reply.send(html);
+			});
+			app.head('/favicon.png', (_req, reply) => reply.status(200).header('content-type', 'image/png').send());
+			await app.listen({ port });
+
+			const summary = await summaly(`${host}/product`);
+			expect(summary.title).toBe('Sample Gadget');
+			expect(summary.description).toBe('Gadget description from JSON-LD');
+			// JSON-LD image は apple-touch-icon / favicon より優先され、相対パスが解決される
+			expect(summary.thumbnail).toBe(`${host}/images/gadget.jpg`);
+			expect(summary.sitename).toBe('Gadget Shop');
+			expect(summary.icon).toBe(`${host}/favicon.png`);
+		});
+
+		test('og:image がある場合は JSON-LD 画像より og:image が優先される', async () => {
+			app = fastify();
+			app.get('/og-priority', (_req, reply) => {
+				const html = '<html><head>'
+					+ '<meta property="og:title" content="OG">'
+					+ '<meta property="og:image" content="https://cdn.example/og.jpg">'
+					+ '<script type="application/ld+json">'
+					+ JSON.stringify({ '@type': 'Article', headline: 'LD', image: 'https://cdn.example/ld.jpg' })
+					+ '</script></head><body>x</body></html>';
+				reply.header('content-type', 'text/html');
+				reply.header('content-length', Buffer.byteLength(html));
+				return reply.send(html);
+			});
+			await app.listen({ port });
+
+			const summary = await summaly(`${host}/og-priority`);
+			expect(summary.title).toBe('OG');
+			expect(summary.thumbnail).toBe('https://cdn.example/og.jpg');
+		});
+
+		test('og:title 無しで <title> がサイト名のみ・ホスト名のみのとき JSON-LD headline で救済する', async () => {
+			app = fastify();
+			app.get('/site-only', (_req, reply) => {
+				const html = '<html><head>'
+					+ '<title>Example Store</title>'
+					+ '<meta property="og:site_name" content="Example Store">'
+					+ '<script type="application/ld+json">'
+					+ JSON.stringify({
+						'@type': 'Article',
+						headline: 'Rescued &amp; Cleaned Headline - Example Store',
+					})
+					+ '</script></head><body>x</body></html>';
+				reply.header('content-type', 'text/html');
+				reply.header('content-length', Buffer.byteLength(html));
+				return reply.send(html);
+			});
+			app.get('/host-only', (_req, reply) => {
+				const html = `<html><head><title>localhost:${port}</title>`
+					+ '<script type="application/ld+json">'
+					+ JSON.stringify({ '@type': 'NewsArticle', headline: 'Host Rescued' })
+					+ '</script></head><body>x</body></html>';
+				reply.header('content-type', 'text/html');
+				reply.header('content-length', Buffer.byteLength(html));
+				return reply.send(html);
+			});
+			await app.listen({ port });
+
+			expect((await summaly(`${host}/site-only`)).title).toBe('Rescued & Cleaned Headline');
+			expect((await summaly(`${host}/host-only`)).title).toBe('Host Rescued');
+		});
+
+		test('通常の固有 <title> と og:title は JSON-LD headline で上書きされない', async () => {
+			app = fastify();
+			app.get('/normal-title', (_req, reply) => {
+				const html = '<html><head><title>Original Page Title</title>'
+					+ '<meta property="og:site_name" content="My Site">'
+					+ '<script type="application/ld+json">'
+					+ JSON.stringify({ '@type': 'Article', headline: 'Should Not Override' })
+					+ '</script></head><body>x</body></html>';
+				reply.header('content-type', 'text/html');
+				reply.header('content-length', Buffer.byteLength(html));
+				return reply.send(html);
+			});
+			await app.listen({ port });
+
+			expect((await summaly(`${host}/normal-title`)).title).toBe('Original Page Title');
+		});
+
+		test('敵対的 JSON-LD の javascript: 画像 URL は拒否され apple-touch-icon へフォールバックする', async () => {
+			app = fastify();
+			app.get('/evil-image', (_req, reply) => {
+				const html = '<html><head><title>Safe Page</title>'
+					+ '<link rel="apple-touch-icon" href="/safe-touch.png">'
+					+ '<script type="application/ld+json">'
+					+ JSON.stringify({ '@type': 'Article', image: 'javascript:alert(1)' })
+					+ '</script></head><body>x</body></html>';
+				reply.header('content-type', 'text/html');
+				reply.header('content-length', Buffer.byteLength(html));
+				return reply.send(html);
+			});
+			await app.listen({ port });
+
+			expect((await summaly(`${host}/evil-image`)).thumbnail).toBe(`${host}/safe-touch.png`);
+		});
+	});
+
 	test('titleがcleanupされる', async () => {
 		app = fastify();
 		app.get('/', (request, reply) => {

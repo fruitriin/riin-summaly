@@ -8,6 +8,7 @@ import { get, head, isExternalAgentSet, scpaping } from '@/utils/got.js';
 import { getCachedIcon, isTransientIconError, type IconFetchResult } from '@/utils/icon-cache.js';
 import { PDF_ICON_DATA_URL } from '@/utils/pdf-icon.js';
 import { PLAYER_ALLOW_OEMBED } from '@/utils/player-allow.js';
+import { extractJsonLdFallback, type JsonLdFallback } from '@/utils/json-ld.js';
 
 /**
  * HTML 属性値由来の URL を安全に絶対 URL へ解決する。
@@ -365,15 +366,28 @@ export async function parseGeneral(
 		}
 	});
 
+	// OGP 完備時は JSON-LD パースを一切走らせないよう遅延メモ化する
+	let jsonLdCache: JsonLdFallback | undefined;
+	const getJsonLd = (): JsonLdFallback => {
+		if (jsonLdCache === undefined) {
+			jsonLdCache = extractJsonLdFallback($);
+		}
+		return jsonLdCache;
+	};
+
 	const twitterCard =
 		metaByName.get('twitter:card') ||
 		metaByProperty.get('twitter:card');
 
-	// `head > title` で head の正規タイトル要素だけに限定する（SVG 内 `<title>` の混入を防止）。
-	let title: string | null | undefined =
+	const explicitTitle =
 		metaByProperty.get('og:title') ||
 		metaByName.get('twitter:title') ||
-		metaByProperty.get('twitter:title') ||
+		metaByProperty.get('twitter:title');
+	const hasExplicitTitle = Boolean(explicitTitle);
+
+	// `head > title` で head の正規タイトル要素だけに限定する（SVG 内 `<title>` の混入を防止）。
+	let title: string | null | undefined =
+		explicitTitle ||
 		$('head > title').first().text();
 
 	// eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
@@ -383,15 +397,29 @@ export async function parseGeneral(
 
 	title = clip(decodeHtml(title), 100);
 
-	let image: string | null | undefined =
+	// thumbnail 優先順位: og:image → twitter:image → image_src → JSON-LD → apple-touch-icon → favicon
+	const primaryImageRaw =
 		metaByProperty.get('og:image') ||
 		metaByName.get('twitter:image') ||
 		metaByProperty.get('twitter:image') ||
-		linkByRel.get('image_src') ||
-		linkByRel.get('apple-touch-icon') ||
-		linkByRel.get('apple-touch-icon image_src');
-
-	image = image ? tryResolveUrl(image, url.href) : null;
+		linkByRel.get('image_src');
+	let image: string | null = primaryImageRaw ? tryResolveUrl(primaryImageRaw, url.href) : null;
+	if (image == null) {
+		const jsonLdThumb = getJsonLd().thumbnail;
+		if (jsonLdThumb) {
+			const resolved = tryResolveUrl(jsonLdThumb, url.href);
+			// 敵対的 JSON-LD の javascript:/data: 等が apple-touch-icon / favicon を潰さないよう http(s) のみ採用
+			if (resolved != null && (resolved.startsWith('https://') || resolved.startsWith('http://'))) {
+				image = resolved;
+			}
+		}
+	}
+	if (image == null) {
+		const touchIconRaw =
+			linkByRel.get('apple-touch-icon') ||
+			linkByRel.get('apple-touch-icon image_src');
+		image = touchIconRaw ? tryResolveUrl(touchIconRaw, url.href) : null;
+	}
 
 	const playerUrl =
 		(twitterCard !== 'summary_large_image' && metaByName.get('twitter:player')) ||
@@ -416,7 +444,8 @@ export async function parseGeneral(
 		metaByProperty.get('og:description') ||
 		metaByName.get('twitter:description') ||
 		metaByProperty.get('twitter:description') ||
-		metaByName.get('description');
+		metaByName.get('description') ||
+		getJsonLd().description;
 
 	description = description
 		? clip(decodeHtml(description), 300)
@@ -429,6 +458,7 @@ export async function parseGeneral(
 	const siteName = decodeHtml(
 		metaByProperty.get('og:site_name') ||
 		metaByName.get('application-name') ||
+		getJsonLd().sitename ||
 		url.host,
 	);
 
@@ -493,6 +523,27 @@ export async function parseGeneral(
 
 	// Clean up the title
 	title = cleanupTitle(title, siteName);
+
+	// og:title / twitter:title 不在かつ `<title>` がサイト名のみ・空・ホスト名のときだけ JSON-LD で救済
+	if (!hasExplicitTitle) {
+		const normalizedTitle = title.trim().toLowerCase();
+		const shouldRescueTitle =
+			normalizedTitle === '' ||
+			normalizedTitle === siteName.trim().toLowerCase() ||
+			normalizedTitle === url.host.toLowerCase();
+		if (shouldRescueTitle) {
+			const jsonLdTitle = getJsonLd().title;
+			if (jsonLdTitle) {
+				const rescued = cleanupTitle(clip(decodeHtml(jsonLdTitle), 100), siteName);
+				if (rescued !== '') {
+					title = rescued;
+					if (title === description) {
+						description = null;
+					}
+				}
+			}
+		}
+	}
 
 	if (title === '') {
 		title = siteName;

@@ -3,6 +3,7 @@ import type Summary from '@/summary.js';
 import type { EmbedRenderResult } from '@/iplugin.js';
 import { parseGeneral, type GeneralScrapingOptions } from '@/general.js';
 import { scpaping } from '@/utils/got.js';
+import { escapeControlCharsInJsonStrings } from '@/utils/json-ld.js';
 import { applyNsfwCardSuppression } from '@/utils/nsfw-card-suppress.js';
 import { buildNsfwEmbedResult } from '@/utils/nsfw-embed-html.js';
 
@@ -31,46 +32,6 @@ export async function renderEmbed(url: URL, opts?: GeneralScrapingOptions): Prom
 		throw new Error('nijie renderEmbed: parseGeneral returned null');
 	}
 	return buildNsfwEmbedResult(summary, 'nijie');
-}
-
-/**
- * JSON 文字列リテラル内部の未エスケープ制御文字 (U+0000-U+001F) だけをエスケープする。
- * 文字列外の構造的な改行・タブ（整形済み JSON-LD の空白）を壊さないようにスキャンする。
- */
-function escapeControlCharsInJsonStrings(raw: string): string {
-	let out = '';
-	let inString = false;
-	let escaped = false;
-	for (let i = 0; i < raw.length; i++) {
-		const ch = raw[i];
-		if (inString) {
-			if (escaped) {
-				out += ch;
-				escaped = false;
-				continue;
-			}
-			if (ch === '\\') {
-				out += ch;
-				escaped = true;
-				continue;
-			}
-			if (ch === '"') {
-				out += ch;
-				inString = false;
-				continue;
-			}
-			const code = raw.charCodeAt(i);
-			if (code <= 0x1f) {
-				out += `\\u${code.toString(16).padStart(4, '0')}`;
-				continue;
-			}
-			out += ch;
-		} else {
-			if (ch === '"') inString = true;
-			out += ch;
-		}
-	}
-	return out;
 }
 
 /**
