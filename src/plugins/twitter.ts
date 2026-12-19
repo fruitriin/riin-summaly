@@ -9,11 +9,17 @@
  *
  * **player は null** で返す: Misskey 側に「ポストを展開する」機能があり、iframe player を返すと
  * 重複表示になるため。
+ *
+ * **oEmbed のリンクは消してから parseGeneral に渡す**: X の HTML には `publish.x.com/oembed` への
+ * `<link type="application/json+oembed">` があり、そのままだと `parseGeneral` がプレビューのたびに取得する。
+ * X の oEmbed は iframe ではなく blockquote + script を返すので player にならず、player は上で null にもするため、
+ * 取得しても結果を使わない。
  */
 
 import type Summary from '@/summary.js';
 import { parseGeneral, type GeneralScrapingOptions } from '@/general.js';
 import { scpaping } from '@/utils/got.js';
+import { TWITTER_BOT_UA } from '@/utils/user-agents.js';
 
 export const name = 'twitter';
 
@@ -22,7 +28,8 @@ export function test(url: URL): boolean {
 }
 
 export async function summarize(url: URL, opts?: GeneralScrapingOptions): Promise<Summary | null> {
-	const res = await scpaping(url.href, { ...opts, pinnedUserAgent: 'Twitterbot/1.0' });
+	const res = await scpaping(url.href, { ...opts, pinnedUserAgent: TWITTER_BOT_UA });
+	res.$('link[type="application/json+oembed"]').remove();
 	const summary = await parseGeneral(url, res);
 	if (summary == null) return null;
 

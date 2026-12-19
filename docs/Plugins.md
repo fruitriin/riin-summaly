@@ -160,7 +160,7 @@ interface SummalyPlugin {
 | 項目 | 内容 |
 |:--|:--|
 | マッチ | `(twitter\|x).com/<user>/status/<id>` のみ（プロフィール / リスト等は対象外） |
-| 取得方法 | `scpaping` に `pinnedUserAgent: 'Twitterbot/1.0'` を渡す。X は `SummalyBot` UA には OGP を返さない |
+| 取得方法 | `scpaping` に `pinnedUserAgent: TWITTER_BOT_UA` (`Twitterbot/1.0`) を渡す。X は `SummalyBot` UA には OGP を返さない。HTML にある `publish.x.com/oembed` への `<link>` は、結果を使わない取得を避けるため `parseGeneral` の前に消す |
 | 抽出フィールド | `parseGeneral` 経由（OG / Twitter Card 標準）。`title` は `lang` に応じた表記になる |
 | thumbnail | 投稿の画像。複数画像の投稿は X が合成した 1 枚、画像なしの投稿はアバター |
 | sensitive | X が付ける `<meta name="rating" content="adult">` で判定。このとき画像はアバターに、メディア付き投稿の本文は年齢制限の案内文に、X 側で差し替えられる |

@@ -7,9 +7,11 @@ vi.mock('@/utils/got.js', () => ({
 	scpaping: vi.fn(),
 }));
 
-import { scpaping } from '@/utils/got.js';
+import { get, scpaping } from '@/utils/got.js';
 import { summarize, test as matchTest } from '@/plugins/twitter.js';
+import { TWITTER_BOT_UA } from '@/utils/user-agents.js';
 
+const getMock = vi.mocked(get);
 const scpapingMock = vi.mocked(scpaping);
 
 // 以下の 2 つは X が Twitterbot UA に返す <head> を縮めたもの
@@ -20,6 +22,8 @@ const NORMAL = `<head>
 	<meta property="og:image" content="https://jf.x.com/images/media-preview/20"/>
 	<meta property="og:video" content="https://video.twimg.com/v.mp4"/>
 	<meta name="twitter:card" content="summary_large_image"/>
+	<link rel="alternate" type="application/json+oembed" href="https://publish.x.com/oembed?url=https%3A%2F%2Fx.com%2Fjack%2Fstatus%2F20"/>
+	<link rel="icon" href="https://abs.twimg.com/favicons/twitter.3.ico"/>
 </head>`;
 const SENSITIVE = `<head>
 	<meta name="rating" content="adult"/>
@@ -43,6 +47,7 @@ describe('twitter (X) プラグイン', () => {
 
 	beforeEach(() => {
 		scpapingMock.mockReset();
+		getMock.mockReset();
 	});
 
 	test('test() は (twitter|x).com/<user>/status/<id> にマッチする', () => {
@@ -60,8 +65,14 @@ describe('twitter (X) プラグイン', () => {
 		expect(scpapingMock).toHaveBeenCalledWith(url.href, {
 			lang: 'ja-JP',
 			userAgent: 'custom',
-			pinnedUserAgent: 'Twitterbot/1.0',
+			pinnedUserAgent: TWITTER_BOT_UA,
 		});
+	});
+
+	test('X の HTML にある oEmbed のリンクは取得しない (結果を使わないため)', async () => {
+		respondWith(NORMAL);
+		await summarize(url);
+		expect(getMock).not.toHaveBeenCalled();
 	});
 
 	test('OGP から Summary を組み立て、動画があっても player は null にする', async () => {
