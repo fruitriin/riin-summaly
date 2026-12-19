@@ -101,7 +101,7 @@ url = "https://home-relay.<your-domain>.com"
 secret = "..."                                               # 推奨: env SUMMALY_HOME_RELAY_SECRET 経由
 # timeoutMs = 30000
 # impersonate = "chrome"
-# onlyOnFallback = true                                      # true: 他経路全滅時 or champion=home_relay 時のみ発火
+# onlyOnFallback = true                                      # true: 他経路全滅時 (非確定エラー) のみ Stage 2 で発火し学習記録しない
 
 [scraping.fallback]
 # Bot block 検出時に別 UA で経路として並列発火する (phase11.9 → phase18 で hedge race 対象経路に変更)。

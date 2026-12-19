@@ -69,6 +69,8 @@ function isFinalError(err: unknown): boolean {
 	const message = err instanceof Error ? err.message : undefined;
 	const name = err instanceof Error ? err.name : undefined;
 	const statusCode = err instanceof StatusError ? err.statusCode : undefined;
+	// 410 Gone はリンク切れ確定として 404 と同様に扱う（Stage 2 リレー等への流出防止）
+	if (statusCode === 410 || (message != null && /^\s*410\b/.test(message))) return true;
 	const category = categorizeError(message, name, statusCode);
 	return HEDGED_FINAL_CATEGORIES.has(category);
 }
@@ -356,29 +358,52 @@ async function fetchResponse(
 
 	const homeRelayEnabled = homeRelayCfg?.enabled === true && homeRelayCfg.secret !== '';
 	const onlyOnFallback = homeRelayCfg?.onlyOnFallback ?? true;
+	// onlyOnFallback 時は過去の学習エントリが残っていても home_relay を Stage 1 champion にしない
+	const effectiveChampion: DomainStrategy = (onlyOnFallback && homeRelayEnabled && champion === 'home_relay')
+		? 'default'
+		: champion;
 	let challengers: DomainStrategy[];
 	let fallbackChallengers: DomainStrategy[] = [];
 	if (suppressed) {
 		challengers = [];
 	} else if (!homeRelayEnabled) {
 		// 無効時は home_relay を候補から外し、outcomes や実行コストへの影響をゼロにする
-		challengers = ALL_STRATEGIES.filter((s) => s !== champion && s !== 'home_relay');
-	} else if (champion === 'home_relay') {
+		challengers = ALL_STRATEGIES.filter((s) => s !== effectiveChampion && s !== 'home_relay');
+	} else if (effectiveChampion === 'home_relay') {
 		challengers = ALL_STRATEGIES.filter((s) => s !== 'home_relay');
 	} else if (onlyOnFallback) {
-		challengers = ALL_STRATEGIES.filter((s) => s !== champion && s !== 'home_relay');
+		challengers = ALL_STRATEGIES.filter((s) => s !== effectiveChampion && s !== 'home_relay');
 		fallbackChallengers = ['home_relay'];
 	} else {
-		challengers = ALL_STRATEGIES.filter((s) => s !== champion);
+		challengers = ALL_STRATEGIES.filter((s) => s !== effectiveChampion);
 	}
 	const thresholdMs = opts?.hedgedThresholdMs ?? DEFAULT_HEDGED_THRESHOLD_MS;
+	const operationTimeoutMs = args.operationTimeout ?? DEFAULT_OPERATION_TIMEOUT;
+	const operationDeadline = Date.now() + operationTimeoutMs;
 
-	const fetcher: FetchStrategyFn<Got.Response<string>> = (strategy, signal) =>
-		fetchByStrategy(args, strategy, fallback, proxyCfg, curlCffiCfg, homeRelayCfg, signal);
+	const fetcher: FetchStrategyFn<Got.Response<string>> = async (strategy, signal) => {
+		const remainingMs = operationDeadline - Date.now();
+		if (remainingMs <= 0) {
+			throw new Error(`operation timeout exceeded (${operationTimeoutMs}ms)`);
+		}
+		const boundedArgs = {
+			...args,
+			operationTimeout: remainingMs,
+			responseTimeout: Math.min(args.responseTimeout ?? DEFAULT_RESPONSE_TIMEOUT, remainingMs),
+		};
+		return await fetchByStrategy(boundedArgs, strategy, fallback, proxyCfg, curlCffiCfg, homeRelayCfg, signal);
+	};
 
 	try {
 		const result = await hedgedRace(
-			{ champion, challengers, fallbackChallengers, thresholdMs, isFinalError },
+			{
+				champion: effectiveChampion,
+				challengers,
+				fallbackChallengers,
+				thresholdMs,
+				isFinalError,
+				deadlineMs: operationDeadline,
+			},
 			fetcher,
 			() => true, // HTTP 層では取得成功 = valid (thin 判定は summary 層)
 		);
@@ -388,6 +413,10 @@ async function fetchResponse(
 			recState.hedgeFired = result.hedgeFired;
 			recState.hedgeOutcomes = result.outcomes;
 			recState.hedgeLatencyMs = result.latencyMs;
+			// onlyOnFallback 時の勝利を学習すると次回から常用経路になるため記録をスキップする
+			if (onlyOnFallback && result.winnerStrategy === 'home_relay') {
+				recState.skipRecordSuccess = true;
+			}
 		}
 
 		// 取得成功 = host は生きている。抑制エントリがあれば即解除 (復活の自動検知)
@@ -444,7 +473,7 @@ async function fetchResponse(
 					recState.hedgeSuppressAll429 = all429;
 				}
 			}
-			const championCause = err.causes.find((c) => c.strategy === champion);
+			const championCause = err.causes.find((c) => c.strategy === effectiveChampion);
 			if (championCause != null && championCause.error instanceof Error) {
 				throw championCause.error;
 			}

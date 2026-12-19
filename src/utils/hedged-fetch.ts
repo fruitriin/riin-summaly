@@ -30,6 +30,8 @@ export interface HedgedRaceConfig {
 	challengers: readonly DomainStrategy[];
 	/** Stage 1 (champion + challengers) がすべて失敗・invalid だったときだけ起動する 2 段目候補 */
 	fallbackChallengers?: readonly DomainStrategy[];
+	/** 操作全体の締切時刻 (unix ms)。超過時は Stage 2 を起動せず、実行中の Stage 2 を中断する */
+	deadlineMs?: number;
 	/**
 	 * champion 起動から N ms 経過したら challengers を並列起動 (default 5000)。
 	 * 0 にすると champion と challengers が同時起動 (= 完全並列。debug / explore 用途)。
@@ -173,6 +175,7 @@ export async function hedgedRace<T>(
 	};
 
 	let thresholdHandle: ReturnType<typeof setTimeout> | undefined;
+	let stage2DeadlineHandle: ReturnType<typeof setTimeout> | undefined;
 
 	try {
 		const championPromise = launchStrategy(config.champion);
@@ -286,12 +289,30 @@ export async function hedgedRace<T>(
 					: (s.result == null ? 'gate_failed' : 'invalid');
 			}
 
-			// Stage 2: 自宅回線リレーなど帯域保護したい経路を、Stage 1 全滅時のみ発火する
+			// Stage 2: 確定エラーや締切超過がなく Stage 1 が全滅した場合のみ発火する
 			const fallbackStrategies = config.fallbackChallengers ?? [];
+			const stage1Errors: unknown[] = [];
+			if (championError != null) stage1Errors.push(championError);
+			for (const s of settledList) {
+				if (s.error != null) stage1Errors.push(s.error);
+			}
+			const hasFinalStage1Error = stage1Errors.some((e) => config.isFinalError?.(e) === true);
+			const deadlineExceeded = config.deadlineMs != null && Date.now() >= config.deadlineMs;
 			let stage2Fired = false;
-			if (fallbackStrategies.length > 0) {
+			if (fallbackStrategies.length > 0 && !hasFinalStage1Error && !deadlineExceeded) {
 				stage2Fired = true;
 				const stage2Promises = fallbackStrategies.map(launchStrategy);
+				if (config.deadlineMs != null) {
+					const remainingMs = Math.max(1, config.deadlineMs - Date.now());
+					stage2DeadlineHandle = setTimeout(() => {
+						for (const s of fallbackStrategies) {
+							if (outcomes[s] == null) {
+								outcomes[s] = 'aborted';
+							}
+							aborters.get(s)?.abort();
+						}
+					}, remainingMs);
+				}
 				const stage2Wrappers = stage2Promises.map((p) =>
 					p.then(async (settled) => {
 						if (settled.error != null) throw settled.error;
@@ -392,6 +413,7 @@ export async function hedgedRace<T>(
 		}
 	} finally {
 		if (thresholdHandle != null) clearTimeout(thresholdHandle);
+		if (stage2DeadlineHandle != null) clearTimeout(stage2DeadlineHandle);
 		// 二重防御: 残っている inflight を全 abort (勝者は除外。signal の abort listener が
 		// 後追いで発火して副作用を起こすのを避ける)
 		for (const [s, ac] of aborters) {

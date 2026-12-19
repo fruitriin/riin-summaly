@@ -502,6 +502,7 @@ export const summalyDefaultOptions = {
  */
 function recordCacheSuccess(state: CacheRecordingState): void {
 	if (state.gateFailedNeutral === true) return;
+	if (state.skipRecordSuccess === true) return;
 	if (state.recordKey == null || state.strategy == null) return;
 	const cache = getActiveCache();
 	if (cache == null) return;

@@ -49,15 +49,18 @@ SUMMALY_HOME_RELAY_SECRET="$(openssl rand -hex 32)" \
 ```
 
 - `--home-relay`: 以下のプリセットを一括適用（`SUMMALY_HOME_RELAY_SECRET` → `SUMMALY_DAEMON_SECRET` の順でシークレット解決）
-  - `--strict-public-ip`: `SUMMALY_ALLOW_PRIVATE_IP` を無視して常に `assert_public_ip()` を強制
+  - **WAN IPv4 ヘアピン保護が必須**: `--deny-cidrs` または `--wan-ip-url` のいずれかが無いと起動拒否（明示的に `--allow-no-wan-protection` を指定した場合のみ警告付きで許可）
+  - `--strict-public-ip`: `SUMMALY_ALLOW_PRIVATE_IP` を無視して常に `assert_public_ip()`（NAT64 `64:ff9b::/96` 埋め込み IPv4 展開含む）を強制
   - `--require-auth`: loopback / UDS でもシークレット未設定なら起動を拒否
-  - `--deny-local-nic`: 外部サービスへ問い合わせず OS 情報（`/proc/net/if_inet6` / `ip` / `ifconfig`）から自ホストのグローバル IPv4 / IPv6 プレフィックスを検出し拒否リストへ定期反映
-  - 既定 `--max-concurrency 4`・`--rate-limit-per-min 60`（認証通過後に判定し、超過時は HTTP `429`）
-- `--deny-cidrs <cidrs>`: 追加で拒否する静的 CIDR（カンマ区切り、環境変数 `SUMMALY_DENY_CIDRS` からも読込）
-- `--ipv6-prefix-len <n>`: `--deny-local-nic` で拒否するグローバル IPv6 プレフィックス長（既定 `64`）
-- `--wan-ip-url <https-url>`: オプトイン（**既定無効**）で自宅 WAN IP を定期検出する HTTPS URL。未指定なら外部への問い合わせを一切行わない。取得失敗時は直前の WAN IP を保持する
+  - `--deny-local-nic`: 外部サービスへ問い合わせず OS 情報（`/proc/net/if_inet6` / `ip` / `ifconfig`）から自ホストのグローバル IPv4 / IPv6 プレフィックスを非ブロッキングで定期検出し、失敗や 0 件低下時は前回値を保持して警告
+  - 既定 `--max-concurrency 4`（上限 `16`）・`--rate-limit-per-min 60`（`1` 以上必須、認証通過後に判定し超過時は HTTP `429`）
+  - 起動時に検出・適用された拒否ネットワークを `active deny networks` として stderr に出力する
+- `--deny-cidrs <cidrs>`: 追加で拒否する静的 CIDR（カンマ区切り、環境変数 `SUMMALY_DENY_CIDRS` からも読込）。ISP から `/56` や `/60` を委譲されている環境では、委譲プレフィックス全体を指定すること
+- `--ipv6-prefix-len <n>`: `--deny-local-nic` で拒否するグローバル IPv6 プレフィックス長（既定 `64`、`--home-relay` 時は `64` 以下必須）
+- `--wan-ip-url <https-url>`: オプトイン（**既定無効**）で自宅 WAN IP を定期検出する HTTPS URL（環境変数プロキシは無視）。未指定なら外部への問い合わせを一切行わない。取得失敗時は直前の WAN IP を保持する
 - `--deny-refresh-interval <sec>`: `--wan-ip-url` の再検出間隔秒（既定 `300`）
-- `--rate-limit-per-min <n>`: 毎分あたりの `POST /fetch` 上限（`0` で無制限）
+- `--rate-limit-per-min <n>`: 毎分あたりの `POST /fetch` 上限（`0` で無制限、`--home-relay` 時は `1` 以上必須）
+- `--allow-no-wan-protection`: `--home-relay` 時に `--deny-cidrs` / `--wan-ip-url` 未指定でも警告付きで起動を許可する
 
 ## セキュリティ
 

@@ -1,7 +1,14 @@
 import http, { type Server } from 'node:http';
+import https from 'node:https';
+import tls from 'node:tls';
+import { execFileSync } from 'node:child_process';
 import { createHash, createHmac } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
-import { afterEach, describe, expect, test } from 'vitest';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterAll, afterEach, beforeAll, describe, expect, test } from 'vitest';
+import { summaly } from '@/index.js';
 import { HedgeAbortedError, PREDECODED_UTF8, scpaping } from '@/utils/got.js';
 import { StatusError } from '@/utils/status-error.js';
 import {
@@ -9,8 +16,34 @@ import {
 	viaHomeRelay,
 	type HomeRelayConfig,
 } from '@/utils/home-relay.js';
-import { DomainStrategyCache, setActiveCache } from '@/utils/domain-strategy-cache.js';
+import {
+	DomainStrategyCache,
+	setActiveCache,
+	type CacheRecordingState,
+} from '@/utils/domain-strategy-cache.js';
 import { getHedgeSuppressCache } from '@/utils/hedge-suppress.js';
+
+function createLocalhostCert(): { key: Buffer; cert: string } {
+	const dir = mkdtempSync(join(tmpdir(), 'hr-tls-'));
+	const keyPath = join(dir, 'key.pem');
+	const certPath = join(dir, 'cert.pem');
+	try {
+		execFileSync(
+			'openssl',
+			[
+				'req', '-x509', '-newkey', 'rsa:2048',
+				'-keyout', keyPath, '-out', certPath,
+				'-days', '1', '-nodes',
+				'-subj', '/CN=127.0.0.1',
+				'-addext', 'subjectAltName=IP:127.0.0.1',
+			],
+			{ stdio: 'ignore' },
+		);
+		return { key: readFileSync(keyPath), cert: readFileSync(certPath, 'utf8') };
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
 
 describe('isAllowedHomeRelayUrl', () => {
 	test('https: と Tailscale http: (100.64.0.0/10 / *.ts.net) を許可する', () => {
@@ -46,6 +79,20 @@ describe('isAllowedHomeRelayUrl', () => {
 
 describe('viaHomeRelay', () => {
 	const servers: Server[] = [];
+	const origCas = tls.getCACertificates('default');
+	let tlsCreds: { key: Buffer; cert: string };
+	let tmpDir: string;
+
+	beforeAll(() => {
+		tlsCreds = createLocalhostCert();
+		tls.setDefaultCACertificates([...origCas, tlsCreds.cert]);
+		tmpDir = mkdtempSync(join(tmpdir(), 'hr-cache-'));
+	});
+
+	afterAll(() => {
+		tls.setDefaultCACertificates(origCas);
+		rmSync(tmpDir, { recursive: true, force: true });
+	});
 
 	afterEach(async () => {
 		setActiveCache(undefined);
@@ -54,6 +101,17 @@ describe('viaHomeRelay', () => {
 			await new Promise<void>(resolve => s.close(() => resolve()));
 		}
 	});
+
+	function listenHttps(handler: http.RequestListener): Promise<string> {
+		const server = https.createServer({ key: tlsCreds.key, cert: tlsCreds.cert }, handler);
+		servers.push(server);
+		return new Promise((resolve) => {
+			server.listen(0, '127.0.0.1', () => {
+				const addr = server.address() as AddressInfo;
+				resolve(`https://127.0.0.1:${addr.port}`);
+			});
+		});
+	}
 
 	function listenTcp(handler: http.RequestListener): Promise<string> {
 		const server = http.createServer(handler);
@@ -86,6 +144,15 @@ describe('viaHomeRelay', () => {
 		};
 	}
 
+	test('viaHomeRelay は直接呼び出し時にも平文インターネット URL / loopback http を拒否する', async () => {
+		for (const bad of ['http://127.0.0.1:8788', 'http://192.168.1.1:8788', 'http://example.com:8788']) {
+			await expect(viaHomeRelay(
+				{ url: 'https://example.com/', method: 'GET', headers: {} },
+				makeConfig(bad),
+			)).rejects.toThrow(/home_relay invalid url/);
+		}
+	});
+
 	test('v2 HMAC 署名・nonce・Content-Type を送信し、PREDECODED_UTF8 付き応答を返す', async () => {
 		const secret = 'home-relay-secret';
 		const prevCurlSecret = process.env.SUMMALY_CURL_CFFI_SECRET;
@@ -94,7 +161,7 @@ describe('viaHomeRelay', () => {
 		let seenContentType = '';
 		const seenNonces = new Set<string>();
 
-		const url = await listenTcp(async (req, res) => {
+		const url = await listenHttps(async (req, res) => {
 			const raw = await readBody(req);
 			seenContentType = String(req.headers['content-type'] ?? '');
 			seenTimeout = (JSON.parse(raw) as { timeout: number }).timeout;
@@ -147,10 +214,10 @@ describe('viaHomeRelay', () => {
 	test('secret 未指定・AbortSignal・maxSize・ssrf_blocked・429・503 を適切に処理する', async () => {
 		await expect(viaHomeRelay(
 			{ url: 'https://example.com/', method: 'GET', headers: {} },
-			makeConfig('http://127.0.0.1:8788', { secret: '' }),
+			makeConfig('https://home-relay.example.com', { secret: '' }),
 		)).rejects.toThrow(/non-empty secret/);
 
-		const abortUrl = await listenTcp((_req, res) => {
+		const abortUrl = await listenHttps((_req, res) => {
 			setTimeout(() => {
 				if (!res.writableEnded) res.writeHead(200).end('{}');
 			}, 1000);
@@ -163,7 +230,7 @@ describe('viaHomeRelay', () => {
 			ac.signal,
 		)).rejects.toBeInstanceOf(HedgeAbortedError);
 
-		const ssrfUrl = await listenTcp((_req, res) => {
+		const ssrfUrl = await listenHttps((_req, res) => {
 			res.writeHead(200, { 'content-type': 'application/json' });
 			res.end(JSON.stringify({ error: 'denied network rejected: 93.184.216.1', category: 'ssrf_blocked' }));
 		});
@@ -172,7 +239,7 @@ describe('viaHomeRelay', () => {
 			makeConfig(ssrfUrl),
 		)).rejects.toThrow(/Private IP rejected/);
 
-		const bigUrl = await listenTcp((_req, res) => {
+		const bigUrl = await listenHttps((_req, res) => {
 			res.writeHead(200, { 'content-type': 'application/json' });
 			res.end(JSON.stringify({
 				status: 200,
@@ -187,7 +254,7 @@ describe('viaHomeRelay', () => {
 			makeConfig(bigUrl),
 		)).rejects.toThrow(/maxSize exceeded/);
 
-		const url429 = await listenTcp((_req, res) => {
+		const url429 = await listenHttps((_req, res) => {
 			res.writeHead(429, { 'content-type': 'application/json' });
 			res.end(JSON.stringify({ error: 'rate limit exceeded', category: 'overloaded' }));
 		});
@@ -198,7 +265,7 @@ describe('viaHomeRelay', () => {
 		expect(err429).toBeInstanceOf(StatusError);
 		expect((err429 as StatusError).statusCode).toBe(429);
 
-		const url503 = await listenTcp((_req, res) => {
+		const url503 = await listenHttps((_req, res) => {
 			res.writeHead(503, { 'content-type': 'application/json' });
 			res.end(JSON.stringify({ error: 'too many concurrent requests', category: 'overloaded' }));
 		});
@@ -208,9 +275,9 @@ describe('viaHomeRelay', () => {
 		)).rejects.toThrow(/overloaded \(503\)/);
 	});
 
-	test('onlyOnFallback と enabled = false の hedged race 挙動', async () => {
+	test('onlyOnFallback・確定エラー抑止・学習抑止・enabled = false の挙動', async () => {
 		let relayHits = 0;
-		const relayUrl = await listenTcp(async (req, res) => {
+		const relayUrl = await listenHttps(async (req, res) => {
 			await readBody(req);
 			relayHits++;
 			res.writeHead(200, { 'content-type': 'application/json' });
@@ -224,7 +291,7 @@ describe('viaHomeRelay', () => {
 		});
 
 		// enabled = false のときは outcomes にも出現せず一切呼ばれない
-		const recDisabled: import('@/utils/domain-strategy-cache.js').CacheRecordingState = {};
+		const recDisabled: CacheRecordingState = {};
 		await expect(scpaping('https://127.0.0.1:1/fail', {
 			hedgedThresholdMs: 0,
 			homeRelay: makeConfig(relayUrl, { enabled: false }),
@@ -235,6 +302,22 @@ describe('viaHomeRelay', () => {
 		expect(relayHits).toBe(0);
 		expect(recDisabled.hedgeOutcomes?.home_relay).toBeUndefined();
 
+		// Stage 1 が 404 / 410 で失敗した場合は Stage 2 (home_relay) を発火しない
+		for (const code of [404, 410]) {
+			getHedgeSuppressCache().clear('127.0.0.1');
+			const finalProxyUrl = await listenTcp((_req, res) => {
+				res.writeHead(code).end(`status ${code}`);
+			});
+			await expect(scpaping(`https://127.0.0.1:1/final-${code}`, {
+				hedgedThresholdMs: 0,
+				proxyFallback: { enabled: true, url: finalProxyUrl, secret: 'p', timeoutMs: 1000 },
+				homeRelay: makeConfig(relayUrl, { onlyOnFallback: true }),
+				responseTimeout: 300,
+				operationTimeout: 1000,
+			})).rejects.toThrow();
+			expect(relayHits).toBe(0);
+		}
+
 		// onlyOnFallback = true で Stage 1 (proxy) が成功すれば home_relay は呼ばれない
 		getHedgeSuppressCache().clear('127.0.0.1');
 		let proxyHits = 0;
@@ -243,7 +326,7 @@ describe('viaHomeRelay', () => {
 			res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
 			res.end('<html><title>From Proxy</title></html>');
 		});
-		const recStage1Win: import('@/utils/domain-strategy-cache.js').CacheRecordingState = {};
+		const recStage1Win: CacheRecordingState = {};
 		const resProxy = await scpaping('https://127.0.0.1:1/p', {
 			hedgedThresholdMs: 0,
 			proxyFallback: { enabled: true, url: proxyUrl, secret: 'p', timeoutMs: 2000 },
@@ -258,13 +341,16 @@ describe('viaHomeRelay', () => {
 		expect(recStage1Win.strategy).toBe('proxy');
 		expect(recStage1Win.hedgeOutcomes?.home_relay).toBeUndefined();
 
-		// onlyOnFallback = true で Stage 1 全滅 (proxy 500) のとき Stage 2 で home_relay が救援する
+		// onlyOnFallback = true で Stage 1 全滅 (proxy 500) のとき Stage 2 で救援し、キャッシュには記録しない
 		getHedgeSuppressCache().clear('127.0.0.1');
 		const failingProxyUrl = await listenTcp((_req, res) => {
 			res.writeHead(500).end('blocked');
 		});
-		const recFallback: import('@/utils/domain-strategy-cache.js').CacheRecordingState = {};
-		const resRelay = await scpaping('https://127.0.0.1:1/only-home', {
+		const cache = new DomainStrategyCache();
+		setActiveCache(cache);
+		const recFallback: CacheRecordingState = {};
+		const summalyRes = await summaly('https://127.0.0.1:1/only-home', {
+			followRedirects: false,
 			hedgedThresholdMs: 0,
 			proxyFallback: { enabled: true, url: failingProxyUrl, secret: 'p', timeoutMs: 1000 },
 			homeRelay: makeConfig(relayUrl, { onlyOnFallback: true }),
@@ -273,26 +359,113 @@ describe('viaHomeRelay', () => {
 			operationTimeout: 1500,
 		});
 		expect(relayHits).toBe(1);
-		expect(resRelay.body).toContain('From Home');
+		expect(summalyRes.title).toBe('From Home');
 		expect(recFallback.strategy).toBe('home_relay');
 		expect(recFallback.hedgeFired).toBe(true);
+		expect(recFallback.skipRecordSuccess).toBe(true);
+		expect(cache.lookup('https://127.0.0.1:1/only-home')).toBeUndefined();
 
-		// champion === 'home_relay' のときは Stage 1 で即座に発火する
+		// onlyOnFallback = true のときは runtime JSONL に home_relay が残っていても Stage 1 champion にしない
 		getHedgeSuppressCache().clear('127.0.0.1');
-		const cache = new DomainStrategyCache();
-		cache.recordSuccess('127.0.0.1/learned', 'home_relay');
-		setActiveCache(cache);
-		const recChamp: import('@/utils/domain-strategy-cache.js').CacheRecordingState = {};
-		const resChamp = await scpaping('https://127.0.0.1:1/learned', {
-			hedgedThresholdMs: 5000,
+		const runtimePath = join(tmpDir, 'runtime.jsonl');
+		const now = Date.now();
+		writeFileSync(
+			runtimePath,
+			JSON.stringify({
+				pathKey: '127.0.0.1/stale',
+				strategy: 'home_relay',
+				successCount: 3,
+				consecutiveFailures: 0,
+				lastSuccessAt: now,
+				lastAttemptAt: now,
+			}) + '\n',
+			'utf8',
+		);
+		const staleCache = new DomainStrategyCache({ runtimePath });
+		setActiveCache(staleCache);
+		const resStaleFallback = await scpaping('https://127.0.0.1:1/stale', {
+			hedgedThresholdMs: 0,
+			proxyFallback: { enabled: true, url: proxyUrl, secret: 'p', timeoutMs: 2000 },
 			homeRelay: makeConfig(relayUrl, { onlyOnFallback: true }),
+			responseTimeout: 500,
+			operationTimeout: 1000,
+		});
+		expect(resStaleFallback.body).toContain('From Proxy');
+		expect(relayHits).toBe(1);
+
+		// runtime JSONL に home_relay が残ったまま enabled = false でも他経路で取得できる
+		getHedgeSuppressCache().clear('127.0.0.1');
+		const resStaleDisabled = await scpaping('https://127.0.0.1:1/stale', {
+			hedgedThresholdMs: 0,
+			proxyFallback: { enabled: true, url: proxyUrl, secret: 'p', timeoutMs: 2000 },
+			homeRelay: makeConfig(relayUrl, { enabled: false }),
+			responseTimeout: 500,
+			operationTimeout: 1000,
+		});
+		expect(resStaleDisabled.body).toContain('From Proxy');
+		expect(relayHits).toBe(1);
+
+		// onlyOnFallback = false のときは学習されて次回 Stage 1 で即発火する
+		getHedgeSuppressCache().clear('127.0.0.1');
+		const learnCache = new DomainStrategyCache();
+		setActiveCache(learnCache);
+		const recLearn: CacheRecordingState = {};
+		const learnedRes = await summaly('https://127.0.0.1:1/learn-hr', {
+			followRedirects: false,
+			hedgedThresholdMs: 0,
+			proxyFallback: { enabled: true, url: failingProxyUrl, secret: 'p', timeoutMs: 1000 },
+			homeRelay: makeConfig(relayUrl, { onlyOnFallback: false }),
+			_cacheRecording: recLearn,
+			responseTimeout: 300,
+			operationTimeout: 1500,
+		});
+		expect(learnedRes.title).toBe('From Home');
+		expect(recLearn.skipRecordSuccess).toBeUndefined();
+		expect(learnCache.lookup('https://127.0.0.1:1/learn-hr')?.entry.strategy).toBe('home_relay');
+
+		const recChamp: CacheRecordingState = {};
+		const resChamp = await scpaping('https://127.0.0.1:1/learn-hr', {
+			hedgedThresholdMs: 5000,
+			homeRelay: makeConfig(relayUrl, { onlyOnFallback: false }),
 			_cacheRecording: recChamp,
 			responseTimeout: 1000,
 			operationTimeout: 2000,
 		});
-		expect(relayHits).toBe(2);
 		expect(resChamp.body).toContain('From Home');
 		expect(recChamp.strategy).toBe('home_relay');
 		expect(recChamp.hedgeFired).toBe(false);
+	});
+
+	test('Stage 2 は operationTimeout の残時間しか待たない', async () => {
+		const failingProxyUrl = await listenTcp((_req, res) => {
+			setTimeout(() => {
+				if (!res.writableEnded) res.writeHead(500).end('slow fail');
+			}, 120);
+		});
+		let seenTimeoutSec = -1;
+		const slowRelayUrl = await listenHttps(async (req, res) => {
+			const raw = await readBody(req);
+			seenTimeoutSec = (JSON.parse(raw) as { timeout: number }).timeout;
+			setTimeout(() => {
+				if (!res.writableEnded) {
+					res.writeHead(200, { 'content-type': 'application/json' });
+					res.end(JSON.stringify({ status: 200, final_url: '', content_type: 'text/html', headers: {}, body: 'late' }));
+				}
+			}, 1500);
+		});
+
+		const start = Date.now();
+		await expect(scpaping('https://127.0.0.1:1/deadline', {
+			hedgedThresholdMs: 0,
+			proxyFallback: { enabled: true, url: failingProxyUrl, secret: 'p', timeoutMs: 2000 },
+			homeRelay: makeConfig(slowRelayUrl, { onlyOnFallback: true, timeoutMs: 5000 }),
+			responseTimeout: 5000,
+			operationTimeout: 260,
+		})).rejects.toThrow();
+		const elapsed = Date.now() - start;
+		expect(elapsed).toBeLessThan(1000);
+		if (seenTimeoutSec >= 0) {
+			expect(seenTimeoutSec).toBeLessThanOrEqual(0.3);
+		}
 	});
 });

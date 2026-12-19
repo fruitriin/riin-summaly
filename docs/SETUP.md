@@ -450,30 +450,36 @@ onlyOnFallback = true
 | 設定キー | 説明 | デフォルト |
 |:--|:--|:--|
 | `enabled` | `home_relay` 経路を有効化 | `false` |
-| `url` | 自宅リレーの URL。**`https:` または Tailscale 範囲（`100.64.0.0/10` / `*.ts.net`）の `http:` のみ許可**（HMAC は本文を暗号化しないため平文インターネット経路を拒否） | （`enabled = true` 時必須） |
+| `url` | 自宅リレーの URL。**`https:` または Tailscale 範囲（`100.64.0.0/10` / `*.ts.net`）の `http:` のみ許可**（HMAC は本文を暗号化しないため平文インターネット経路を拒否）。`*.ts.net` は summaly 側で Tailscale MagicDNS による名前解決ができる前提 | （`enabled = true` 時必須） |
 | `secret` | v2 HMAC-SHA256 共有シークレット。env `SUMMALY_HOME_RELAY_SECRET` が優先 | （`enabled = true` 時必須、env 経由可） |
 | `timeoutMs` | リクエスト全体のタイムアウト (ms) | `30000` |
 | `impersonate` | 偽装する TLS フィンガープリント | `"chrome"` |
-| `onlyOnFallback` | `true` なら他経路全滅時・または学習済み champion が `home_relay` のときのみ発火（自宅回線の帯域保護） | `true` |
+| `onlyOnFallback` | `true` なら他経路全滅時（404/410/SSRF 等の確定エラーを除く）のみ Stage 2 で発火し、経路学習キャッシュに記録しない（自宅回線の常用化を防止） | `true` |
 
 ### 自宅側セットアップ（Tailscale / Cloudflare Tunnel）
 
 1. 自宅マシンで `cd tools/curl-cffi-fetcher && uv sync` を実行
-2. v2 HMAC シークレットを生成し、`SUMMALY_HOME_RELAY_SECRET` に設定して `--home-relay` 付きで起動:
+2. v2 HMAC シークレットを生成し、`SUMMALY_HOME_RELAY_SECRET` に設定して、**WAN IPv4 ヘアピン保護（`--deny-cidrs` または `--wan-ip-url`）を必ず指定して** `--home-relay` 付きで起動:
    ```bash
    export SUMMALY_HOME_RELAY_SECRET="$(openssl rand -hex 32)"
-   # 例: Tailscale 経由 (loopback のみで待受け、tailscale serve または Tailscale IP を使用)
-   uv run --no-sync fetch-daemon --home-relay --host 100.64.x.y --port 8788
-   # 例: Cloudflare Tunnel 経由 (cloudflared が localhost:8788 へ転送)
-   uv run --no-sync fetch-daemon --home-relay --host 127.0.0.1 --port 8788
+   # 例: 静的 CIDR (自宅 WAN IP と ISP 委譲 IPv6 プレフィックス全体) を指定して起動
+   uv run --no-sync fetch-daemon --home-relay \
+     --deny-cidrs "<WAN_IP>/32,<DELEGATED_IPV6_PREFIX>/56" \
+     --host 127.0.0.1 --port 8788
+   # 例: 動的 WAN IP 環境でオプトインの HTTPS 検出を併用する場合
+   uv run --no-sync fetch-daemon --home-relay \
+     --wan-ip-url "https://<your-wan-ip-endpoint>/" \
+     --host 127.0.0.1 --port 8788
    ```
-3. `--home-relay` は以下を自動有効化します:
-   - `--strict-public-ip`: `SUMMALY_ALLOW_PRIVATE_IP` を常に無視し、`assert_public_ip` + `CURLOPT_RESOLVE` 固定を強制
+   > **必須**: 一般的な NAT 環境では NIC が private IPv4 しか持たないため、`--deny-cidrs` も `--wan-ip-url` も無い状態での `--home-relay` 起動は拒否されます（明示的に `--allow-no-wan-protection` を付けた場合のみ警告付きで起動）。
+   > **IPv6 `/56` / `/60` 委譲環境**: ローカル NIC の自動検出は既定で `/64` 単位です。ISP から `/56` や `/60` を委譲されている環境では別サブネットの自宅機器へ到達し得るため、`--deny-cidrs` または `--ipv6-prefix-len` で委譲プレフィックス全体を指定してください。起動時に `active deny networks` が stderr に出力されるので、意図どおりか必ず確認してください。
+3. `--home-relay` は以下を自動有効化します（安全設定を弱める `--ipv6-prefix-len > 64` / `--rate-limit-per-min 0` / `--max-concurrency > 16` は起動拒否）:
+   - `--strict-public-ip`: `SUMMALY_ALLOW_PRIVATE_IP` を常に無視し、`assert_public_ip`（NAT64 `64:ff9b::/96` 埋め込み IPv4 展開含む）+ `CURLOPT_RESOLVE` 固定を強制
    - `--require-auth`: loopback / UDS でも `SUMMALY_HOME_RELAY_SECRET`（または `SUMMALY_DAEMON_SECRET`）未設定なら起動拒否
-   - `--deny-local-nic`: 外部サービスへ問い合わせず、OS 情報から検出した自ホストのグローバル IPv4 / IPv6 プレフィックス（既定 `/64`）を拒否リストへ自動反映（定期再検出）
-   - 同時実行上限 `4`・レート制限 `60 req/min`（超過時 HTTP `429`）
-4. ルータ管理画面等の WAN IP ヘアピン対策が必要な場合は、静的 `--deny-cidrs`（環境変数 `SUMMALY_DENY_CIDRS` も可）またはオプトインの `--wan-ip-url https://...`（既定無効、5 分ごとに再検出）を併用できます。
-5. `nitori` プラグインは `home_relay` が有効な場合に `home_relay` 経由で OCC API を呼び出します（`curl_cffi` と両方有効時は `home_relay` を優先）。
+   - `--deny-local-nic`: 外部サービスへ問い合わせず OS 情報から自ホストのグローバル IPv4 / IPv6 プレフィックス（既定 `/64`）を非ブロッキングで定期検出し、失敗や 0 件低下時は前回値を保持して警告
+   - 同時実行上限 `4`（上限 `16`）・レート制限 `60 req/min`（`1` 以上必須、超過時 HTTP `429`）
+4. `--wan-ip-url`（既定無効、5 分ごとに環境変数プロキシ無効で再検出）と静的 `--deny-cidrs`（環境変数 `SUMMALY_DENY_CIDRS` も可）は併用できます。
+5. `nitori` プラグインは `home_relay` が有効な場合、`onlyOnFallback` の設定にかかわらず**毎回 `home_relay` 経由で** OCC API を呼び出します（`curl_cffi` と両方有効時は `home_relay` を優先）。
 
 経路学習キャッシュ
 ----------------------------------------------------------------

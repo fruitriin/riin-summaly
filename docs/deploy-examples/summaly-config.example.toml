@@ -58,7 +58,7 @@ url = "https://home-relay.<your-domain>.com"
 secret = "..."                          # 推奨: env SUMMALY_HOME_RELAY_SECRET 経由
 # timeoutMs = 30000
 # impersonate = "chrome"
-# onlyOnFallback = true
+# onlyOnFallback = true                 # true: 他経路全滅時 (非確定エラー) のみ Stage 2 で発火し学習記録しない
 
 [scraping.fallback]
 # phase18 hedge race の fallback_ua 経路として並列発火する (旧 phase11.9 cascade を継承)。

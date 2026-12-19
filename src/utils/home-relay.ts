@@ -31,7 +31,7 @@ export interface HomeRelayConfig {
 	timeoutMs: number;
 	/** 偽装する TLS フィンガープリント */
 	impersonate: string;
-	/** 他経路全滅時、または学習済み champion が home_relay のときのみ発火するか（既定 true） */
+	/** true なら他経路全滅時 (非 final error) のみ Stage 2 で発火し、経路学習キャッシュに記録しない (既定 true) */
 	onlyOnFallback?: boolean;
 }
 
@@ -100,6 +100,11 @@ export async function viaHomeRelay(
 	cfg: HomeRelayConfig,
 	externalSignal?: AbortSignal,
 ): Promise<Got.Response<string>> {
+	// ライブラリ利用で config-loader を通らない場合にも平文インターネット経路を拒否する
+	const urlCheck = isAllowedHomeRelayUrl(cfg.url);
+	if (!urlCheck.ok) {
+		throw new Error(`home_relay invalid url: ${urlCheck.reason}`);
+	}
 	if (cfg.secret === '') {
 		throw new Error('home_relay requires a non-empty secret');
 	}

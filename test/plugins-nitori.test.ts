@@ -6,9 +6,14 @@
  * dev サーバ手動確認 / 本番運用ログに委ねる。
  */
 
-import http from 'node:http';
+import https from 'node:https';
+import tls from 'node:tls';
+import { execFileSync } from 'node:child_process';
 import { createHash, createHmac } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import { StatusError } from '@/utils/status-error.js';
 import type { CurlCffiFallbackConfig } from '@/utils/curl-cffi-fetch.js';
@@ -238,8 +243,29 @@ describe('summarize() の curl_cffi 設定検証 (silent fail を避ける)', ()
 
 	test('homeRelay 有効時は curlCffiFallback 無しでも取得でき、両方有効なら homeRelay を優先する', async () => {
 		const secret = 'nitori-home-secret';
+		const dir = mkdtempSync(join(tmpdir(), 'nitori-tls-'));
+		const keyPath = join(dir, 'key.pem');
+		const certPath = join(dir, 'cert.pem');
+		execFileSync(
+			'openssl',
+			[
+				'req', '-x509', '-newkey', 'rsa:2048',
+				'-keyout', keyPath, '-out', certPath,
+				'-days', '1', '-nodes',
+				'-subj', '/CN=127.0.0.1',
+				'-addext', 'subjectAltName=IP:127.0.0.1',
+			],
+			{ stdio: 'ignore' },
+		);
+		const key = readFileSync(keyPath);
+		const cert = readFileSync(certPath, 'utf8');
+		rmSync(dir, { recursive: true, force: true });
+
+		const origCas = tls.getCACertificates('default');
+		tls.setDefaultCACertificates([...origCas, cert]);
+
 		let hits = 0;
-		const server = http.createServer((req, res) => {
+		const server = https.createServer({ key, cert }, (req, res) => {
 			const chunks: Buffer[] = [];
 			req.on('data', (c: Buffer) => chunks.push(c));
 			req.on('end', () => {
@@ -270,7 +296,7 @@ describe('summarize() の curl_cffi 設定検証 (silent fail を避ける)', ()
 		const url = await new Promise<string>((resolve) => {
 			server.listen(0, '127.0.0.1', () => {
 				const addr = server.address() as AddressInfo;
-				resolve(`http://127.0.0.1:${addr.port}`);
+				resolve(`https://127.0.0.1:${addr.port}`);
 			});
 		});
 
@@ -297,6 +323,7 @@ describe('summarize() の curl_cffi 設定検証 (silent fail を避ける)', ()
 			expect(s2?.title).toBe('Nクール ぬいぐるみ ニシキアナゴ L(BK26)');
 			expect(hits).toBe(2);
 		} finally {
+			tls.setDefaultCACertificates(origCas);
 			await new Promise<void>(resolve => server.close(() => resolve()));
 		}
 	});

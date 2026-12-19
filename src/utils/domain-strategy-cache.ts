@@ -565,6 +565,8 @@ export type CacheRecordingState = {
 	recordKey?: string;
 	strategy?: DomainStrategy;
 	gateFailedNeutral?: boolean;
+	/** true のとき成功記録を経路学習キャッシュへ書き込まない（onlyOnFallback 時の home_relay 等） */
+	skipRecordSuccess?: boolean;
 	/** phase18 hedged race: 並列発火が起きたか (pino ログ用) */
 	hedgeFired?: boolean;
 	/** phase18 hedged race: 各経路の outcome (pino ログ用) */

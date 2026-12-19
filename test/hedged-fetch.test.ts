@@ -428,4 +428,41 @@ describe('hedgedRace', () => {
 			isValid,
 		)).rejects.toThrow(/home_relay: home_relay failed/);
 	});
+
+	test('fallbackChallengers は Stage 1 のいずれかの経路に final error がある場合や締切超過時は発火しない', async () => {
+		const startedFinalChallenger: DomainStrategy[] = [];
+		await expect(hedgedRace(
+			{
+				champion: 'default',
+				challengers: ['proxy'],
+				fallbackChallengers: ['home_relay'],
+				thresholdMs: 0,
+				isFinalError: (e) => e instanceof Error && e.message.includes('410'),
+			},
+			async (strategy) => {
+				startedFinalChallenger.push(strategy);
+				if (strategy === 'proxy') throw new Error('410 Gone');
+				throw new Error('500 Server Error');
+			},
+			isValid,
+		)).rejects.toThrow();
+		expect(startedFinalChallenger).not.toContain('home_relay');
+
+		const startedPastDeadline: DomainStrategy[] = [];
+		await expect(hedgedRace(
+			{
+				champion: 'default',
+				challengers: ['proxy'],
+				fallbackChallengers: ['home_relay'],
+				thresholdMs: 0,
+				deadlineMs: Date.now() - 10,
+			},
+			async (strategy) => {
+				startedPastDeadline.push(strategy);
+				throw new Error('500 Server Error');
+			},
+			isValid,
+		)).rejects.toThrow();
+		expect(startedPastDeadline).not.toContain('home_relay');
+	});
 });
