@@ -15,3 +15,10 @@ export const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit
  * (`docs/knowhow/age-gate-bypass-pattern.md` 対策 3)。
  */
 export const FACEBOOK_BOT_UA = 'facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)';
+
+/**
+ * X (旧 Twitter) のリンクプレビュー bot の UA。
+ * X 本体は `SummalyBot` UA には OGP を返さず、この UA には本文と画像入りの OGP を返す。
+ * `twitter` プラグインが `pinnedUserAgent` に固定して使う (phase20.6)。
+ */
+export const TWITTER_BOT_UA = 'Twitterbot/1.0';

@@ -43,26 +43,26 @@ console.log(summary);
 }
 ```
 
-複数画像を返すサイト（twitter プラグイン等）の出力例:
+複数画像を返すサイト（nitori プラグイン等）の出力例:
 
 ```json
 {
-  "title": "photog on X",
-  "thumbnail": "https://pbs.twimg.com/media/img1.jpg",
+  "title": "Example product",
+  "thumbnail": "https://store.example.com/images/img1.jpg",
   "medias": [
-    "https://pbs.twimg.com/media/img1.jpg",
-    "https://pbs.twimg.com/media/img2.jpg",
-    "https://pbs.twimg.com/media/img3.jpg"
+    "https://store.example.com/images/img1.jpg",
+    "https://store.example.com/images/img2.jpg",
+    "https://store.example.com/images/img3.jpg"
   ],
   "player": {
-    "url": "https://platform.twitter.com/embed/Tweet.html?id=...",
-    "width": 550,
-    "height": 600,
-    "allow": ["autoplay", "clipboard-write", "encrypted-media", "picture-in-picture", "web-share", "fullscreen"]
+    "url": null,
+    "width": null,
+    "height": null,
+    "allow": []
   },
-  "sitename": "X",
+  "sitename": "Example Store",
   "sensitive": false,
-  "url": "https://x.com/photog/status/..."
+  "url": "https://store.example.com/products/..."
 }
 ```
 
