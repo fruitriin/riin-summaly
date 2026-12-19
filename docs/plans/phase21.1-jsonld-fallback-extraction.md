@@ -1,0 +1,71 @@
+# phase21.1 — 汎用パスへの JSON-LD (`application/ld+json`) フォールバック抽出
+
+## 背景
+
+現在の `parseGeneral()` ([src/general.ts](../../src/general.ts)) は OGP → Twitter Card → `<title>` / `<meta name="description">` / `<link>` のみを抽出対象としている。
+一方、EC サイト・ニュースメディア・レシピ・動画・求人サイト等では、OGP メタタグが欠落または不完全であっても、Google 検索のリッチリザルト向けに **`<script type="application/ld+json">`（Schema.org JSON-LD）だけは SSR で出力している** ケースが多い。
+
+個別プラグインを増やす前に汎用パスへ JSON-LD フォールバックを 1 段追加することで、プラグイン未対応の幅広いサイトで `title` / `description` / `thumbnail` / `sitename` の取得率を底上げできる。
+
+## ゴール
+
+- `parseGeneral()` で OGP / Twitter Card / 標準メタから欠落したフィールド（`title` / `description` / `thumbnail` / `sitename`）を、HTML 内の `<script type="application/ld+json">` から安全に補完する
+- 既存の OGP / Twitter Card 優先順位は一切変えない（あくまでフォールバック）
+- `src/plugins/nijie.ts` にある JSON-LD 文字列リテラル内制御文字エスケープ処理を共通ユーティリティへ切り出して再利用する
+
+## 非ゴール
+
+- Microdata (`itemscope`/`itemprop`) や RDFa のパース
+- 商品価格・在庫・レビュー評価などのドメイン固有フィールドの独自整形（汎用 `Summary` フィールドの補完に限定）
+- `nijie` の `sensitive: true` 判定などサイト固有ロジックの統合
+
+## 設計詳細
+
+### 1. 共通パーサ `src/utils/json-ld.ts`
+- `extractJsonLdSummary($: cheerio.CheerioAPI): JsonLdFallback` を pure 関数として実装
+- `escapeControlCharsInJsonStrings(raw)` を `nijie.ts` から移動・共有
+- 対応する JSON-LD 構造:
+  - 単一オブジェクト、配列 (`[...]`)、`@graph` 配列の再帰展開（深さ上限 4、ノード数上限 64 で DoS 防御）
+  - 対象 `@type`（文字列または文字列配列）: `Article` / `NewsArticle` / `BlogPosting` / `Product` / `VideoObject` / `WebPage` / `Recipe` / `Event` / `CreativeWork` 等（優先度順: コンテンツ系 → `WebPage`）
+- フィールド抽出ルール:
+  - `title`: `headline` → `name`
+  - `description`: `description`
+  - `thumbnail`: `thumbnailUrl` → `image`（文字列 / `{ url }` / 文字列配列 / `{ url }[]` に対応し、`tryResolveUrl` で解決）
+  - `sitename`: `publisher.name` → `isPartOf.name`
+- `<script>` 要素サイズ上限（例: 1 要素 256 KiB、最大 10 要素）を設け、巨大 JSON-LD による CPU/メモリスパイクを防止
+
+### 2. `parseGeneral()` への統合優先順位
+- `title`: `og:title` → `twitter:title` → `<head><title>` → **JSON-LD (`headline`/`name`)**
+  （※`<head><title>` がサイト名だけ・空のケースを救う）
+- `description`: `og:description` → `twitter:description` → `meta[name="description"]` → **JSON-LD (`description`)**
+- `thumbnail`: `og:image` → `twitter:image` → `image_src` → **JSON-LD (`thumbnailUrl`/`image`)** → `apple-touch-icon` → `favicon`
+  （※favicon へのフォールバックより前に JSON-LD 画像を採用する）
+- `sitename`: `og:site_name` → `application-name` → **JSON-LD (`publisher.name`)** → `url.host`
+- すべての抽出値に既存と同じ `decodeHtml` / `clip` / `tryResolveUrl` / `sanitizeUrl` を適用
+
+### 3. パフォーマンスへの配慮
+- OGP ですでに `title` / `description` / `image` / `site_name` の 4 項目すべてが揃っている場合は `<script type="application/ld+json">` を **一切パースしない**（ホットパスへのオーバーヘッド 0）
+
+## 実装ステップ
+
+### Step 1: `src/utils/json-ld.ts` の新設と `nijie.ts` からの共通化 (S)
+- [ ] `escapeControlCharsInJsonStrings` を `src/utils/json-ld.ts` へ切り出し、`src/plugins/nijie.ts` から import する
+- [ ] `extractJsonLdFallback($)` を実装（`@graph`・配列・`image` バリエーション・サイズ/深さ制限）
+
+### Step 2: `src/general.ts` への組み込み (S)
+- [ ] OGP 欠損時のみ `extractJsonLdFallback($)` を遅延実行してフォールバック補完する
+- [ ] `thumbnail` 優先順位で `apple-touch-icon` / `favicon` より前に JSON-LD 画像を配置
+
+### Step 3: テスト・ドキュメント・品質ゲート (S)
+- [ ] `test/json-ld.test.ts` を追加（Product / NewsArticle / `@graph` / `image` 配列・ImageObject / 制御文字混入 / 不正 JSON / 巨大 JSON スキップ / OGP 完備時の非パース）
+- [ ] `test/index.test.ts` に `parseGeneral` 統合ケースを追加
+- [ ] `docs/Library.md` / `CHANGELOG.md` を更新し、`pnpm typecheck && pnpm eslint && pnpm build && pnpm test` 通過
+
+## 検証
+
+- OGP 無し・JSON-LD 有りのフィクスチャ HTML で `title` / `description` / `thumbnail` / `sitename` が埋まること
+- 既存の OGP 付きフィクスチャおよび `nijie` テストが一切デグレしないこと
+
+## サイズ見積もり
+
+S〜M（1 セッションで完結可能）

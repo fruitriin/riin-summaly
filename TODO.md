@@ -5,7 +5,7 @@
 
 phase 番号は **着手順**（数値が小さいほど先）。同じ大番号内（例: 2.1 と 2.2）は並列着手可能。
 
-## 現在のフェーズ: phase20.6 完了 (2026-12-19)。auto-run 可能タスクは phase16.6 (低優先) のみ残
+## 現在のフェーズ: phase20.6 完了。次フェーズ phase21.1〜23.2 の計画書起票済み
 
 > **次サイクル候補消化状況** (`docs/knowhow/addf-dev-operation-patterns.md` 「auto-run 可能タスクが尽きたときの運用」参照):
 > 1. **Plan の半自動 Step を切り分けて API 部分だけ実装** — 候補なし (phase14 Step 5 API は実装済)
@@ -53,6 +53,15 @@ phase 番号は **着手順**（数値が小さいほど先）。同じ大番号
 | — | 20.4 | [docs/plans/phase20.4-strategy-cache-host-promotion.md](docs/plans/phase20.4-strategy-cache-host-promotion.md) — 経路学習キャッシュの host レベル昇格。pathKey が個別 ID を含む短縮 URL / per-item ドメイン (redd.it は 224 回 proxy 勝利を繰り返すのにキャッシュには `redd.it/1t75r8m` が 1 件だけ) で学習が構造的に効かない問題。異なる pathKey で同一 strategy が N 回勝ったら host レベルエントリに昇格 (lookup は既存の specific → general 2 段で対応済と実装時判明、記録側フックのみで実現) | M | 完了 (2026-07-29、756 件 pass。本番デプロイ + redd.it 系 hedge 減少の確認は運用者側) |
 | — | 20.5 | [docs/plans/phase20.5-pinned-user-agent.md](docs/plans/phase20.5-pinned-user-agent.md) — UA の固定を `pinnedUserAgent` として fallback UA から分ける。プラグインが `userAgent` で bot UA に上書きしても、hedged race の `fallback_ua` 経路が運用者の fallback UA に差し替え、200 で返る間違ったページ (年齢ゲート / 無関係な曲) が勝ちえた。`pinnedUserAgent` はどの経路でも同じ UA を送り、`fallback_ua` 経路をゲートで外す。dmm / nintendo-store / shazam / syosetu / kakuyomu / spotify を移行し、google-drive の `/view` は Facebook bot の UA に固定 | S | 完了 (2026-12-06、763 件 pass。本番デプロイは運用者側) |
 | — | 20.6 | [docs/plans/phase20.6-twitter-x-ogp.md](docs/plans/phase20.6-twitter-x-ogp.md) — twitter (X) プラグインの取得元を、403 を返すようになった `cdn.syndication.twimg.com` から X 本体の OGP (`Twitterbot/1.0` UA 固定) に切り替え | S | 完了 (2026-12-19。本番サーバからの疎通確認とデプロイは運用者側) |
+| 高 | 21.1 | [docs/plans/phase21.1-jsonld-fallback-extraction.md](docs/plans/phase21.1-jsonld-fallback-extraction.md) — 汎用パス (`parseGeneral`) への JSON-LD (`application/ld+json`) フォールバック抽出。OGP 欠損サイトをプラグインレスで救済、`nijie.ts` の制御文字修復ヘルパも共通化 | S〜M | 未着手 |
+| 高 | 21.2 | [docs/plans/phase21.2-cache-key-tracking-strip.md](docs/plans/phase21.2-cache-key-tracking-strip.md) — キャッシュキー正規化（`utm_*` / `fbclid` / `gclid` / ホスト限定 `si`・`s`・`t` 等のトラッキングクエリ除外＋クエリソート）で LRU・in-flight dedup ヒット率を向上 | S | 未着手 |
+| 高 | 21.3 | [docs/plans/phase21.3-favicon-host-cache.md](docs/plans/phase21.3-favicon-host-cache.md) — `parseGeneral()` の favicon `HEAD` 検証を URL 単位で軽量 LRU キャッシュ（成功 1h / 失敗 10m、in-flight 共有）し同一ホスト 2 本目以降の `HEAD` 往復を削減 | S | 未着手 |
+| 中 | 21.4 | [docs/plans/phase21.4-oembed-provider-registry.md](docs/plans/phase21.4-oembed-provider-registry.md) — 宣言型 oEmbed プロバイダテーブル＋`createOEmbedPlugin` ファクトリ。実機疎通済みサービス（Vimeo / SoundCloud / SpeakerDeck / Reddit / Flickr 等）を HTML スクレイプ回避で対応拡大 | M | 未着手 |
+| 中 | 22.1 | [docs/plans/phase22.1-head-early-abort.md](docs/plans/phase22.1-head-early-abort.md) — `general()` 経路の `</head>` ストリーミング早期打ち切り＋`<head>` 部分のみの `cheerio.load` で帯域・CPU・メモリ削減（本文 DOM プラグインは従来通り全文取得） | M | 未着手 |
+| 中 | 22.2 | [docs/plans/phase22.2-curl-cffi-daemon-and-impersonate.md](docs/plans/phase22.2-curl-cffi-daemon-and-impersonate.md) — `tools/curl-cffi-fetcher` の常駐デーモン化（UDS / `127.0.0.1` HTTP、起動 200-500ms → 数 ms）＋ impersonate プロファイル最新化＋HTTP/2 `INTERNAL_ERROR` 時の HTTP/1.1 自動フォールバック | M〜L | 未着手 |
+| 中 | 22.3 | [docs/plans/phase22.3-sqlite-persistent-cache.md](docs/plans/phase22.3-sqlite-persistent-cache.md) — Node 標準 `node:sqlite` によるオプトイン L2 ディスク永続キャッシュ（`[summaly.cache].sqlitePath`、デフォルト無効）。再起動後のコールドスタートを解消 | M | 未着手 |
+| 低 | 23.1 | [docs/plans/phase23.1-home-relay-egress.md](docs/plans/phase23.1-home-relay-egress.md) — 自宅回線リレー経路（`[scraping.home_relay]`、**デフォルト `enabled = false`**）。phase22.2 デーモン＋HMAC 認証＋`--strict-public-ip` を自宅マシン上で動かし、Tailscale / CF Tunnel 経由で fail mode J（ニトリ・モノタロウ等）を救援 | M〜L | 未着手（前提: phase22.2） |
+| 低 | 23.2 | [docs/plans/phase23.2-cf-browser-rendering-fallback.md](docs/plans/phase23.2-cf-browser-rendering-fallback.md) — Cloudflare Browser Rendering フォールバック（`[scraping.browser_render]`、**デフォルト `enabled = false`**）。通常経路が HTTP 200 + thin (SPA シェル) の場合のみ `<head>` を描画（`dailyLimit`＋ネガティブキャッシュ付き） | M〜L | 未着手（Step 1 GO/NO-GO 実機確認から） |
 
 ### 将来検討メモ (Plan は未起票)
 
@@ -122,6 +131,18 @@ phase20.4 完了（経路学習キャッシュ host レベル昇格）
 phase20.5 完了（pinnedUserAgent 分離）
 phase20.6 完了（twitter プラグインを X 本体の OGP 取得へ移行）
 phase16.5 完了（docs/SETUP.md 全面整理）
+   ↓
+phase21.1 未着手（JSON-LD 汎用フォールバック抽出）          ┐
+phase21.2 未着手（キャッシュキーのトラッキングクエリ除外）   ├─ 並列着手可
+phase21.3 未着手（favicon HEAD ホストキャッシュ）           │
+phase21.4 未着手（宣言型 oEmbed プロバイダテーブル）        ┘
+   ↓
+phase22.1 未着手（general() 経路の </head> 早期打ち切り）   ┐
+phase22.2 未着手（curl_cffi 常駐デーモン + HTTP/1.1 救済）  ├─ 並列着手可
+phase22.3 未着手（node:sqlite オプトイン永続キャッシュ）    ┘
+   ↓
+phase23.1 未着手（自宅回線リレー経路、既定 off、前提: 22.2）┐─ 並列着手可
+phase23.2 未着手（CF Browser Rendering フォールバック、off）┘
 ```
 
 ---
