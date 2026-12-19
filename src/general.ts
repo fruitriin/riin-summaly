@@ -5,7 +5,7 @@ import { clip } from '@/utils/clip.js';
 import { cleanupTitle } from '@/utils/cleanup-title.js';
 
 import { get, head, isExternalAgentSet, scpaping } from '@/utils/got.js';
-import { getCachedIcon } from '@/utils/icon-cache.js';
+import { getCachedIcon, isTransientIconError, type IconFetchResult } from '@/utils/icon-cache.js';
 import { PDF_ICON_DATA_URL } from '@/utils/pdf-icon.js';
 import { PLAYER_ALLOW_OEMBED } from '@/utils/player-allow.js';
 
@@ -465,21 +465,23 @@ export async function parseGeneral(
 		if (target == null) {
 			return null;
 		}
-		const fetchIcon = async (): Promise<{ href: string; contentType: string | undefined } | null> => {
+		const fetchIcon = async (): Promise<IconFetchResult> => {
 			try {
 				const res = await head(target, auxReqOpts);
 				const ct = res.headers['content-type'];
 				return {
-					href: target,
-					contentType: typeof ct === 'string' ? ct : undefined,
+					value: {
+						href: target,
+						contentType: typeof ct === 'string' ? ct : undefined,
+					},
 				};
-			} catch {
-				return null;
+			} catch (e) {
+				return { value: null, transient: isTransientIconError(e) };
 			}
 		};
 		// 外部 agent 設定時は SSRF 境界が変わるため favicon キャッシュを完全にバイパスする
 		if (isExternalAgentSet()) {
-			return await fetchIcon();
+			return (await fetchIcon()).value;
 		}
 		return await getCachedIcon(target, fetchIcon);
 	};
