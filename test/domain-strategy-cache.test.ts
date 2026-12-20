@@ -3,7 +3,7 @@
  */
 
 import { describe, expect, test, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -344,6 +344,14 @@ describe('DomainStrategyCache (永続化)', () => {
 		const e2 = JSON.parse(lines[1]) as DomainStrategyEntry;
 		expect(e2.pathKey).toBe('b.com');
 		expect(e2.strategy).toBe('curl_cffi');
+	});
+
+	test.skipIf(process.platform === 'win32')('runtimePath のファイルと作成したディレクトリは実行ユーザーだけが読める権限で作る', () => {
+		const runtimePath = join(tmpDir, 'sub', 'runtime.jsonl');
+		const cache = new DomainStrategyCache({ runtimePath });
+		cache.recordSuccess('a.com', 'proxy');
+		expect(statSync(runtimePath).mode & 0o777).toBe(0o600);
+		expect(statSync(join(tmpDir, 'sub')).mode & 0o777).toBe(0o700);
 	});
 
 	test('bootstrap JSONL を起動時にロード', () => {

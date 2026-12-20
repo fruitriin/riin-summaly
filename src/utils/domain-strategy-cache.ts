@@ -10,6 +10,12 @@
  */
 
 import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+
+/**
+ * 学習結果の JSONL は、ユーザーが投稿した URL のホストとパスの先頭を含むので、実行ユーザーだけが読めるようにする
+ * (SQLite キャッシュと同じ 0600)。mode が効くのはファイルを作るときだけで、既存のファイルは compaction で置き換わったときに 0600 になる。
+ */
+const RUNTIME_FILE_MODE = 0o600;
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -410,7 +416,7 @@ export class DomainStrategyCache {
 		try {
 			// 親ディレクトリが無いと appendFileSync が失敗するため、初回だけ作成を試みる
 			this.ensureDirOnce(this.runtimePath);
-			appendFileSync(this.runtimePath, line, 'utf8');
+			appendFileSync(this.runtimePath, line, { encoding: 'utf8', mode: RUNTIME_FILE_MODE });
 			this.appendsSinceCompaction++;
 		} catch (e) {
 			if (!this.appendErrorLogged) {
@@ -431,7 +437,7 @@ export class DomainStrategyCache {
 		if (this.dirEnsured) return;
 		const dir = dirname(path);
 		try {
-			mkdirSync(dir, { recursive: true });
+			mkdirSync(dir, { recursive: true, mode: 0o700 });
 		} catch {
 			// 既に存在 / 権限エラー等は appendFileSync 側で発覚させる
 		}
@@ -454,7 +460,7 @@ export class DomainStrategyCache {
 			.join('');
 		try {
 			this.ensureDirOnce(this.runtimePath);
-			writeFileSync(tmpPath, lines, 'utf8');
+			writeFileSync(tmpPath, lines, { encoding: 'utf8', mode: RUNTIME_FILE_MODE });
 			renameSync(tmpPath, this.runtimePath);
 		} catch (e) {
 			// `writeFileSync` は成功したが `renameSync` で失敗したケース (cross-device rename 等) を含め、
