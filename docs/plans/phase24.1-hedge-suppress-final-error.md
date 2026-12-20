@@ -35,3 +35,4 @@
 - 完了。e35cfe5（got.ts の抑制条件・形式検証の取り込み・回帰テスト）と f3a41fd（レビュー対応）。Antigravity とのペア開発で実装し、Claude が Stage 2 レビュー、phase21〜23 の実装セッションがデグレ確認（デグレなし）
 - レビュー対応（Medium）: proxy・curl_cffi・home_relay 経由で content-type が空のレスポンスが `unsupported_type`（確定的な失敗）に分類されていたため、修正後はブロック型ホストが抑制されなくなるところだった。`categorizeError` で got 経由と同じ `bot_blocked` に寄せた
 - 記録のみ（Low）: challenger だけ `tls_error` のホストは抑制されなくなる（fan-out が増える側に倒れるので許容）。「抑制中は TTL を延長しない」は既存テストで固定できていない（以前からの弱点）
+- 分類の修正による副次的な変化（phase21〜23 の実装セッションが確認、意図に合う）: 迂回経路の空 content-type が `bot_blocked` になったので、(1) champion がこの失敗で終わったときも hedge を発火する、(2) phase23.2 の取得エラー時の Browser Run の対象にもなる（2 回目から・10 分あける・1 日 180 秒の上限・ネガティブキャッシュは従来どおり効く）。本番検証ではこの 2 点のログの増え方も見る
