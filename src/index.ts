@@ -15,7 +15,8 @@ import {
 	markBrowserRenderHostNegative,
 	type BrowserRenderConfig,
 } from '@/utils/browser-render-fallback.js';
-import { DEFAULT_BOT_UA, DEFAULT_OPERATION_TIMEOUT, DEFAULT_RESPONSE_TIMEOUT, assertPublicIpResponse, getEffectiveAgent, setAgent } from '@/utils/got.js';
+import { DEFAULT_BOT_UA, DEFAULT_OPERATION_TIMEOUT, DEFAULT_RESPONSE_TIMEOUT, assertPublicIpResponse, getEffectiveAgent, isFinalError, setAgent } from '@/utils/got.js';
+import { HedgedRaceAllFailedError } from '@/utils/hedged-fetch.js';
 import { plugins as builtinPlugins } from '@/plugins/index.js';
 import { KNOWN_SHORT_HOSTS } from '@/utils/short-urls.js';
 import { sanitizeUrl } from '@/utils/sanitize-url.js';
@@ -551,11 +552,34 @@ function sanitizeSummaryUrls(summary: Awaited<ReturnType<typeof general>>): void
 	}
 }
 
+/**
+ * 取得がエラーで終わったとき、Browser Run で描画し直す価値があるか。
+ * 404・410・SSRF 拒否のような確定的な失敗は、描画しても結果が変わらないので除く。
+ * 全経路失敗 (`HedgedRaceAllFailedError`) は、どれか 1 つの経路でも確定的な失敗があれば除く。
+ */
+function shouldRenderAfterFetchError(err: unknown): boolean {
+	if (err instanceof HedgedRaceAllFailedError) {
+		return err.causes.length > 0 && !err.causes.some((c) => isFinalError(c.error));
+	}
+	return !isFinalError(err);
+}
+
+/**
+ * description・サムネイル・player のどれかがあるか。取得エラー後の描画では、
+ * bot block のページ (title だけの「Access Denied」など) を救援結果として返さないよう、これを要求する。
+ */
+function hasRichContent(result: SummalyResult): boolean {
+	if (result.description != null && result.description !== '') return true;
+	if (result.thumbnail != null && result.thumbnail !== result.icon) return true;
+	return result.player.url != null;
+}
+
 async function tryBrowserRenderFallback(
 	actualUrl: string,
 	parsedUrl: URL,
 	cfg: BrowserRenderConfig,
 	scrapingOptions: GeneralScrapingOptions,
+	afterFetchError = false,
 ): Promise<SummalyResult | null> {
 	const rendered = await fetchBrowserRenderHead(actualUrl, cfg);
 	if (rendered == null) return null;
@@ -590,7 +614,7 @@ async function tryBrowserRenderFallback(
 	const renderedResult = Object.assign(renderedSummary, {
 		url: actualUrl,
 	});
-	if (isThinSummary(renderedResult)) {
+	if (isThinSummary(renderedResult) || (afterFetchError && !hasRichContent(renderedResult))) {
 		markBrowserRenderHostNegative(parsedUrl.hostname);
 		return null;
 	}
@@ -661,6 +685,13 @@ export const summaly = async (url: string, options?: SummalyOptions): Promise<Su
 		// cache.recordFailure を呼び出してから再 throw する。HTTP 完全失敗 (cache hit fail + cascade fail) は
 		// ここに到達するため、N 連続失敗で entry が破棄される動線が成立する。
 		recordCacheFailure(cacheRecording);
+		// 全経路が失敗したときも、確定的な失敗でなければ Browser Run で描画し直す (fail mode J の SPA を救うため)
+		if (!match && opts.browserRender?.enabled === true && shouldRenderAfterFetchError(err)) {
+			const rescued = await tryBrowserRenderFallback(actualUrl, _url, opts.browserRender, scrapingOptions, true);
+			if (rescued != null) {
+				return rescued;
+			}
+		}
 		throw err;
 	}
 

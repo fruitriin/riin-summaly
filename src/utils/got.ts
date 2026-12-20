@@ -65,7 +65,7 @@ const HEDGED_FINAL_CATEGORIES: ReadonlySet<SummalyErrorCategory> = new Set<Summa
 /**
  * `categorizeError` ベースの final error 判定 (hedge fire skip 用)。
  */
-function isFinalError(err: unknown): boolean {
+export function isFinalError(err: unknown): boolean {
 	const message = err instanceof Error ? err.message : undefined;
 	const name = err instanceof Error ? err.name : undefined;
 	const statusCode = err instanceof StatusError ? err.statusCode : undefined;

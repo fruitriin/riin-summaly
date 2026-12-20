@@ -547,4 +547,68 @@ describe('fetchBrowserRenderHead & summaly integration', () => {
 		});
 		expect(workerHits).toBe(2);
 	});
+
+	test('summaly() 統合: 取得エラーでも確定的な失敗でなければ描画し直し、title だけの結果は救援にしない', async () => {
+		process.env.SUMMALY_ALLOW_PRIVATE_IP = 'true';
+
+		let workerHits = 0;
+		let workerHeadHtml = '<head><meta property="og:title" content="Rendered Product"><meta property="og:description" content="Rendered desc"></head>';
+		const workerUrl = await listenHttp((req, res) => {
+			workerHits++;
+			const parsed = new URL(req.url ?? '/', 'http://127.0.0.1');
+			res.writeHead(200, { 'content-type': 'application/json' });
+			res.end(JSON.stringify({
+				status: 200,
+				final_url: parsed.searchParams.get('url'),
+				head_html: workerHeadHtml,
+				browser_ms: 1000,
+			}));
+		});
+
+		const originUrl = await listenHttps((req, res) => {
+			if (req.url === '/blocked') {
+				res.writeHead(403, { 'content-type': 'text/html' }).end('forbidden');
+				return;
+			}
+			res.writeHead(404).end();
+		});
+
+		const cfg = makeConfig(workerUrl);
+
+		// 403 (bot block) は描画し直して救援する
+		const rescued = await summaly(`${originUrl}/blocked`, {
+			followRedirects: false,
+			browserRender: cfg,
+		});
+		expect(workerHits).toBe(1);
+		expect(rescued.title).toBe('Rendered Product');
+		expect(rescued.description).toBe('Rendered desc');
+
+		// 404 は確定的な失敗なので描画しない
+		await expect(summaly(`${originUrl}/gone`, {
+			followRedirects: false,
+			browserRender: cfg,
+		})).rejects.toThrow();
+		expect(workerHits).toBe(1);
+
+		// enabled = false なら取得エラーでも描画しない
+		await expect(summaly(`${originUrl}/blocked`, {
+			followRedirects: false,
+			browserRender: { ...cfg, enabled: false },
+		})).rejects.toThrow();
+		expect(workerHits).toBe(1);
+
+		// 描画結果が title だけ (bot block のページなど) なら救援せず、元のエラーを返して host をネガティブキャッシュする
+		workerHeadHtml = '<head><title>Access Denied</title></head>';
+		await expect(summaly(`${originUrl}/blocked`, {
+			followRedirects: false,
+			browserRender: cfg,
+		})).rejects.toThrow();
+		expect(workerHits).toBe(2);
+		await expect(summaly(`${originUrl}/blocked`, {
+			followRedirects: false,
+			browserRender: cfg,
+		})).rejects.toThrow();
+		expect(workerHits).toBe(2);
+	});
 });
