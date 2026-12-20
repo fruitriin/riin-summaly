@@ -15,7 +15,6 @@ import {
 	BROWSER_RENDER_FETCH_ERROR_WINDOW_MS,
 	DEFAULT_BROWSER_RENDER_FAILURE_NEGATIVE_TTL_MS,
 	DEFAULT_BROWSER_RENDER_MAX_RESPONSE_BYTES,
-	DEFAULT_BROWSER_RENDER_NEGATIVE_TTL_MS,
 	clearBrowserRenderHostStrikes,
 	fetchBrowserRenderHead,
 	getBrowserRenderDailyUsage,
@@ -133,13 +132,13 @@ describe('browser-render-fallback helpers', () => {
 		expect(validateBrowserRenderTargetUrl('https://[64:ff9b::c0a8:101]/')).toBeNull();
 	});
 
-	test('host 単位ネガティブキャッシュが 24 時間後に失効する', () => {
+	test('host 単位一時ネガティブキャッシュが既定 10 分後に失効する', () => {
 		const t0 = Date.parse('2026-05-01T00:00:00Z');
 		expect(isBrowserRenderHostNegative('spa.example.com', t0)).toBe(false);
 		markBrowserRenderHostNegative('SPA.EXAMPLE.COM', t0);
 		expect(isBrowserRenderHostNegative('spa.example.com', t0 + 1000)).toBe(true);
-		expect(isBrowserRenderHostNegative('spa.example.com', t0 + DEFAULT_BROWSER_RENDER_NEGATIVE_TTL_MS - 1)).toBe(true);
-		expect(isBrowserRenderHostNegative('spa.example.com', t0 + DEFAULT_BROWSER_RENDER_NEGATIVE_TTL_MS)).toBe(false);
+		expect(isBrowserRenderHostNegative('spa.example.com', t0 + DEFAULT_BROWSER_RENDER_FAILURE_NEGATIVE_TTL_MS - 1)).toBe(true);
+		expect(isBrowserRenderHostNegative('spa.example.com', t0 + DEFAULT_BROWSER_RENDER_FAILURE_NEGATIVE_TTL_MS)).toBe(false);
 	});
 
 	test('shouldRenderAfterFetchError: 許可リストと HedgedRaceAllFailedError の多数決・同数判定', () => {
