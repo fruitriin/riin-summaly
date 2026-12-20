@@ -127,11 +127,55 @@ function ensureDailyUsageCurrent(nowMs: number): DailyUsageState {
 	return dailyUsage;
 }
 
-function resolveFetchErrorLimitMs(cfg: BrowserRenderConfig): number {
-	const seconds = cfg.fetchErrorDailyBrowserSeconds !== undefined
-		? Math.max(0, cfg.fetchErrorDailyBrowserSeconds)
+export function resolveFetchErrorLimitMs(cfg: BrowserRenderConfig): number {
+	const raw = cfg.fetchErrorDailyBrowserSeconds;
+	const seconds = raw !== undefined && Number.isFinite(raw) && raw >= 0
+		? raw
 		: Math.min(DEFAULT_BROWSER_RENDER_FETCH_ERROR_DAILY_SECONDS, cfg.dailyBrowserSeconds);
 	return seconds * 1000;
+}
+
+function addDailyUsageMs(nowMs: number, trigger: BrowserRenderTrigger, ms: number): void {
+	if (!Number.isFinite(ms) || ms <= 0) return;
+	const rounded = Math.round(ms);
+	const usage = ensureDailyUsageCurrent(nowMs);
+	usage.usedMs += rounded;
+	if (trigger === 'fetch_error') {
+		usage.fetchErrorUsedMs += rounded;
+	}
+}
+
+function extractBrowserMsFromText(rawText: string): number {
+	try {
+		const parsed = JSON.parse(rawText) as { browser_ms?: unknown };
+		if (typeof parsed.browser_ms === 'number' && Number.isFinite(parsed.browser_ms) && parsed.browser_ms > 0) {
+			return Math.round(parsed.browser_ms);
+		}
+	} catch {
+		// JSON 以外の応答では経過時間を下限見積もりとして使う
+	}
+	return 0;
+}
+
+function resolveChargedBrowserMs(rawText: string | null, elapsedMs: number): number {
+	if (rawText !== null) {
+		const reported = extractBrowserMsFromText(rawText);
+		if (reported > 0) return reported;
+	}
+	return Math.max(0, Math.round(elapsedMs));
+}
+
+function recordWorkerFailureNegative(
+	hostname: string,
+	nowMs: number,
+	trigger: BrowserRenderTrigger,
+	isQuotaUnavailable = false,
+): void {
+	if (!isQuotaUnavailable && trigger === 'fetch_error') {
+		markBrowserRenderHostUnrescuable(hostname, nowMs);
+		return;
+	}
+	markBrowserRenderHostNegative(hostname, nowMs, DEFAULT_BROWSER_RENDER_FAILURE_NEGATIVE_TTL_MS);
 }
 
 export function isBrowserRenderFetchErrorEnabled(cfg: BrowserRenderConfig): boolean {
@@ -495,6 +539,7 @@ async function executeRenderRequest(
 		abortController.abort(new Error('browser render deadline exceeded'));
 	}, remainingForHttp);
 
+	const reqStartedAt = Date.now();
 	let response: Got.Response<Uint8Array<ArrayBuffer>>;
 	try {
 		const req = got(endpoint, {
@@ -522,7 +567,9 @@ async function executeRenderRequest(
 		response = await req;
 	} catch {
 		const failNow = nowFn();
-		markBrowserRenderHostNegative(parsedTarget.hostname, failNow, DEFAULT_BROWSER_RENDER_FAILURE_NEGATIVE_TTL_MS);
+		const elapsedMs = Math.max(0, Date.now() - reqStartedAt);
+		addDailyUsageMs(failNow, trigger, elapsedMs);
+		recordWorkerFailureNegative(parsedTarget.hostname, failNow, trigger);
 		logFailure({ reason: 'request_error' }, logHook);
 		return null;
 	} finally {
@@ -530,8 +577,10 @@ async function executeRenderRequest(
 	}
 
 	const afterNow = nowFn();
+	const elapsedMs = Math.max(0, Date.now() - reqStartedAt);
 	if (response.rawBody.byteLength > DEFAULT_BROWSER_RENDER_MAX_RESPONSE_BYTES) {
-		markBrowserRenderHostNegative(parsedTarget.hostname, afterNow, DEFAULT_BROWSER_RENDER_FAILURE_NEGATIVE_TTL_MS);
+		addDailyUsageMs(afterNow, trigger, elapsedMs);
+		recordWorkerFailureNegative(parsedTarget.hostname, afterNow, trigger);
 		logFailure({ reason: 'response_too_large', status: response.statusCode }, logHook);
 		return null;
 	}
@@ -570,7 +619,11 @@ async function executeRenderRequest(
 
 	if (response.statusCode !== 200) {
 		const errorKind = extractErrorField(rawText);
-		markBrowserRenderHostNegative(parsedTarget.hostname, afterNow, DEFAULT_BROWSER_RENDER_FAILURE_NEGATIVE_TTL_MS);
+		const isQuotaUnavailable = response.statusCode === 503 && errorKind === 'quota_unavailable';
+		if (!isQuotaUnavailable) {
+			addDailyUsageMs(afterNow, trigger, resolveChargedBrowserMs(rawText, elapsedMs));
+		}
+		recordWorkerFailureNegative(parsedTarget.hostname, afterNow, trigger, isQuotaUnavailable);
 		logFailure({ reason: 'http_error', status: response.statusCode, error: errorKind }, logHook);
 		return null;
 	}
@@ -584,13 +637,17 @@ async function executeRenderRequest(
 			browser_ms?: unknown;
 		};
 	} catch {
-		markBrowserRenderHostNegative(parsedTarget.hostname, afterNow, DEFAULT_BROWSER_RENDER_FAILURE_NEGATIVE_TTL_MS);
+		addDailyUsageMs(afterNow, trigger, elapsedMs);
+		recordWorkerFailureNegative(parsedTarget.hostname, afterNow, trigger);
 		logFailure({ reason: 'invalid_json', status: response.statusCode }, logHook);
 		return null;
 	}
 
+	const browserMs = resolveChargedBrowserMs(rawText, elapsedMs);
+	addDailyUsageMs(afterNow, trigger, browserMs);
+
 	if (typeof payload.head_html !== 'string') {
-		markBrowserRenderHostNegative(parsedTarget.hostname, afterNow, DEFAULT_BROWSER_RENDER_FAILURE_NEGATIVE_TTL_MS);
+		recordWorkerFailureNegative(parsedTarget.hostname, afterNow, trigger);
 		logFailure({ reason: 'missing_head_html', status: response.statusCode }, logHook);
 		return null;
 	}
@@ -600,19 +657,11 @@ async function executeRenderRequest(
 	if (typeof payload.final_url === 'string' && payload.final_url.trim() !== '') {
 		const validatedFinal = validateBrowserRenderTargetUrl(payload.final_url);
 		if (validatedFinal === null) {
-			markBrowserRenderHostNegative(parsedTarget.hostname, afterNow, DEFAULT_BROWSER_RENDER_FAILURE_NEGATIVE_TTL_MS);
+			recordWorkerFailureNegative(parsedTarget.hostname, afterNow, trigger);
 			logFailure({ reason: 'final_url_rejected', status: response.statusCode }, logHook);
 			return null;
 		}
 		finalUrl = validatedFinal.href;
-	}
-
-	const browserMs = typeof payload.browser_ms === 'number' && Number.isFinite(payload.browser_ms) && payload.browser_ms > 0
-		? Math.round(payload.browser_ms)
-		: 0;
-	usage.usedMs += browserMs;
-	if (trigger === 'fetch_error') {
-		usage.fetchErrorUsedMs += browserMs;
 	}
 
 	const status = typeof payload.status === 'number' && Number.isFinite(payload.status) ? payload.status : 200;

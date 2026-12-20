@@ -646,6 +646,7 @@ async function tryBrowserRenderFallback(
 		} as unknown as Parameters<typeof parseGeneral>[1];
 		renderedSummary = await parseGeneral(new URL(rendered.finalUrl), syntheticRes, scrapingOptions);
 	} catch {
+		markBrowserRenderHostUnrescuable(parsedUrl.hostname);
 		return null;
 	}
 

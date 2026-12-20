@@ -162,4 +162,5 @@ Paid プランでは描画のたびに課金されるため、救えないと確
 - **許可リスト:** 取得エラー後の描画は `bot_blocked`・`timeout`・`connection_dropped` のときだけ行う（`429` は `rate_limited` として分離して除外）。`HedgedRaceAllFailedError` は確定的な失敗が 1 つもないことに加え、causes の最頻値の種別（同数はすべて）が許可リストにあるときだけ許可する
 - **2 回目から描画:** 未救済ホストの取得エラー後の描画は、最初の失敗時刻（`first_error_at`、10 分未満の失敗で上書きしない）から 10 分以上たった 2 回目以降のみ行う。記録は 7 日で失効し、`rescued_at` がある救済済みホストは次から 1 回目でも描画する（後で救えなくなったら段階的な TTL が効く）。`thin` 起因には適用しない
 - **予算の分離:** `[scraping.browser_render].fetchErrorDailyBrowserSeconds`（既定 `180`、0 以上の整数、0 で無効、`dailyBrowserSeconds` を超える明示指定は起動時エラー）を追加。取得エラー起因のブラウザ時間を UTC 日ごとに別集計し、上限到達後は取得エラー後の描画だけ止める（`thin` は `dailyBrowserSeconds` まで使用可）
-- **永続化テーブル v2:** `browser_render_negative_v2` に `first_error_at`・`rescued_at` を追加し、起動時に `browser_render_negative_v1` があれば行を移行して v1 を削除する（`PRAGMA user_version` には触らない）。`prune` は `first_error_at`（7 日以内）・`rescued_at`（90 日以内）も考慮する
+- **永続化テーブル v2:** `browser_render_negative_v2` に `first_error_at`・`rescued_at` を追加し、起動時に `browser_render_negative_v1` があればトランザクションで移行して v1 を削除する（`PRAGMA user_version` には触らない）。`prune` は `first_error_at`（7 日以内）・`rescued_at`（90 日以内）も考慮する
+- **失敗時の予算加算と段階的 TTL:** 非 200・不正 JSON・`missing_head_html`・`final_url_rejected`・通信失敗でも `browser_ms`（読めないときは要求経過時間）を予算へ加算する（未描画の `429` と `503 quota_unavailable` は除外）。取得エラー起因の Worker 失敗（`503 quota_unavailable` 除く）および `parseGeneral` 例外にも段階的 TTL（`strikes`）を適用する

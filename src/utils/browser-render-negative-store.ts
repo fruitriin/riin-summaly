@@ -38,7 +38,7 @@ function migrateLegacyTable(db: DatabaseSync): void {
 	).get(LEGACY_TABLE);
 	if (found === undefined) return;
 
-	db.exec('BEGIN;');
+	db.exec('BEGIN IMMEDIATE;');
 	try {
 		db.exec(
 			`INSERT OR IGNORE INTO ${TABLE} (host, expires_at, strikes, updated_at, first_error_at, rescued_at) `

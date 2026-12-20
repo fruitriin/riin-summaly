@@ -7,7 +7,8 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, afterEach, beforeAll, describe, expect, test } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from 'vitest';
+import { parseGeneral } from '@/general.js';
 import { shouldRenderAfterFetchError, summaly } from '@/index.js';
 import {
 	BROWSER_RENDER_FETCH_ERROR_MIN_INTERVAL_MS,
@@ -25,12 +26,15 @@ import {
 	recordBrowserRenderFetchError,
 	resetBrowserRenderState,
 	resolveBrowserRenderSecret,
+	resolveFetchErrorLimitMs,
 	validateBrowserRenderTargetUrl,
 	type BrowserRenderConfig,
 	type BrowserRenderFailureLog,
 } from '@/utils/browser-render-fallback.js';
 import { HedgedRaceAllFailedError } from '@/utils/hedged-fetch.js';
 import { StatusError } from '@/utils/status-error.js';
+
+vi.mock('@/general.js', { spy: true });
 
 const SECRET = 'browser-render-test-secret';
 
@@ -213,6 +217,16 @@ describe('browser-render-fallback helpers', () => {
 		expect(recordBrowserRenderFetchError('saved.example.com', t0 + 2000)).toBe(false);
 		expect(recordBrowserRenderFetchError('saved.example.com', t0 + 1000 + DAY)).toBe(true);
 		expect(markBrowserRenderHostUnrescuable('saved.example.com', t0 + 1000 + DAY)).toBe(4 * DAY);
+	});
+
+	test('resolveFetchErrorLimitMs: NaN / 負数 / Infinity は既定値に倒し、0 は 0 のまま', () => {
+		const base = makeConfig('https://worker.example', { dailyBrowserSeconds: 480 });
+		expect(resolveFetchErrorLimitMs({ ...base, fetchErrorDailyBrowserSeconds: 0 })).toBe(0);
+		expect(resolveFetchErrorLimitMs({ ...base, fetchErrorDailyBrowserSeconds: Number.NaN })).toBe(180_000);
+		expect(resolveFetchErrorLimitMs({ ...base, fetchErrorDailyBrowserSeconds: -10 })).toBe(180_000);
+		expect(resolveFetchErrorLimitMs({ ...base, fetchErrorDailyBrowserSeconds: Number.POSITIVE_INFINITY })).toBe(180_000);
+		expect(resolveFetchErrorLimitMs({ ...base, fetchErrorDailyBrowserSeconds: Number.NEGATIVE_INFINITY })).toBe(180_000);
+		expect(resolveFetchErrorLimitMs({ ...base, dailyBrowserSeconds: 60, fetchErrorDailyBrowserSeconds: Number.NaN })).toBe(60_000);
 	});
 });
 
@@ -758,5 +772,115 @@ describe('fetchBrowserRenderHead & summaly integration', () => {
 			browserRender: cfg,
 		})).rejects.toThrow();
 		expect(workerHits).toBe(2);
+	});
+
+	test('失敗した描画のブラウザ時間を加算し (429 / 503 quota_unavailable 除外)、取得エラー失敗は段階的 TTL を適用する', async () => {
+		const DAY = 24 * 60 * 60 * 1000;
+		let mode: '502-ms' | '502-text' | '429' | '503-quota' | 'timeout' = '502-ms';
+		const workerUrl = await listenHttp((_req, res) => {
+			if (mode === '502-ms') {
+				res.writeHead(502, { 'content-type': 'application/json' });
+				res.end(JSON.stringify({ error: 'browser_render_failed', browser_ms: 4000 }));
+				return;
+			}
+			if (mode === '502-text') {
+				setTimeout(() => {
+					res.writeHead(502, { 'content-type': 'text/plain' });
+					res.end('bad gateway');
+				}, 50);
+				return;
+			}
+			if (mode === '429') {
+				res.writeHead(429, { 'content-type': 'application/json' });
+				res.end(JSON.stringify({ error: 'rate_limited', retry_after_sec: 1 }));
+				return;
+			}
+			if (mode === '503-quota') {
+				res.writeHead(503, { 'content-type': 'application/json' });
+				res.end(JSON.stringify({ error: 'quota_unavailable' }));
+				return;
+			}
+			setTimeout(() => {
+				res.writeHead(200, { 'content-type': 'application/json' });
+				res.end(JSON.stringify({ status: 200, head_html: '<head></head>', browser_ms: 1000 }));
+			}, 150);
+		});
+
+		const t0 = Date.parse('2026-05-12T10:00:00Z');
+		const cfg = makeConfig(workerUrl, { dailyBrowserSeconds: 20, fetchErrorDailyBrowserSeconds: 10, timeoutMs: 80 });
+
+		// 1) 502 with browser_ms: 4000 が予算に加算され、fetch_error 起因なので段階的 TTL (1 日) になる
+		expect(await fetchBrowserRenderHead('https://fail502a.example.com/', cfg, { now: () => t0, skipDnsCheck: true, trigger: 'fetch_error' })).toBeNull();
+		expect(getBrowserRenderDailyUsage(t0).usedMs).toBe(4000);
+		expect(getBrowserRenderDailyUsage(t0).fetchErrorUsedMs).toBe(4000);
+		// 10 分後 (11 分経過) でも描画されない
+		expect(isBrowserRenderHostNegative('fail502a.example.com', t0 + 11 * 60 * 1000)).toBe(true);
+		expect(isBrowserRenderHostNegative('fail502a.example.com', t0 + DAY - 1)).toBe(true);
+		expect(isBrowserRenderHostNegative('fail502a.example.com', t0 + DAY)).toBe(false);
+		// 1 日後の再失敗で 4 日に伸びる (UTC 日付が t0 + DAY に切り替わる)
+		expect(await fetchBrowserRenderHead('https://fail502a.example.com/', cfg, { now: () => t0 + DAY, skipDnsCheck: true, trigger: 'fetch_error' })).toBeNull();
+		expect(isBrowserRenderHostNegative('fail502a.example.com', t0 + DAY + 3 * DAY)).toBe(true);
+		expect(getBrowserRenderDailyUsage(t0 + DAY).fetchErrorUsedMs).toBe(4000);
+
+		// 2) 503 quota_unavailable は加算せず、10 分のみで strikes を付けない
+		mode = '503-quota';
+		expect(await fetchBrowserRenderHead('https://quota.example.com/', cfg, { now: () => t0 + DAY, skipDnsCheck: true, trigger: 'fetch_error' })).toBeNull();
+		expect(getBrowserRenderDailyUsage(t0 + DAY).fetchErrorUsedMs).toBe(4000);
+		expect(isBrowserRenderHostNegative('quota.example.com', t0 + DAY + 1000)).toBe(true);
+		expect(isBrowserRenderHostNegative('quota.example.com', t0 + DAY + DEFAULT_BROWSER_RENDER_FAILURE_NEGATIVE_TTL_MS)).toBe(false);
+
+		// 3) 429 rate_limited も加算しない
+		mode = '429';
+		expect(await fetchBrowserRenderHead('https://rl.example.com/', cfg, { now: () => t0 + DAY, skipDnsCheck: true, trigger: 'fetch_error' })).toBeNull();
+		expect(getBrowserRenderDailyUsage(t0 + DAY).fetchErrorUsedMs).toBe(4000);
+
+		// 4) 非 JSON 502 は経過時間を加算する
+		mode = '502-text';
+		expect(await fetchBrowserRenderHead('https://plain502.example.com/', cfg, { now: () => t0 + DAY + 2000, skipDnsCheck: true, trigger: 'fetch_error' })).toBeNull();
+		const afterPlain = getBrowserRenderDailyUsage(t0 + DAY + 2000).fetchErrorUsedMs;
+		expect(afterPlain).toBeGreaterThan(4000);
+
+		// 5) タイムアウト (request_error) も経過時間を加算する
+		mode = 'timeout';
+		expect(await fetchBrowserRenderHead('https://slow.example.com/', cfg, { now: () => t0 + DAY + 5000, skipDnsCheck: true, trigger: 'fetch_error' })).toBeNull();
+		expect(getBrowserRenderDailyUsage(t0 + DAY + 5000).fetchErrorUsedMs).toBeGreaterThan(afterPlain);
+	});
+
+	test('tryBrowserRenderFallback: parseGeneral が例外を投げたときも段階的 TTL でネガティブキャッシュする', async () => {
+		process.env.SUMMALY_ALLOW_PRIVATE_IP = 'true';
+
+		let workerHits = 0;
+		const workerUrl = await listenHttp((req, res) => {
+			workerHits++;
+			const parsed = new URL(req.url ?? '/', 'http://127.0.0.1');
+			res.writeHead(200, { 'content-type': 'application/json' });
+			res.end(JSON.stringify({
+				status: 200,
+				final_url: parsed.searchParams.get('url'),
+				head_html: '<head><meta property="og:title" content="Rendered"></head>',
+				browser_ms: 1000,
+			}));
+		});
+
+		const originUrl = await listenHttps((_req, res) => {
+			res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+			res.end('<html><head><title>127.0.0.1</title></head></html>');
+		});
+
+		const cfg = makeConfig(workerUrl);
+		const actualGeneral = await vi.importActual<typeof import('@/general.js')>('@/general.js');
+		// general() 内の呼び出しはモックを経由しないため、1 回目が tryBrowserRenderFallback の呼び出しになる
+		vi.mocked(parseGeneral).mockRejectedValueOnce(new Error('parse boom'));
+
+		try {
+			await summaly(`${originUrl}/thin`, { followRedirects: false, browserRender: cfg });
+			expect(workerHits).toBe(1);
+			expect(isBrowserRenderHostNegative('127.0.0.1', Date.now() + 11 * 60 * 1000)).toBe(true);
+
+			await summaly(`${originUrl}/thin`, { followRedirects: false, browserRender: cfg });
+			expect(workerHits).toBe(1);
+		} finally {
+			vi.mocked(parseGeneral).mockImplementation(actualGeneral.parseGeneral);
+		}
 	});
 });
