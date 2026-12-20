@@ -5,7 +5,7 @@
 
 phase 番号は **着手順**（数値が小さいほど先）。同じ大番号内（例: 2.1 と 2.2）は並列着手可能。
 
-## 現在のフェーズ: phase24.1〜24.4 完了（形式検証で見つかったバグの修正）
+## 現在のフェーズ: phase24.5 着手（Browser Run Worker に対象 URL を POST のボディで渡す）
 
 > **次サイクル候補消化状況** (`docs/knowhow/addf-dev-operation-patterns.md` 「auto-run 可能タスクが尽きたときの運用」参照):
 > 1. **Plan の半自動 Step を切り分けて API 部分だけ実装** — 候補なし (phase14 Step 5 API は実装済)
@@ -68,6 +68,7 @@ phase 番号は **着手順**（数値が小さいほど先）。同じ大番号
 | — | 24.2 | [docs/plans/phase24.2-domain-strategy-compaction-tombstone.md](docs/plans/phase24.2-domain-strategy-compaction-tombstone.md) — 経路学習キャッシュの compaction で破棄済みマークを消さない（再起動で bootstrap が復活する。形式検証で発見） | S〜M | 完了 (2026-12-20、Antigravity とペア。上限は 30 日・1000 件。1045 件 pass) |
 | — | 24.3 | [docs/plans/phase24.3-browser-render-negative-separate-ttl.md](docs/plans/phase24.3-browser-render-negative-separate-ttl.md) — Browser Run のネガティブキャッシュで一時的な期限と段階的 TTL の期限を分ける（「救えなかった」記録が捨てられる。形式検証で発見） | M | 完了 (2026-12-20、Antigravity とペア。SQLite のテーブルは変更なし。1052 件 pass) |
 | — | 24.4 | [docs/plans/phase24.4-browser-worker-ip-guard-parity.md](docs/plans/phase24.4-browser-worker-ip-guard-parity.md) — Browser Run Worker の予約 IP 判定を summaly 側とそろえる（形式検証で発見。Worker の再デプロイは運用者の作業） | S | 完了 (2026-12-20、Antigravity とペア。SpecialRanges から突き合わせテストを自動生成。1057 件 pass。Worker の再デプロイは運用者の作業) |
+| — | 24.5 | [docs/plans/phase24.5-browser-worker-url-in-body.md](docs/plans/phase24.5-browser-worker-url-in-body.md) — Browser Run Worker に対象 URL を POST のボディで渡す（本番検証で Workers Logs に対象 URL が残ることが分かった。Worker と summaly を続けてデプロイ） | S | 着手 (2026-12-20、Antigravity とペア) |
 
 ### 将来検討メモ (Plan は未起票)
 
