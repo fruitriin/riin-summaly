@@ -70,8 +70,22 @@ dailyBrowserSeconds = 480
 
 ### Step 1: GO/NO-GO 実機検証 (S)
 - [x] 机上調査（2026-12-20）: Browser Run の Free / Paid の上限と料金、KV と Durable Objects の Free 枠を公式ドキュメントで確認し、上の設計詳細に反映した。机上の判定は **条件付き GO**（日次上限をブラウザ時間で数え、Free のレート上限に合わせて直列化すること）
-- [ ] 実機計測: Worker を deploy せずに、REST の `POST /accounts/{id}/browser-run/content`（または `cf browser-run quick-action content`）を代表 SPA 2〜3 件に向けて実行し、`X-Browser-Ms-Used` と所要時間を記録する。`rejectResourceTypes`・`waitForSelector` の効果と、OGP のないサイトで `waitForSelector` が時間切れになったときにエラーになるか HTML を返すかも確かめる
+- [x] 実機計測: Worker を deploy せずに、REST の `POST /accounts/{id}/browser-run/content`（または `cf browser-run quick-action content`）を代表 SPA 2〜3 件に向けて実行し、`X-Browser-Ms-Used` と所要時間を記録する。`rejectResourceTypes`・`waitForSelector` の効果と、OGP のないサイトで `waitForSelector` が時間切れになったときにエラーになるか HTML を返すかも確かめる
   - 準備: アカウント ID と、アカウント単位で **`Browser Run - Edit`** の権限を付けた API トークン（運用者が作成する）。計測した分は当日の 10 分枠から引かれる
+- **実機計測の結果（2026-12-20、REST `POST /accounts/{id}/browser-run/content`、`rejectResourceTypes: ["image","font","media"]`・`waitUntil: "domcontentloaded"`）。判定は GO（ただし下の 3 点で設計を直す）**
+
+  | 対象 | 待ち合わせ | 結果 | ブラウザ時間 | 所要時間 | `<head>` の大きさ |
+  |:--|:--|:--|--:|--:|--:|
+  | example.com（OGP なし） | なし | 200 | 0.14 秒 | 2.2 秒 | 0.4 KiB |
+  | example.com（OGP なし） | `og:title`（timeout 5000） | **422（code 6002、HTML なし）** | **10.7 秒** | 10.8 秒 | — |
+  | ニトリ商品ページ | `og:title` | 200。og:title・og:description は取れたが、og:image が文字列 `undefined` | 3.2 秒 | 3.9 秒 | 390 KiB |
+  | ニトリ商品ページ | なし | 200。og:title・og:description・og:image がすべて取れた | 2.4 秒 | 2.9 秒 | 207 KiB |
+  | GitHub リポジトリ | `og:title` | 200（サーバ側 OGP あり） | 2.2 秒 | 2.7 秒 | 29 KiB |
+
+  - **`waitForSelector` は使わない:** OGP のないページでは、timeout に 5000 を指定しても約 10.7 秒かかったうえで 422 になり、HTML が返らない（title すら取れない）。ニトリは `domcontentloaded` だけで OGP がそろい、待ち合わせを入れると og:image がまだ `undefined` の途中の状態を拾った。待ち合わせなしを既定にし、必要なら短い `waitForTimeout` を試す
+  - **`<head>` を 256 KiB で切り詰めない:** ニトリの `<head>` は 207〜390 KiB で、`og:title` は先頭から約 125 KiB の位置にある（前にインラインスクリプトが並ぶ）。Worker 側では `<head>` を切り詰めるのではなく、`<title>`・`<meta>`・`<link rel="icon">`・JSON-LD だけを抜き出して返す
+  - **fail mode J のニトリも救える:** データセンター IP を広く拒否するニトリでも、Browser Run からは 200 で描画できた（2026-12-20 時点）。phase15.4 / phase23.1 で救えなかった経路の代わりになりうる
+  - **費用の目安:** OGP のある SPA は 1 回 2〜3 秒。既定の 480 秒/日でおよそ 150〜200 回に当たる
 
 ### Step 2: Worker 実装 (`tools/cf-browser-worker/`) (M)
 - [ ] HMAC 認証＋**Durable Object によるブラウザ時間の日次上限強制**＋`quickAction("content")`（リソース遮断・`og:title` 待機）＋`<head>` 切り出しと `head_html` 返却の Worker を実装
