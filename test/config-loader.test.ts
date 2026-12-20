@@ -845,6 +845,7 @@ describe('parseTomlConfigString — [scraping.browser_render]', () => {
 			secret: 'toml-secret',
 			timeoutMs: 15000,
 			dailyBrowserSeconds: 480,
+			fetchErrorDailyBrowserSeconds: 180,
 		});
 
 		process.env.SUMMALY_BROWSER_RENDER_SECRET = 'env-secret';
@@ -854,10 +855,20 @@ describe('parseTomlConfigString — [scraping.browser_render]', () => {
 			url = "https://summaly-browser.example.workers.dev"
 			timeoutMs = 20000
 			dailyBrowserSeconds = 300
+			fetchErrorDailyBrowserSeconds = 0
 		`);
 		expect(envCfg.summaly.browserRender?.secret).toBe('env-secret');
 		expect(envCfg.summaly.browserRender?.timeoutMs).toBe(20000);
 		expect(envCfg.summaly.browserRender?.dailyBrowserSeconds).toBe(300);
+		expect(envCfg.summaly.browserRender?.fetchErrorDailyBrowserSeconds).toBe(0);
+
+		const smallCapCfg = parseTomlConfigString(`
+			[scraping.browser_render]
+			enabled = true
+			url = "https://summaly-browser.example.workers.dev"
+			dailyBrowserSeconds = 60
+		`);
+		expect(smallCapCfg.summaly.browserRender?.fetchErrorDailyBrowserSeconds).toBe(60);
 	});
 
 	test('url 欠如・非 https・userinfo・private IP・secret 欠如・未知キー・不正数値を拒否する', () => {
@@ -929,5 +940,27 @@ describe('parseTomlConfigString — [scraping.browser_render]', () => {
 			secret = "s"
 			dailyBrowserSeconds = -1
 		`)).toThrow(/positive integer/);
+		expect(() => parseTomlConfigString(`
+			[scraping.browser_render]
+			enabled = true
+			url = "https://summaly-browser.example.workers.dev"
+			secret = "s"
+			fetchErrorDailyBrowserSeconds = -1
+		`)).toThrow(/non-negative integer/);
+		expect(() => parseTomlConfigString(`
+			[scraping.browser_render]
+			enabled = true
+			url = "https://summaly-browser.example.workers.dev"
+			secret = "s"
+			fetchErrorDailyBrowserSeconds = 12.5
+		`)).toThrow(/non-negative integer/);
+		expect(() => parseTomlConfigString(`
+			[scraping.browser_render]
+			enabled = true
+			url = "https://summaly-browser.example.workers.dev"
+			secret = "s"
+			dailyBrowserSeconds = 120
+			fetchErrorDailyBrowserSeconds = 180
+		`)).toThrow(/must not exceed/);
 	});
 });

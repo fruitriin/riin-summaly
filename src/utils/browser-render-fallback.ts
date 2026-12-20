@@ -13,7 +13,10 @@ export interface BrowserRenderConfig {
 	secret: string;
 	timeoutMs: number;
 	dailyBrowserSeconds: number;
+	fetchErrorDailyBrowserSeconds?: number;
 }
+
+export type BrowserRenderTrigger = 'thin' | 'fetch_error';
 
 export interface BrowserRenderResult {
 	status: number;
@@ -35,10 +38,14 @@ export interface BrowserRenderFetchOptions {
 	dnsTimeoutMs?: number;
 	dnsLookup?: (hostname: string) => Promise<Array<{ address: string }>>;
 	onFailureLog?: (info: BrowserRenderFailureLog) => void;
+	trigger?: BrowserRenderTrigger;
 }
 
 export const DEFAULT_BROWSER_RENDER_TIMEOUT_MS = 15_000;
 export const DEFAULT_BROWSER_RENDER_DAILY_SECONDS = 480;
+export const DEFAULT_BROWSER_RENDER_FETCH_ERROR_DAILY_SECONDS = 180;
+export const BROWSER_RENDER_FETCH_ERROR_MIN_INTERVAL_MS = 10 * 60 * 1000;
+export const BROWSER_RENDER_FETCH_ERROR_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 export const DEFAULT_BROWSER_RENDER_NEGATIVE_TTL_MS = 24 * 60 * 60 * 1000;
 /** 救えなかった回数ごとに TTL を 4 倍にする (1 日 → 4 日 → 16 日 → 上限 30 日)。 */
 export const BROWSER_RENDER_UNRESCUABLE_TTL_FACTOR = 4;
@@ -71,12 +78,14 @@ const BLOCKED_HOSTNAME_SUFFIXES = [
 interface DailyUsageState {
 	utcDate: string;
 	usedMs: number;
+	fetchErrorUsedMs: number;
 	dailyExhausted: boolean;
 }
 
 let dailyUsage: DailyUsageState = {
 	utcDate: '',
 	usedMs: 0,
+	fetchErrorUsedMs: 0,
 	dailyExhausted: false,
 };
 
@@ -111,10 +120,22 @@ function ensureDailyUsageCurrent(nowMs: number): DailyUsageState {
 		dailyUsage = {
 			utcDate: today,
 			usedMs: 0,
+			fetchErrorUsedMs: 0,
 			dailyExhausted: false,
 		};
 	}
 	return dailyUsage;
+}
+
+function resolveFetchErrorLimitMs(cfg: BrowserRenderConfig): number {
+	const seconds = cfg.fetchErrorDailyBrowserSeconds !== undefined
+		? Math.max(0, cfg.fetchErrorDailyBrowserSeconds)
+		: Math.min(DEFAULT_BROWSER_RENDER_FETCH_ERROR_DAILY_SECONDS, cfg.dailyBrowserSeconds);
+	return seconds * 1000;
+}
+
+export function isBrowserRenderFetchErrorEnabled(cfg: BrowserRenderConfig): boolean {
+	return resolveFetchErrorLimitMs(cfg) > 0;
 }
 
 function isPrivateIpAllowed(): boolean {
@@ -272,6 +293,8 @@ export function markBrowserRenderHostNegative(
 	rememberNegativeRecord(key, {
 		expiresAt: Math.max(existing?.expiresAt ?? 0, nowMs + ttlMs),
 		strikes: existing?.strikes ?? 0,
+		firstErrorAt: existing?.firstErrorAt ?? null,
+		rescuedAt: existing?.rescuedAt ?? null,
 	});
 }
 
@@ -293,7 +316,12 @@ export function markBrowserRenderHostUnrescuable(hostname: string, nowMs = Date.
 		DEFAULT_BROWSER_RENDER_NEGATIVE_TTL_MS * BROWSER_RENDER_UNRESCUABLE_TTL_FACTOR ** (strikes - 1),
 		MAX_BROWSER_RENDER_UNRESCUABLE_TTL_MS,
 	);
-	const record = { expiresAt: Math.max(existing?.expiresAt ?? 0, nowMs + ttlMs), strikes };
+	const record: BrowserRenderNegativeRecord = {
+		expiresAt: Math.max(existing?.expiresAt ?? 0, nowMs + ttlMs),
+		strikes,
+		firstErrorAt: null,
+		rescuedAt: existing?.rescuedAt ?? null,
+	};
 	rememberNegativeRecord(key, record);
 	negativeStore?.put(key, record, nowMs);
 	debugLog('unrescuable host strikes=%d ttl_ms=%d', strikes, ttlMs);
@@ -301,22 +329,52 @@ export function markBrowserRenderHostUnrescuable(hostname: string, nowMs = Date.
 }
 
 /**
- * 描画で救えたホストの「救えなかった回数」を 0 に戻す。期限は残す: 同じホストのほかの URL が並行して
- * 救えなかった場合に、その期限まで消して描画を再開しないため。
+ * 描画で救えたホストの「救えなかった回数」を 0 に戻し、救済済み時刻を記録する。
+ * 期限は残す: 同じホストのほかの URL が並行して救えなかった場合に、その期限まで消して描画を再開しないため。
  */
 export function clearBrowserRenderHostStrikes(hostname: string, nowMs = Date.now()): void {
 	const key = normalizeHost(hostname);
 	if (key === '') return;
 	const existing = lookupNegativeRecord(key);
-	if (existing === undefined || existing.strikes === 0) return;
-	if (nowMs < existing.expiresAt) {
-		const record = { expiresAt: existing.expiresAt, strikes: 0 };
+	const expiresAt = existing !== undefined && nowMs < existing.expiresAt ? existing.expiresAt : 0;
+	const record: BrowserRenderNegativeRecord = {
+		expiresAt,
+		strikes: 0,
+		firstErrorAt: null,
+		rescuedAt: nowMs,
+	};
+	rememberNegativeRecord(key, record);
+	negativeStore?.put(key, record, nowMs);
+}
+
+/**
+ * 取得エラーが起きたホストを記録し、今回の失敗で Browser Run を試行してよいか返す。
+ * 単発ホストで枠を消費しないよう、未救済ホストは初回失敗から一定間隔以上空いた 2 回目以降のみ許可する。
+ */
+export function recordBrowserRenderFetchError(hostname: string, nowMs = Date.now()): boolean {
+	const key = normalizeHost(hostname);
+	if (key === '') return false;
+	const existing = lookupNegativeRecord(key);
+	if (existing !== undefined && nowMs < existing.expiresAt) return false;
+	if (existing?.rescuedAt != null) return true;
+
+	const firstErrorAt = existing?.firstErrorAt ?? null;
+	if (firstErrorAt === null || nowMs - firstErrorAt >= BROWSER_RENDER_FETCH_ERROR_WINDOW_MS) {
+		const record: BrowserRenderNegativeRecord = {
+			expiresAt: existing?.expiresAt ?? 0,
+			strikes: existing?.strikes ?? 0,
+			firstErrorAt: nowMs,
+			rescuedAt: null,
+		};
 		rememberNegativeRecord(key, record);
 		negativeStore?.put(key, record, nowMs);
-	} else {
-		negativeHostCache.delete(key);
-		negativeStore?.delete(key);
+		return false;
 	}
+	// 10 分未満の連続失敗で firstErrorAt を上書きすると、毎分失敗するホストが永遠に 2 回目へ到達しない
+	if (nowMs - firstErrorAt < BROWSER_RENDER_FETCH_ERROR_MIN_INTERVAL_MS) {
+		return false;
+	}
+	return true;
 }
 
 export function getBrowserRenderDailyUsage(nowMs = Date.now()): DailyUsageState {
@@ -324,7 +382,7 @@ export function getBrowserRenderDailyUsage(nowMs = Date.now()): DailyUsageState 
 }
 
 export function resetBrowserRenderState(): void {
-	dailyUsage = { utcDate: '', usedMs: 0, dailyExhausted: false };
+	dailyUsage = { utcDate: '', usedMs: 0, fetchErrorUsedMs: 0, dailyExhausted: false };
 	rateLimitedUntil = 0;
 	queuedCount = 0;
 	serialQueue = Promise.resolve();
@@ -332,12 +390,21 @@ export function resetBrowserRenderState(): void {
 	negativeHostCache.clear();
 }
 
-function canAttemptRender(hostname: string, cfg: BrowserRenderConfig, nowMs: number): boolean {
+function canAttemptRender(
+	hostname: string,
+	cfg: BrowserRenderConfig,
+	nowMs: number,
+	trigger: BrowserRenderTrigger,
+): boolean {
 	if (isBrowserRenderHostNegative(hostname, nowMs)) return false;
 	if (nowMs < rateLimitedUntil) return false;
 	const usage = ensureDailyUsageCurrent(nowMs);
 	const limitMs = cfg.dailyBrowserSeconds * 1000;
 	if (usage.dailyExhausted || usage.usedMs >= limitMs) return false;
+	if (trigger === 'fetch_error') {
+		const errorLimitMs = resolveFetchErrorLimitMs(cfg);
+		if (errorLimitMs === 0 || usage.fetchErrorUsedMs >= errorLimitMs) return false;
+	}
 	return true;
 }
 
@@ -392,9 +459,10 @@ async function executeRenderRequest(
 	const skipDnsCheck = options?.skipDnsCheck ?? false;
 	const dnsTimeoutMs = options?.dnsTimeoutMs ?? DEFAULT_BROWSER_RENDER_DNS_TIMEOUT_MS;
 	const logHook = options?.onFailureLog;
+	const trigger: BrowserRenderTrigger = options?.trigger ?? 'thin';
 
 	const beforeDnsNow = nowFn();
-	if (!canAttemptRender(parsedTarget.hostname, cfg, beforeDnsNow)) return null;
+	if (!canAttemptRender(parsedTarget.hostname, cfg, beforeDnsNow, trigger)) return null;
 
 	const remainingBeforeDns = jobDeadline - beforeDnsNow;
 	if (remainingBeforeDns <= 0) {
@@ -543,6 +611,9 @@ async function executeRenderRequest(
 		? Math.round(payload.browser_ms)
 		: 0;
 	usage.usedMs += browserMs;
+	if (trigger === 'fetch_error') {
+		usage.fetchErrorUsedMs += browserMs;
+	}
 
 	const status = typeof payload.status === 'number' && Number.isFinite(payload.status) ? payload.status : 200;
 
@@ -569,8 +640,9 @@ export async function fetchBrowserRenderHead(
 	if (parsedTarget === null) return null;
 
 	const nowFn = options?.now ?? Date.now;
+	const trigger: BrowserRenderTrigger = options?.trigger ?? 'thin';
 	const enqueuedAt = nowFn();
-	if (!canAttemptRender(parsedTarget.hostname, cfg, enqueuedAt)) return null;
+	if (!canAttemptRender(parsedTarget.hostname, cfg, enqueuedAt, trigger)) return null;
 
 	const key = parsedTarget.href;
 	const existing = inFlightByUrl.get(key);

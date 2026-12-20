@@ -8,22 +8,29 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'vitest';
-import { summaly } from '@/index.js';
+import { shouldRenderAfterFetchError, summaly } from '@/index.js';
 import {
+	BROWSER_RENDER_FETCH_ERROR_MIN_INTERVAL_MS,
+	BROWSER_RENDER_FETCH_ERROR_WINDOW_MS,
 	DEFAULT_BROWSER_RENDER_FAILURE_NEGATIVE_TTL_MS,
 	DEFAULT_BROWSER_RENDER_MAX_RESPONSE_BYTES,
 	DEFAULT_BROWSER_RENDER_NEGATIVE_TTL_MS,
+	clearBrowserRenderHostStrikes,
 	fetchBrowserRenderHead,
 	getBrowserRenderDailyUsage,
 	isBrowserRenderHostNegative,
 	isPublicIpAddress,
 	markBrowserRenderHostNegative,
+	markBrowserRenderHostUnrescuable,
+	recordBrowserRenderFetchError,
 	resetBrowserRenderState,
 	resolveBrowserRenderSecret,
 	validateBrowserRenderTargetUrl,
 	type BrowserRenderConfig,
 	type BrowserRenderFailureLog,
 } from '@/utils/browser-render-fallback.js';
+import { HedgedRaceAllFailedError } from '@/utils/hedged-fetch.js';
+import { StatusError } from '@/utils/status-error.js';
 
 const SECRET = 'browser-render-test-secret';
 
@@ -129,6 +136,83 @@ describe('browser-render-fallback helpers', () => {
 		expect(isBrowserRenderHostNegative('spa.example.com', t0 + 1000)).toBe(true);
 		expect(isBrowserRenderHostNegative('spa.example.com', t0 + DEFAULT_BROWSER_RENDER_NEGATIVE_TTL_MS - 1)).toBe(true);
 		expect(isBrowserRenderHostNegative('spa.example.com', t0 + DEFAULT_BROWSER_RENDER_NEGATIVE_TTL_MS)).toBe(false);
+	});
+
+	test('shouldRenderAfterFetchError: 許可リストと HedgedRaceAllFailedError の多数決・同数判定', () => {
+		// 単体エラー
+		expect(shouldRenderAfterFetchError(new StatusError('403 Forbidden', 403, 'Forbidden'))).toBe(true);
+		expect(shouldRenderAfterFetchError(new Error('Request timed out after 5000ms'))).toBe(true);
+		expect(shouldRenderAfterFetchError(new Error('socket hang up'))).toBe(true);
+
+		expect(shouldRenderAfterFetchError(new StatusError('429 Too Many Requests', 429, 'Too Many Requests'))).toBe(false);
+		expect(shouldRenderAfterFetchError(new Error('getaddrinfo ENOTFOUND example.com'))).toBe(false);
+		expect(shouldRenderAfterFetchError(new StatusError('503 Service Unavailable', 503, 'Service Unavailable'))).toBe(false);
+		expect(shouldRenderAfterFetchError(new StatusError('404 Not Found', 404, 'Not Found'))).toBe(false);
+		expect(shouldRenderAfterFetchError(new StatusError('410 Gone', 410, 'Gone'))).toBe(false);
+		expect(shouldRenderAfterFetchError(new Error('Private IP rejected 127.0.0.1'))).toBe(false);
+		expect(shouldRenderAfterFetchError(new Error('something unexpected'))).toBe(false);
+
+		const race = (...errors: Error[]) => new HedgedRaceAllFailedError(
+			errors.map((error, i) => ({ strategy: (['default', 'fallback_ua', 'proxy', 'curl_cffi'] as const)[i], error })),
+		);
+
+		// 確定的な失敗が 1 つでもあれば不可
+		expect(shouldRenderAfterFetchError(race(
+			new StatusError('403 Forbidden', 403, 'Forbidden'),
+			new StatusError('404 Not Found', 404, 'Not Found'),
+		))).toBe(false);
+		// 多数決で許可
+		expect(shouldRenderAfterFetchError(race(
+			new StatusError('403 Forbidden', 403, 'Forbidden'),
+			new StatusError('403 Forbidden', 403, 'Forbidden'),
+			new StatusError('429 Too Many Requests', 429, 'Too Many Requests'),
+		))).toBe(true);
+		// 多数決で除外
+		expect(shouldRenderAfterFetchError(race(
+			new Error('getaddrinfo ENOTFOUND example.com'),
+			new Error('getaddrinfo EAI_AGAIN example.com'),
+			new Error('Request timed out'),
+		))).toBe(false);
+		// 同数で両方許可
+		expect(shouldRenderAfterFetchError(race(
+			new StatusError('403 Forbidden', 403, 'Forbidden'),
+			new Error('Request timed out'),
+		))).toBe(true);
+		// 同数で片方が非許可
+		expect(shouldRenderAfterFetchError(race(
+			new StatusError('403 Forbidden', 403, 'Forbidden'),
+			new StatusError('429 Too Many Requests', 429, 'Too Many Requests'),
+		))).toBe(false);
+		expect(shouldRenderAfterFetchError(race(
+			new Error('Request timed out'),
+			new Error('getaddrinfo ENOTFOUND example.com'),
+		))).toBe(false);
+	});
+
+	test('recordBrowserRenderFetchError: 10 分間隔の 2 回目判定・上書き防止・7 日失効・救済済みバイパス', () => {
+		const DAY = 24 * 60 * 60 * 1000;
+		const t0 = Date.parse('2026-05-01T00:00:00Z');
+
+		// 1 回目は false。10 分未満の連続失敗で firstErrorAt は上書きされない
+		expect(recordBrowserRenderFetchError('new.example.com', t0)).toBe(false);
+		expect(recordBrowserRenderFetchError('new.example.com', t0 + 5 * 60 * 1000)).toBe(false);
+		expect(recordBrowserRenderFetchError('new.example.com', t0 + BROWSER_RENDER_FETCH_ERROR_MIN_INTERVAL_MS - 1)).toBe(false);
+		// 最初の失敗から 10 分経過していれば true (5 分時点から 5 分しか経っていなくても許可)
+		expect(recordBrowserRenderFetchError('new.example.com', t0 + BROWSER_RENDER_FETCH_ERROR_MIN_INTERVAL_MS)).toBe(true);
+
+		// 7 日で失効して新しい 1 回目として数え直す
+		const tExpired = t0 + BROWSER_RENDER_FETCH_ERROR_WINDOW_MS;
+		expect(recordBrowserRenderFetchError('new.example.com', tExpired)).toBe(false);
+		expect(recordBrowserRenderFetchError('new.example.com', tExpired + BROWSER_RENDER_FETCH_ERROR_MIN_INTERVAL_MS - 1)).toBe(false);
+		expect(recordBrowserRenderFetchError('new.example.com', tExpired + BROWSER_RENDER_FETCH_ERROR_MIN_INTERVAL_MS)).toBe(true);
+
+		// 救済済みホストは 1 回目から true。後から救えなくなったら段階的 TTL (1d → 4d) が効く
+		clearBrowserRenderHostStrikes('saved.example.com', t0);
+		expect(recordBrowserRenderFetchError('saved.example.com', t0 + 1000)).toBe(true);
+		expect(markBrowserRenderHostUnrescuable('saved.example.com', t0 + 1000)).toBe(DAY);
+		expect(recordBrowserRenderFetchError('saved.example.com', t0 + 2000)).toBe(false);
+		expect(recordBrowserRenderFetchError('saved.example.com', t0 + 1000 + DAY)).toBe(true);
+		expect(markBrowserRenderHostUnrescuable('saved.example.com', t0 + 1000 + DAY)).toBe(4 * DAY);
 	});
 });
 
@@ -548,7 +632,55 @@ describe('fetchBrowserRenderHead & summaly integration', () => {
 		expect(workerHits).toBe(2);
 	});
 
-	test('summaly() 統合: 取得エラーでも確定的な失敗でなければ描画し直し、title だけの結果は救援にしない', async () => {
+	test('予算の分離: 取得エラー側の上限で fetch_error のみ止まり thin は継続、0 で無効、UTC 日付切替で両方リセット', async () => {
+		let hits = 0;
+		const workerUrl = await listenHttp((_req, res) => {
+			hits++;
+			res.writeHead(200, { 'content-type': 'application/json' });
+			res.end(JSON.stringify({
+				status: 200,
+				final_url: 'https://example.com/ok',
+				head_html: '<head><title>OK</title></head>',
+				browser_ms: 3000,
+			}));
+		});
+
+		let fakeNow = Date.parse('2026-05-10T23:55:00Z');
+		const cfg = makeConfig(workerUrl, { dailyBrowserSeconds: 9, fetchErrorDailyBrowserSeconds: 5 });
+
+		// fetch_error が 3000ms x 2 = 6000ms >= 5000ms で止まる
+		expect(await fetchBrowserRenderHead('https://example.com/e1', cfg, { now: () => fakeNow, skipDnsCheck: true, trigger: 'fetch_error' })).not.toBeNull();
+		expect(await fetchBrowserRenderHead('https://example.com/e2', cfg, { now: () => fakeNow, skipDnsCheck: true, trigger: 'fetch_error' })).not.toBeNull();
+		expect(await fetchBrowserRenderHead('https://example.com/e3', cfg, { now: () => fakeNow, skipDnsCheck: true, trigger: 'fetch_error' })).toBeNull();
+		expect(hits).toBe(2);
+
+		// thin は全体上限 (9000ms) までまだ使える
+		expect(await fetchBrowserRenderHead('https://example.com/t1', cfg, { now: () => fakeNow, skipDnsCheck: true, trigger: 'thin' })).not.toBeNull();
+		expect(hits).toBe(3);
+		// 全体上限 9000ms に達したら thin も止まる
+		expect(await fetchBrowserRenderHead('https://example.com/t2', cfg, { now: () => fakeNow, skipDnsCheck: true, trigger: 'thin' })).toBeNull();
+		expect(hits).toBe(3);
+
+		expect(getBrowserRenderDailyUsage(fakeNow).usedMs).toBe(9000);
+		expect(getBrowserRenderDailyUsage(fakeNow).fetchErrorUsedMs).toBe(6000);
+
+		// UTC 0 時を超えたら両方リセット
+		fakeNow = Date.parse('2026-05-11T00:01:00Z');
+		expect(getBrowserRenderDailyUsage(fakeNow).usedMs).toBe(0);
+		expect(getBrowserRenderDailyUsage(fakeNow).fetchErrorUsedMs).toBe(0);
+		expect(await fetchBrowserRenderHead('https://example.com/e4', cfg, { now: () => fakeNow, skipDnsCheck: true, trigger: 'fetch_error' })).not.toBeNull();
+		expect(hits).toBe(4);
+
+		// fetchErrorDailyBrowserSeconds = 0 なら fetch_error は無効、thin は動く
+		resetBrowserRenderState();
+		const zeroCfg = makeConfig(workerUrl, { dailyBrowserSeconds: 9, fetchErrorDailyBrowserSeconds: 0 });
+		expect(await fetchBrowserRenderHead('https://example.com/e5', zeroCfg, { now: () => fakeNow, skipDnsCheck: true, trigger: 'fetch_error' })).toBeNull();
+		expect(hits).toBe(4);
+		expect(await fetchBrowserRenderHead('https://example.com/t3', zeroCfg, { now: () => fakeNow, skipDnsCheck: true, trigger: 'thin' })).not.toBeNull();
+		expect(hits).toBe(5);
+	});
+
+	test('summaly() 統合: 取得エラーは 2 回目から描画・救済後は 1 回目から描画・確定エラーや title のみは非救援', async () => {
 		process.env.SUMMALY_ALLOW_PRIVATE_IP = 'true';
 
 		let workerHits = 0;
@@ -575,7 +707,16 @@ describe('fetchBrowserRenderHead & summaly integration', () => {
 
 		const cfg = makeConfig(workerUrl);
 
-		// 403 (bot block) は描画し直して救援する
+		// 1 回目の 403 では描画せず、firstErrorAt だけ記録する
+		await expect(summaly(`${originUrl}/blocked`, {
+			followRedirects: false,
+			browserRender: cfg,
+		})).rejects.toThrow();
+		expect(workerHits).toBe(0);
+
+		// 1 回目から 10 分以上経過した状態を用意して再失敗すると描画し直して救援する
+		resetBrowserRenderState();
+		recordBrowserRenderFetchError('127.0.0.1', Date.now() - BROWSER_RENDER_FETCH_ERROR_MIN_INTERVAL_MS - 1000);
 		const rescued = await summaly(`${originUrl}/blocked`, {
 			followRedirects: false,
 			browserRender: cfg,
@@ -584,10 +725,17 @@ describe('fetchBrowserRenderHead & summaly integration', () => {
 		expect(rescued.title).toBe('Rendered Product');
 		expect(rescued.description).toBe('Rendered desc');
 
-		// 404 は確定的な失敗なので描画しない
+		// 404 は確定的な失敗なので救済済みホストでも描画しない
 		await expect(summaly(`${originUrl}/gone`, {
 			followRedirects: false,
 			browserRender: cfg,
+		})).rejects.toThrow();
+		expect(workerHits).toBe(1);
+
+		// fetchErrorDailyBrowserSeconds = 0 なら取得エラーでは描画しない
+		await expect(summaly(`${originUrl}/blocked`, {
+			followRedirects: false,
+			browserRender: { ...cfg, fetchErrorDailyBrowserSeconds: 0 },
 		})).rejects.toThrow();
 		expect(workerHits).toBe(1);
 
@@ -598,7 +746,7 @@ describe('fetchBrowserRenderHead & summaly integration', () => {
 		})).rejects.toThrow();
 		expect(workerHits).toBe(1);
 
-		// 描画結果が title だけ (bot block のページなど) なら救援せず、元のエラーを返して host をネガティブキャッシュする
+		// 救済済みホストは 1 回目から再描画し、title だけなら救援せずネガティブキャッシュに入れる
 		workerHeadHtml = '<head><title>Access Denied</title></head>';
 		await expect(summaly(`${originUrl}/blocked`, {
 			followRedirects: false,

@@ -25,6 +25,7 @@ import {
 } from '../src/utils/home-relay.js';
 import {
 	DEFAULT_BROWSER_RENDER_DAILY_SECONDS,
+	DEFAULT_BROWSER_RENDER_FETCH_ERROR_DAILY_SECONDS,
 	DEFAULT_BROWSER_RENDER_TIMEOUT_MS,
 	isPublicIpAddress,
 	resolveBrowserRenderSecret,
@@ -113,6 +114,15 @@ function readPositiveInteger(obj: Record<string, Toml>, prop: string, key: strin
 	return v;
 }
 
+function readNonNegativeInteger(obj: Record<string, Toml>, prop: string, key: string): number | undefined {
+	const v = readNumber(obj, prop, key);
+	if (v === undefined) return undefined;
+	if (!Number.isInteger(v) || v < 0) {
+		throw new RangeError(`config: \`${key}\` must be a non-negative integer, got ${v}`);
+	}
+	return v;
+}
+
 function readStringArray(obj: Record<string, Toml>, prop: string, key: string): string[] | undefined {
 	const v = obj[prop];
 	if (v === undefined) return undefined;
@@ -153,7 +163,7 @@ const SCRAPING_HOME_RELAY_KEYS = [
 	'enabled', 'url', 'secret', 'timeoutMs', 'impersonate', 'onlyOnFallback',
 ] as const;
 const SCRAPING_BROWSER_RENDER_KEYS = [
-	'enabled', 'url', 'secret', 'timeoutMs', 'dailyBrowserSeconds',
+	'enabled', 'url', 'secret', 'timeoutMs', 'dailyBrowserSeconds', 'fetchErrorDailyBrowserSeconds',
 ] as const;
 const SCRAPING_STRATEGY_CACHE_KEYS = [
 	'enabled', 'bootstrapPath', 'runtimePath', 'maxEntries', 'consecutiveFailureThreshold', 'compactionThreshold',
@@ -560,6 +570,19 @@ function parseBrowserRenderSection(rawBrowserRender: Toml, out: SummalyOptions):
 	const timeoutMs = readPositiveInteger(t, 'timeoutMs', 'scraping.browser_render.timeoutMs') ?? DEFAULT_BROWSER_RENDER_TIMEOUT_MS;
 	const dailyBrowserSeconds = readPositiveInteger(t, 'dailyBrowserSeconds', 'scraping.browser_render.dailyBrowserSeconds')
 		?? DEFAULT_BROWSER_RENDER_DAILY_SECONDS;
+	const explicitFetchErrorDaily = readNonNegativeInteger(
+		t,
+		'fetchErrorDailyBrowserSeconds',
+		'scraping.browser_render.fetchErrorDailyBrowserSeconds',
+	);
+	if (explicitFetchErrorDaily !== undefined && explicitFetchErrorDaily > dailyBrowserSeconds) {
+		throw new RangeError(
+			`config: \`scraping.browser_render.fetchErrorDailyBrowserSeconds\` (${explicitFetchErrorDaily}) `
+			+ `must not exceed \`dailyBrowserSeconds\` (${dailyBrowserSeconds})`,
+		);
+	}
+	const fetchErrorDailyBrowserSeconds = explicitFetchErrorDaily
+		?? Math.min(DEFAULT_BROWSER_RENDER_FETCH_ERROR_DAILY_SECONDS, dailyBrowserSeconds);
 
 	out.browserRender = {
 		enabled: true,
@@ -567,6 +590,7 @@ function parseBrowserRenderSection(rawBrowserRender: Toml, out: SummalyOptions):
 		secret,
 		timeoutMs,
 		dailyBrowserSeconds,
+		fetchErrorDailyBrowserSeconds,
 	};
 }
 

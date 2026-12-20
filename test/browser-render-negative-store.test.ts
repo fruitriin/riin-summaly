@@ -1,12 +1,14 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, test } from 'vitest';
 import Fastify from 'fastify';
 import summalyPlugin from '@/index.js';
 import { SqliteSummaryCache } from '@/utils/sqlite-cache.js';
 import { BrowserRenderNegativeStore } from '@/utils/browser-render-negative-store.js';
 import {
+	BROWSER_RENDER_FETCH_ERROR_MIN_INTERVAL_MS,
 	DEFAULT_BROWSER_RENDER_NEGATIVE_TTL_MS,
 	MAX_BROWSER_RENDER_UNRESCUABLE_TTL_MS,
 	clearBrowserRenderHostStrikes,
@@ -14,6 +16,7 @@ import {
 	isBrowserRenderHostNegative,
 	markBrowserRenderHostNegative,
 	markBrowserRenderHostUnrescuable,
+	recordBrowserRenderFetchError,
 	resetBrowserRenderState,
 	setBrowserRenderNegativeStore,
 } from '@/utils/browser-render-fallback.js';
@@ -75,7 +78,12 @@ describe('Browser Run のネガティブキャッシュ', () => {
 		markBrowserRenderHostUnrescuable('example.com', t0);
 		clearBrowserRenderHostStrikes('example.com', t0 + 1000);
 		expect(isBrowserRenderHostNegative('example.com', t0 + 2000)).toBe(true);
-		expect(store.get('example.com')).toEqual({ expiresAt: t0 + DAY, strikes: 0 });
+		expect(store.get('example.com')).toEqual({
+			expiresAt: t0 + DAY,
+			strikes: 0,
+			firstErrorAt: null,
+			rescuedAt: t0 + 1000,
+		});
 		expect(markBrowserRenderHostUnrescuable('example.com', t0 + DAY)).toBe(DAY);
 	});
 
@@ -104,7 +112,12 @@ describe('Browser Run のネガティブキャッシュ', () => {
 		markBrowserRenderHostUnrescuable('example.com', t0);
 		markBrowserRenderHostUnrescuable('example.com', t0 + DAY);
 		clearBrowserRenderHostStrikes('example.com', t0 + 10 * DAY);
-		expect(store.get('example.com')).toBeNull();
+		expect(store.get('example.com')).toEqual({
+			expiresAt: 0,
+			strikes: 0,
+			firstErrorAt: null,
+			rescuedAt: t0 + 10 * DAY,
+		});
 		expect(markBrowserRenderHostUnrescuable('example.com', t0 + 10 * DAY)).toBe(DAY);
 	});
 
@@ -131,7 +144,7 @@ describe('Browser Run のネガティブキャッシュ', () => {
 		const path = tempDbPath();
 		const l2 = await SqliteSummaryCache.open({ path });
 		const store = await openStore(path);
-		store.put('example.com', { expiresAt: Date.now() + DAY, strikes: 1 });
+		store.put('example.com', { expiresAt: Date.now() + DAY, strikes: 1, firstErrorAt: null, rescuedAt: null });
 		l2.close();
 		store.close();
 
@@ -144,7 +157,7 @@ describe('Browser Run のネガティブキャッシュ', () => {
 
 	test('開けないパスでは何もしないストアになり、例外を投げない', async () => {
 		const store = await openStore('/nonexistent-dir-for-summaly-test/cache.sqlite');
-		store.put('example.com', { expiresAt: 1, strikes: 1 });
+		store.put('example.com', { expiresAt: 1, strikes: 1, firstErrorAt: null, rescuedAt: null });
 		expect(store.get('example.com')).toBeNull();
 	});
 
@@ -167,5 +180,79 @@ describe('Browser Run のネガティブキャッシュ', () => {
 
 		const store = await openStore(path);
 		expect(store.get('example.com')?.strikes).toBe(1);
+	});
+
+	test('v1 テーブルを v2 へ移行して v1 を削除し、PRAGMA user_version を変更しない', async () => {
+		const path = tempDbPath();
+		const l2 = await SqliteSummaryCache.open({ path });
+		l2.close();
+
+		const now = Date.now();
+		const rawDb = new DatabaseSync(path);
+		const versionBefore = rawDb.prepare('PRAGMA user_version').get() as { user_version: number };
+		rawDb.exec(`CREATE TABLE browser_render_negative_v1 (
+			host TEXT PRIMARY KEY,
+			expires_at INTEGER NOT NULL,
+			strikes INTEGER NOT NULL,
+			updated_at INTEGER NOT NULL
+		);`);
+		rawDb.prepare(
+			'INSERT INTO browser_render_negative_v1 (host, expires_at, strikes, updated_at) VALUES (?, ?, ?, ?)',
+		).run('legacy.example.com', now + 4 * DAY, 2, now);
+		rawDb.close();
+
+		const store = await openStore(path, now);
+		expect(store.get('legacy.example.com')).toEqual({
+			expiresAt: now + 4 * DAY,
+			strikes: 2,
+			firstErrorAt: null,
+			rescuedAt: null,
+		});
+		store.close();
+
+		const checkDb = new DatabaseSync(path);
+		const versionAfter = checkDb.prepare('PRAGMA user_version').get() as { user_version: number };
+		const legacyRow = checkDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'browser_render_negative_v1'").get();
+		checkDb.close();
+		expect(versionAfter.user_version).toBe(versionBefore.user_version);
+		expect(legacyRow).toBeUndefined();
+	});
+
+	test('first_error_at と rescued_at はストアを開き直しても残る', async () => {
+		const path = tempDbPath();
+		const t0 = Date.now();
+		const first = await openStore(path, t0);
+		setBrowserRenderNegativeStore(first);
+
+		// 1 回目の取得エラーを記録して開き直す
+		expect(recordBrowserRenderFetchError('retry.example.com', t0)).toBe(false);
+		clearBrowserRenderHostStrikes('rescued.example.com', t0);
+		clearBrowserRenderNegativeStore(first);
+		first.close();
+		resetBrowserRenderState();
+
+		const second = await openStore(path, t0 + BROWSER_RENDER_FETCH_ERROR_MIN_INTERVAL_MS);
+		setBrowserRenderNegativeStore(second);
+		expect(second.get('retry.example.com')?.firstErrorAt).toBe(t0);
+		expect(second.get('rescued.example.com')?.rescuedAt).toBe(t0);
+		expect(recordBrowserRenderFetchError('retry.example.com', t0 + BROWSER_RENDER_FETCH_ERROR_MIN_INTERVAL_MS - 1)).toBe(false);
+		expect(recordBrowserRenderFetchError('retry.example.com', t0 + BROWSER_RENDER_FETCH_ERROR_MIN_INTERVAL_MS)).toBe(true);
+		expect(recordBrowserRenderFetchError('rescued.example.com', t0 + 1000)).toBe(true);
+	});
+
+	test('prune は first_error_at (7 日以内) や rescued_at (90 日以内) を持つ行を残し、すべて古い行だけ消す', async () => {
+		const path = tempDbPath();
+		const now = 200 * DAY;
+		const old = now - 100 * DAY;
+		const initial = await openStore(path, now);
+		initial.put('all-old.example.com', { expiresAt: old, strikes: 1, firstErrorAt: old, rescuedAt: old }, old);
+		initial.put('recent-first.example.com', { expiresAt: old, strikes: 0, firstErrorAt: now - 3 * DAY, rescuedAt: null }, old);
+		initial.put('recent-rescued.example.com', { expiresAt: old, strikes: 0, firstErrorAt: null, rescuedAt: now - 30 * DAY }, old);
+		initial.close();
+
+		const reopened = await openStore(path, now);
+		expect(reopened.get('all-old.example.com')).toBeNull();
+		expect(reopened.get('recent-first.example.com')).not.toBeNull();
+		expect(reopened.get('recent-rescued.example.com')).not.toBeNull();
 	});
 });

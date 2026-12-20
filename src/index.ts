@@ -15,6 +15,8 @@ import {
 	clearBrowserRenderHostStrikes,
 	markBrowserRenderHostUnrescuable,
 	clearBrowserRenderNegativeStore,
+	isBrowserRenderFetchErrorEnabled,
+	recordBrowserRenderFetchError,
 	setBrowserRenderNegativeStore,
 	type BrowserRenderConfig,
 } from '@/utils/browser-render-fallback.js';
@@ -556,16 +558,48 @@ function sanitizeSummaryUrls(summary: Awaited<ReturnType<typeof general>>): void
 	}
 }
 
+const BROWSER_RENDER_FETCH_ERROR_ALLOWLIST: ReadonlySet<string> = new Set([
+	'bot_blocked',
+	'timeout',
+	'connection_dropped',
+]);
+
+function classifyFetchErrorForBrowserRender(err: unknown): string {
+	const message = err instanceof Error ? err.message : undefined;
+	const name = err instanceof Error ? err.name : undefined;
+	const statusCode = err instanceof StatusError ? err.statusCode : undefined;
+	// 429 はブラウザ描画でも回避しにくいため bot_blocked と分離して除外する
+	if (statusCode === 429 || (message != null && /^\s*429\b/.test(message))) {
+		return 'rate_limited';
+	}
+	return categorizeError(message, name, statusCode);
+}
+
 /**
  * 取得がエラーで終わったとき、Browser Run で描画し直す価値があるか。
- * 404・410・SSRF 拒否のような確定的な失敗は、描画しても結果が変わらないので除く。
- * 全経路失敗 (`HedgedRaceAllFailedError`) は、どれか 1 つの経路でも確定的な失敗があれば除く。
+ * 確定的な失敗を除くだけでなく、許可リストの種別のみ通す。
+ * 全経路失敗 (`HedgedRaceAllFailedError`) は最頻値の種別 (同数はすべて) が許可リストにあるときだけ許可する。
  */
-function shouldRenderAfterFetchError(err: unknown): boolean {
+export function shouldRenderAfterFetchError(err: unknown): boolean {
 	if (err instanceof HedgedRaceAllFailedError) {
-		return err.causes.length > 0 && !err.causes.some((c) => isFinalError(c.error));
+		if (err.causes.length === 0 || err.causes.some((c) => isFinalError(c.error))) return false;
+		const counts = new Map<string, number>();
+		let maxCount = 0;
+		for (const c of err.causes) {
+			const category = classifyFetchErrorForBrowserRender(c.error);
+			const next = (counts.get(category) ?? 0) + 1;
+			counts.set(category, next);
+			if (next > maxCount) maxCount = next;
+		}
+		for (const [category, count] of counts) {
+			if (count === maxCount && !BROWSER_RENDER_FETCH_ERROR_ALLOWLIST.has(category)) {
+				return false;
+			}
+		}
+		return true;
 	}
-	return !isFinalError(err);
+	if (isFinalError(err)) return false;
+	return BROWSER_RENDER_FETCH_ERROR_ALLOWLIST.has(classifyFetchErrorForBrowserRender(err));
 }
 
 /**
@@ -585,7 +619,13 @@ async function tryBrowserRenderFallback(
 	scrapingOptions: GeneralScrapingOptions,
 	afterFetchError = false,
 ): Promise<SummalyResult | null> {
-	const rendered = await fetchBrowserRenderHead(actualUrl, cfg);
+	if (afterFetchError) {
+		if (!isBrowserRenderFetchErrorEnabled(cfg)) return null;
+		if (!recordBrowserRenderFetchError(parsedUrl.hostname)) return null;
+	}
+	const rendered = await fetchBrowserRenderHead(actualUrl, cfg, {
+		trigger: afterFetchError ? 'fetch_error' : 'thin',
+	});
 	if (rendered == null) return null;
 
 	if (rendered.headHtml.trim() === '') {
