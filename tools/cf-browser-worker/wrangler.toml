@@ -2,6 +2,15 @@ name = "summaly-browser"
 main = "src/index.ts"
 compatibility_date = "2026-04-01"
 
+# Workers Logs: 描画の発火回数とブラウザ時間を数えるために有効にする。
+# invocation logs はリクエスト URL (対象 URL をクエリに含む) を記録するので無効にし、
+# Worker が出す 1 行ログ (status・error・browser_ms だけ) を残す
+[observability]
+enabled = true
+
+[observability.logs]
+invocation_logs = false
+
 [browser]
 binding = "BROWSER"
 

@@ -64,7 +64,22 @@ function forbidden(reason: string): Response {
 	});
 }
 
+/**
+ * 描画の結果を 1 行ログに出す。Workers Logs で発火回数とブラウザ時間を数えるため。
+ * 対象 URL はユーザーが投稿した URL で個人情報を含みうるので出さない (invocation logs も wrangler.toml で無効)。
+ */
+function logResult(payload: unknown, status: number): void {
+	const p = (typeof payload === 'object' && payload !== null ? payload : {}) as { error?: unknown; browser_ms?: unknown };
+	console.log(JSON.stringify({
+		event: 'browser_render_result',
+		status,
+		error: typeof p.error === 'string' ? p.error : null,
+		browser_ms: typeof p.browser_ms === 'number' ? p.browser_ms : null,
+	}));
+}
+
 function jsonResponse(payload: unknown, status: number): Response {
+	logResult(payload, status);
 	return new Response(JSON.stringify(payload), {
 		status,
 		headers: {
