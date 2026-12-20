@@ -188,6 +188,13 @@ describe('categorizeError (phase11.2)', () => {
 		expect(categorizeError('Rejected by type filter undefined')).toBe('bot_blocked');
 	});
 
+	test('proxy / curl_cffi / home_relay 経由の空 content-type → bot_blocked、PDF は unsupported_type のまま', () => {
+		expect(categorizeError('Rejected by type filter  (via proxy)')).toBe('bot_blocked');
+		expect(categorizeError('Rejected by type filter  (via curl_cffi)')).toBe('bot_blocked');
+		expect(categorizeError('Rejected by type filter  (via home_relay)')).toBe('bot_blocked');
+		expect(categorizeError('Rejected by type filter application/pdf (via proxy)')).toBe('unsupported_type');
+	});
+
 	test('maxSize exceeded メッセージ → content_too_large', () => {
 		expect(categorizeError('maxSize exceeded (15728640 > 10485760) on response')).toBe('content_too_large');
 	});

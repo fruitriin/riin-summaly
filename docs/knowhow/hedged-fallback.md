@@ -152,6 +152,7 @@ if (championError != null && !causes.some((c) => c.strategy === config.champion)
   復活」を再発見できない。TTL 失効ごとに 1 burst だけ hedge を許す)
 - rate limit サイト (skeb.jp の全経路 429) には hedge 4 連射が 429 を自ら悪化させる逆効果構造だった。
   抑制はレピュテーション保護でもある
+- URL 単位の確定的な失敗（404 / 410 / `unsupported_type` 等）を含む全経路失敗はホストの状態ではないため抑制に数えない（形式検証で発見、`formal/hedge-suppress-final-error/`）
 
 ### 6. `hedgeFired` は「challenger が実発火したか」の契約 (phase20.3)
 

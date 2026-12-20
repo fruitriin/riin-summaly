@@ -217,7 +217,7 @@ URL 取得は **4 種類の経路** に整理され、サイト固有の bot 排
 2. champion が `hedgedThresholdMs`（デフォルト `5000` ms）以内に完了しない
 3. champion が HTTP 200 を返したが中身がスカスカ（thin HTML / JS challenge 等）
 
-最初に有効なレスポンスを返した経路を採用して他経路は `AbortController` でキャンセルし、勝った経路をキャッシュへ即時昇格させます。全経路が失敗したホストは `hedgeSuppressTtlMs`（デフォルト `3600000` ms = 1 時間）の間 in-memory で記憶し、challenger fan-out を一時抑制します（champion は常時発火して復旧を検知）。
+最初に有効なレスポンスを返した経路を採用して他経路は `AbortController` でキャンセルし、勝った経路をキャッシュへ即時昇格させます。全経路が失敗したホストは `hedgeSuppressTtlMs`（デフォルト `3600000` ms = 1 時間）の間 in-memory で記憶し、challenger fan-out を一時抑制します（champion は常時発火して復旧を検知）。ただし 404・410・非 HTML（`unsupported_type`）などの URL 単位の確定的な失敗を含む場合はホストを抑制しません。
 
 > 旧バージョン (`< phase18`) の段階的 cascade と `domains` / `categories` allowlist は廃止されました。詳細は [DEPRECATED.md](../DEPRECATED.md) を参照してください。
 
@@ -263,7 +263,7 @@ hedgeSuppressTtlMs = 3600000
 | `enabled` | `fallback_ua` 経路を有効化 | `false`（セクション有効化時は `true`） |
 | `userAgent` | `fallback_ua` 経路で送る UA。`SummalyBot` 文字列を含まないものを指定する | `facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)` |
 | `hedgedThresholdMs` | champion がこの時間 (ms) 以内に応答しない場合に challenger を並列発火する閾値。`0` で即時並列発火 | `5000` |
-| `hedgeSuppressTtlMs` | 全経路が失敗したホストで challenger fan-out を一時抑制する TTL (ms)。`0` で抑制無効 | `3600000` (1 時間) |
+| `hedgeSuppressTtlMs` | 全経路が失敗したホストで challenger fan-out を一時抑制する TTL (ms)。`0` で抑制無効（404・410・非 HTML 等の URL 単位の確定的な失敗を含む場合は抑制対象外） | `3600000` (1 時間) |
 
 > `categories` キーは廃止されており、`config.toml` に残っていると起動時エラーになります ([DEPRECATED.md](../DEPRECATED.md))。また、プラグインが `pinnedUserAgent` を指定している URL では、誤った 200 ページ取得を防ぐため `fallback_ua` 経路は発火しません。
 
