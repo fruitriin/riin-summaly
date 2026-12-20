@@ -51,3 +51,4 @@
 - LRU（2,000 件）からの追い出しと SQLite からの読み戻し、複数プロセスでの共有、日次上限・429 のクールダウンはモデルに入れていない
 - `recordBrowserRenderFetchError`（`firstErrorAt` と 2 回目から描画の判定）はモデルに入れていない
 - `markBrowserRenderHostUnrescuable` の早期 return 時に残存 `firstErrorAt` を `null` に戻す防御はモデルに入れていない（ユニットテストで補っている）
+- 同じホストへの並行描画の重複（phase24.6 のホスト単位排他 `withBrowserRenderHostLock`）はモデルに入れていない

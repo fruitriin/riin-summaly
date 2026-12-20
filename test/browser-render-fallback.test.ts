@@ -27,6 +27,7 @@ import {
 	resolveBrowserRenderSecret,
 	resolveFetchErrorLimitMs,
 	validateBrowserRenderTargetUrl,
+	withBrowserRenderHostLock,
 	type BrowserRenderConfig,
 	type BrowserRenderFailureLog,
 } from '@/utils/browser-render-fallback.js';
@@ -936,6 +937,211 @@ describe('fetchBrowserRenderHead & summaly integration', () => {
 
 			await summaly(`${originUrl}/thin`, { followRedirects: false, browserRender: cfg });
 			expect(workerHits).toBe(1);
+		} finally {
+			vi.mocked(parseGeneral).mockImplementation(actualGeneral.parseGeneral);
+		}
+	});
+
+	test('withBrowserRenderHostLock: 別ホストは並行・例外後に解放・タイムアウト時はスキップして後続を詰まらせない', async () => {
+		// 1) 別ホストは互いに待たない
+		let releaseA!: () => void;
+		const aHold = new Promise<void>((r) => { releaseA = r; });
+		let aEntered!: () => void;
+		const aEnteredP = new Promise<void>((r) => { aEntered = r; });
+
+		const pA = withBrowserRenderHostLock('host-a.example', 1000, async () => {
+			aEntered();
+			await aHold;
+			return 'a';
+		});
+		await aEnteredP;
+		const resB = await withBrowserRenderHostLock('host-b.example', 100, async () => 'b');
+		expect(resB).toBe('b');
+
+		// 2) 待機タイムアウトした呼び出しは fn を実行せず null を返し、先行完了後の 3 件目は正常実行される
+		let timedOutCalled = false;
+		let skippedFnCalled = false;
+		const pTimeout = withBrowserRenderHostLock(
+			'host-a.example',
+			30,
+			async () => {
+				skippedFnCalled = true;
+				return 'should-not-run';
+			},
+			() => {
+				timedOutCalled = true;
+			},
+		);
+		const pThird = withBrowserRenderHostLock('host-a.example', 1000, async () => 'third');
+
+		expect(await pTimeout).toBeNull();
+		expect(timedOutCalled).toBe(true);
+		expect(skippedFnCalled).toBe(false);
+
+		releaseA();
+		expect(await pA).toBe('a');
+		expect(await pThird).toBe('third');
+
+		// 3) 例外で終わっても排他は解放され、次の処理が実行できる
+		await expect(withBrowserRenderHostLock('host-err.example', 1000, async () => {
+			throw new Error('boom');
+		})).rejects.toThrow('boom');
+		expect(await withBrowserRenderHostLock('host-err.example', 100, async () => 'recovered')).toBe('recovered');
+	});
+
+	test('serialQueue: 待機中に日次予算を使い切ったら実行直前の再判定で見送り Worker を呼ばない', async () => {
+		let hits = 0;
+		const workerUrl = await listenHttp((req, res) => {
+			hits++;
+			void readRequestBody(req).then((rawBody) => {
+				setTimeout(() => {
+					res.writeHead(200, { 'content-type': 'application/json' });
+					res.end(JSON.stringify({
+						status: 200,
+						final_url: readTargetUrlFromBody(rawBody),
+						head_html: '<head><title>Budget</title></head>',
+						browser_ms: 5000,
+					}));
+				}, 40);
+			});
+		});
+
+		const logs: BrowserRenderFailureLog[] = [];
+		const fakeNow = Date.parse('2026-05-10T10:00:00Z');
+		const cfg = makeConfig(workerUrl, { dailyBrowserSeconds: 5 });
+
+		const [r1, r2] = await Promise.all([
+			fetchBrowserRenderHead('https://first.example.com/', cfg, { now: () => fakeNow, skipDnsCheck: true, onFailureLog: l => logs.push(l) }),
+			fetchBrowserRenderHead('https://second.example.com/', cfg, { now: () => fakeNow, skipDnsCheck: true, onFailureLog: l => logs.push(l) }),
+		]);
+		expect(r1?.headHtml).toContain('Budget');
+		expect(r2).toBeNull();
+		expect(hits).toBe(1);
+		expect(getBrowserRenderDailyUsage(fakeNow).usedMs).toBe(5000);
+		expect(logs.some(l => l.reason === 'skipped_before_execute')).toBe(true);
+	});
+
+	test('summaly() 統合: 同ホストの並行描画は前の判定完了を待ち、救えなかったら 2 件目は Worker を呼ばない（thin / fetch_error）', async () => {
+		process.env.SUMMALY_ALLOW_PRIVATE_IP = 'true';
+
+		let workerHits = 0;
+		let workerMode: 'thin' | 'rich' = 'thin';
+		let activeIconPath = '/slow-icon-thin.png';
+		const workerUrl = await listenHttp((req, res) => {
+			workerHits++;
+			void readRequestBody(req).then((rawBody) => {
+				const target = readTargetUrlFromBody(rawBody);
+				res.writeHead(200, { 'content-type': 'application/json' });
+				res.end(JSON.stringify({
+					status: 200,
+					final_url: target,
+					head_html: workerMode === 'thin'
+						? `<head><title>127.0.0.1</title><link rel="icon" href="${activeIconPath}"></head>`
+						: `<head><meta property="og:title" content="Rescued"><meta property="og:description" content="Desc"><link rel="icon" href="${activeIconPath}"></head>`,
+					browser_ms: 1000,
+				}));
+			});
+		});
+
+		let iconRequested!: () => void;
+		let iconRequestedP = new Promise<void>((r) => { iconRequested = r; });
+		let releaseIcon!: () => void;
+		let releaseIconP = new Promise<void>((r) => { releaseIcon = r; });
+		const originUrl = await listenHttps((req, res) => {
+			if (req.url?.startsWith('/slow-icon-')) {
+				iconRequested();
+				void releaseIconP.then(() => res.writeHead(404).end());
+				return;
+			}
+			if (req.url?.startsWith('/err')) {
+				res.writeHead(403, { 'content-type': 'text/html' }).end('forbidden');
+				return;
+			}
+			res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+			res.end('<html><head><title>127.0.0.1</title></head><body><div id="app"></div></body></html>');
+		});
+
+		const cfg = makeConfig(workerUrl, { timeoutMs: 2000 });
+		const opts = { followRedirects: false, browserRender: cfg };
+
+		// 1) thin 経路: 1 件目が救えなかったとき、2 件目は Worker を呼ばない
+		const pThin1 = summaly(`${originUrl}/thin-a`, opts);
+		await iconRequestedP;
+		expect(workerHits).toBe(1);
+		const pThin2 = summaly(`${originUrl}/thin-b`, opts);
+		await new Promise(resolve => setTimeout(resolve, 30));
+		expect(workerHits).toBe(1);
+		releaseIcon();
+		await Promise.all([pThin1, pThin2]);
+		expect(workerHits).toBe(1);
+
+		// 2) fetch_error 経路: 1 件目が救えなかったとき、2 件目は Worker を呼ばない
+		resetBrowserRenderState();
+		workerHits = 0;
+		activeIconPath = '/slow-icon-err.png';
+		iconRequestedP = new Promise<void>((r) => { iconRequested = r; });
+		releaseIconP = new Promise<void>((r) => { releaseIcon = r; });
+		recordBrowserRenderFetchError('127.0.0.1', Date.now() - BROWSER_RENDER_FETCH_ERROR_MIN_INTERVAL_MS - 1000);
+		const pErr1 = summaly(`${originUrl}/err-a`, opts).catch(() => null);
+		await iconRequestedP;
+		expect(workerHits).toBe(1);
+		const pErr2 = summaly(`${originUrl}/err-b`, opts).catch(() => null);
+		await new Promise(resolve => setTimeout(resolve, 30));
+		expect(workerHits).toBe(1);
+		releaseIcon();
+		await Promise.all([pErr1, pErr2]);
+		expect(workerHits).toBe(1);
+
+		// 3) 救えた場合: 2 件目も描画して救済される
+		resetBrowserRenderState();
+		workerHits = 0;
+		workerMode = 'rich';
+		activeIconPath = '/slow-icon-rich.png';
+		let iconCount = 0;
+		const firstIconDone = new Promise<void>((r) => {
+			iconRequested = () => {
+				iconCount++;
+				if (iconCount === 1) r();
+			};
+		});
+		releaseIconP = new Promise<void>((r) => { releaseIcon = r; });
+		const pRich1 = summaly(`${originUrl}/rich-a`, opts);
+		await firstIconDone;
+		const pRich2 = summaly(`${originUrl}/rich-b`, opts);
+		await new Promise(resolve => setTimeout(resolve, 30));
+		expect(workerHits).toBe(1);
+		releaseIcon();
+		const [res1, res2] = await Promise.all([pRich1, pRich2]);
+		expect(workerHits).toBe(2);
+		expect(res1.title).toBe('Rescued');
+		expect(res2.title).toBe('Rescued');
+
+		// 4) 排他待ちタイムアウト: 1 件目の解析待ちが長い間に短い timeoutMs の 2 件目は描画せず元結果を返す
+		resetBrowserRenderState();
+		workerHits = 0;
+		workerMode = 'thin';
+		activeIconPath = '/slow-icon-timeout.png';
+		iconRequestedP = new Promise<void>((r) => { iconRequested = r; });
+		releaseIconP = new Promise<void>((r) => { releaseIcon = r; });
+		const pSlow = summaly(`${originUrl}/slow-a`, opts);
+		await iconRequestedP;
+		const shortCfg = makeConfig(workerUrl, { timeoutMs: 50 });
+		const timedOutRes = await summaly(`${originUrl}/slow-b`, { followRedirects: false, browserRender: shortCfg });
+		expect(workerHits).toBe(1);
+		expect(timedOutRes.description).toBeNull();
+		releaseIcon();
+		await pSlow;
+
+		// 5) parseGeneral 例外でも排他が解放される
+		resetBrowserRenderState();
+		workerHits = 0;
+		const actualGeneral = await vi.importActual<typeof import('@/general.js')>('@/general.js');
+		vi.mocked(parseGeneral).mockRejectedValueOnce(new Error('parse boom'));
+		try {
+			await summaly(`${originUrl}/throw-a`, opts);
+			expect(workerHits).toBe(1);
+			expect(await withBrowserRenderHostLock('127.0.0.1', 100, async () => 'unlocked')).toBe('unlocked');
+			expect(isBrowserRenderHostNegative('127.0.0.1')).toBe(true);
 		} finally {
 			vi.mocked(parseGeneral).mockImplementation(actualGeneral.parseGeneral);
 		}

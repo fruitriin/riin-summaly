@@ -161,8 +161,9 @@ describe('TLC の反例の再生（summaly() 全体）', () => {
 		await iconRequestedP;
 		expect(workerHits).toBe(1);
 
-		// j2: 同じホストの別 URL。描画は Worker の失敗で終わり、10 分の記録がつく
-		await summaly(`${originUrl}/b`, opts);
+		// j2: summaly() 同士はホスト単位排他で割り込まないが、下位の fetchBrowserRenderHead による
+		// 一時的な 10 分失敗が parseGeneral 待ち中に起きても 4 日の段階的 TTL が失われないこと（多層防御）を検証する
+		await fetchBrowserRenderHead(`${originUrl}/b`, cfg);
 		expect(workerHits).toBe(2);
 
 		// MarkUnrescuable(j1)
