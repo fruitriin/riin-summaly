@@ -493,6 +493,7 @@ url = "https://summaly-browser.<your>.workers.dev"
 # secret は環境変数 SUMMALY_BROWSER_RENDER_SECRET 経由を推奨
 timeoutMs = 15000
 dailyBrowserSeconds = 480
+fetchErrorDailyBrowserSeconds = 180
 ```
 
 | 設定キー | 説明 | デフォルト |
@@ -502,15 +503,17 @@ dailyBrowserSeconds = 480
 | `secret` | HMAC 共有シークレット（環境変数 `SUMMALY_BROWSER_RENDER_SECRET` 優先） | 必須 |
 | `timeoutMs` | ジョブ全体（DNS 解決 + Worker 通信）のタイムアウト（ミリ秒、正整数） | `15000` |
 | `dailyBrowserSeconds` | UTC 日ごとのブラウザ実行時間上限（秒、正整数。Free 枠 600 秒の 80%） | `480` |
+| `fetchErrorDailyBrowserSeconds` | 取得エラー起因の描画の UTC 日次上限（秒、0 以上の整数。`0` で無効、`dailyBrowserSeconds` 以下） | `180` |
 
 ### 発火条件・保護機構
 
 - **発火するとき**: プラグインに一致しない URL で、次のどちらかのときだけ発火します。
-  - 汎用パスの結果を `isThinSummary()` が薄口と判定したとき
-  - 全経路が取得エラーで終わり、その中に確定的な失敗（`404`・`410`・SSRF 拒否・非対応の型など）が含まれないとき。このときは description・サムネイル・player のどれかが取れた場合だけ救援結果とし、title だけの結果（bot block のページなど）は採用しません
+  - 汎用パスの結果を `isThinSummary()` が薄口と判定したとき（1 回目から発火）
+  - 全経路が取得エラーで終わり、確定的な失敗（`404`・`410`・SSRF 拒否・非対応の型など）が含まれず、最頻値の種別（同数はすべて）が許可リスト（`bot_blocked`・`timeout`・`connection_dropped`、`429` は除外）に一致したとき。未救済ホストは 1 回目の失敗時刻（`first_error_at`、7 日失効）から 10 分以上空いた 2 回目以降のみ描画し、一度救済できたホストは次から 1 回目でも描画します。description・サムネイル・player のどれかが取れた場合だけ救援結果とし、title だけの結果（bot block のページなど）は採用しません
+- **予算の分離**: 取得エラー起因の描画は `fetchErrorDailyBrowserSeconds` に達したら止まり、`thin` 起因は全体上限 `dailyBrowserSeconds` まで引き続き使えます。
 - **直列化 + 待ち上限 + in-flight 共有**: Free プランのレート制限（1 req/10s）に合わせ、全呼び出しを直列化（最大待機 `3` 件・キュー待ち上限 `3` 秒）し、同一 URL の並列リクエストを 1 本化します。ジョブ全体（DNS タイムアウト `2` 秒を含む）は `timeoutMs` を超えません。
-- **ネガティブキャッシュ**: 描画しても救えなかった host は、救えなかった回数に応じて `1` 日 → `4` 日 → `16` 日 → `30` 日（上限）スキップします。救えたら回数を消します。Worker 側の失敗（`502`・`403`・タイムアウト・不正 `final_url` 等）が発生した host は `10` 分間スキップします（`429 rate_limited` は除外）。
-- **ネガティブキャッシュの永続化**: `[summaly.cache].sqlitePath` を設定していると、救えなかった host と回数を同じ SQLite ファイル（テーブル `browser_render_negative_v1`）に保存し、再起動後も同じ host を描画しません。未設定ならメモリ上だけで、再起動で消えます。Paid プランで使うときは設定を推奨します。Worker の失敗による `10` 分のスキップは保存しません
+- **ネガティブキャッシュ**: 描画しても救えなかった host は、救えなかった回数に応じて `1` 日 → `4` 日 → `16` 日 → `30` 日（上限）スキップします。救えたら回数を消して救済済み時刻（`rescued_at`）を残します。Worker 側の失敗（`502`・`403`・タイムアウト・不正 `final_url` 等）が発生した host は `10` 分間スキップします（`429 rate_limited` は除外）。
+- **ネガティブキャッシュの永続化**: `[summaly.cache].sqlitePath` を設定していると、救えなかった host と回数・`first_error_at`・`rescued_at` を同じ SQLite ファイル（テーブル `browser_render_negative_v2`）に保存し、再起動後も引き継ぎます（旧 `v1` テーブルは起動時に自動移行して削除します）。未設定ならメモリ上だけで、再起動で消えます。Paid プランで使うときは設定を推奨します。Worker の失敗による `10` 分のスキップは保存しません
 - **429 の静かなスキップ**: Worker は `daily_limit_exceeded`（当日 UTC 終了まで停止）と `rate_limited`（短時間クールダウン。分類に迷う上流 `429` は安全にこちらへ倒す）を応答本文で区別して返し、summaly 側は元の結果を維持します。
 - **デバッグログ**: `NODE_DEBUG=summaly:browser-render` を設定すると、失敗理由・HTTP ステータス・`error` 種別（secret や署名は含まない）が出力されます。
 - **Worker のデプロイ手順**: [tools/cf-browser-worker/README.md](../tools/cf-browser-worker/README.md) を参照してください。
