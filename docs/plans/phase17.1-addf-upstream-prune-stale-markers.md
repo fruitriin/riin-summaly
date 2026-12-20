@@ -107,3 +107,10 @@ ADDF 本体オーナーから依頼があった時)。**急がない** — summa
 - summaly 側の実装: [.claude/commands/prune-stale-markers.md](../../.claude/commands/prune-stale-markers.md)
 - 方針記述: [CLAUDE.repo.md](../../CLAUDE.repo.md) の「コメント・ドキュメント内の phase 番号参照ルール」
 - 棚卸し履歴: [.claude/commands/prune-stale-markers.exp.md](../../.claude/commands/prune-stale-markers.exp.md)
+
+## 方針変更（2026-12-20）
+
+ADDF 本体へは、Step 1〜3 のように直接ファイルをコピーしない。fruitriin/ADDF に Issue を立てて提案し、取り込み方は上流に任せる。
+
+- 理由: 上流の ADDF のほうが新しく、ディレクトリ構成が summaly 導入時と違う（`templates/` ではなく `.claude/addf/templates/` や `.claude/commands/`）。
+- Issue では、phase21.5・21.6 で入れた ESLint プラグイン `comment-hygiene` もあわせて提案する。Step 4 の「CI ガード等で強制すると逆効果」は、phase21.5・21.6 の運用で覆った。
