@@ -144,16 +144,10 @@ function isPublicIpv6(groups: number[]): boolean {
 	}
 	// 100::/64 (discard-only)
 	if (g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0) return false;
-	// 2001::/23 (IETF protocol assignments: Teredo / benchmarking / AMT / AS112-v6 / ORCHID / Drone Remote ID)
+	// 2001::/23 (IETF protocol assignments: Teredo・ORCHID・ORCHIDv2・benchmarking・AMT・AS112-v6・Drone Remote ID を含む)
 	if (g0 === 0x2001 && (g1 & 0xfe00) === 0x0000) return false;
-	// 2001:10::/28 (ORCHID)
-	if (g0 === 0x2001 && (g1 & 0xfff0) === 0x0010) return false;
-	// 2001:20::/28 (ORCHIDv2)
-	if (g0 === 0x2001 && (g1 & 0xfff0) === 0x0020) return false;
 	// 2001:db8::/32 (documentation)
 	if (g0 === 0x2001 && g1 === 0x0db8) return false;
-	// 2001::/32 (Teredo)
-	if (g0 === 0x2001 && g1 === 0x0000) return false;
 	// 2002::/16 (6to4)
 	if (g0 === 0x2002) return false;
 	// 2620:4f:8000::/48 (RFC 7534 Direct Delegation AS112-v6)

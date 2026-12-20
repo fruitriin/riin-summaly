@@ -48,7 +48,7 @@ def extractIPv4 (ip : IPv6) : IPv4 :=
 def is6to4RelayV4 (ip : IPv4) : Bool :=
   ip.o0 == 192 && ip.o1 == 88 && ip.o2 == 99
 
-/-- `tools/cf-browser-worker/src/url-guard.ts` の `isPublicIpv4` (15 CIDR)。 -/
+/-- 修正前 Worker のベース判定（15 CIDR）。修正後は `Code.lean` の `workerIsPublic` が `isIpaddrExtraBlockedV4` と組み合わせる。 -/
 def workerBasePublicV4 (ip : IPv4) : Bool :=
   let b0 := ip.o0
   let b1 := ip.o1
@@ -79,7 +79,7 @@ def isIpaddrExtraBlockedV4 (ip : IPv4) : Bool :=
 def ipaddrUnicastV4 (ip : IPv4) : Bool :=
   workerBasePublicV4 ip && !isIpaddrExtraBlockedV4 ip
 
-/-- `tools/cf-browser-worker/src/url-guard.ts` の `isPublicIpv6`（非 mapped 部分）。 -/
+/-- 修正前 Worker の非 mapped IPv6 ベース判定。修正後は `Code.lean` の `workerIsPublic` が `isIpaddrExtraBlockedV6` と組み合わせる。 -/
 def workerBasePublicV6 (ip : IPv6) : Bool :=
   if ip.p0 == 0 && ip.p1 == 0 && ip.p2 == 0 && ip.p3 == 0 && ip.p4 == 0 && ip.p5 == 0 then false
   else if ip.p0 == 0x0064 && ip.p1 == 0xff9b && ip.p2 == 0 && ip.p3 == 0 && ip.p4 == 0 && ip.p5 == 0 then false

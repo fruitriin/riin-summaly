@@ -23,5 +23,5 @@
 ## オラクルの確かめ方
 
 - B1 旧反例（修正前）: `::ffff:0:127.0.0.1`（RFC 6145）、`3fff::1`（RFC 9637）、`192.175.48.1`（AS112）は `summaly` が `false`（拒否）、`legacyWorkerIsPublic` が `true`（許可）、修正後 `workerIsPublic` が `false`（拒否）を返す
-- B2 契約（正常）: 現行 `ipaddr.js` 2.4.0 下で、すべての `ip : IPv4`（$2^{32}$ 通り）に対して `summaly_ipv4_mapped_equiv` および `worker_ipv4_mapped_equiv` が成り立つ
-- B1 修正後（正常）: すべての `a : Addr`（IPv4 $2^{32}$ + IPv6 $2^{128}$）に対して `worker_agrees_with_summaly` が成り立つ
+- B2 契約（正常）: 手書きの `ipaddr.js` 2.4.0 モデル上で、すべての `ip : IPv4`（$2^{32}$ 通り）に対して `summaly_ipv4_mapped_equiv` および `worker_ipv4_mapped_equiv` が成り立つ
+- B1 修正後（正常）: `worker_agrees_with_summaly` が示すのは Worker モデルと（手書きの）ipaddr モデルの一致（定義上の一致を含む）。`ipaddr.js` 実装への忠実性は Lean の範囲外で、`test/formal-browser-render-ip-guard.test.ts`（`SpecialRanges` から境界を自動列挙するテスト）で確かめる

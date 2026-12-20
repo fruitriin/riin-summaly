@@ -1,3 +1,4 @@
+import ipaddr from 'ipaddr.js';
 import { afterEach, beforeEach, describe, expect, test } from 'vitest';
 import { isPublicIpAddress, validateBrowserRenderTargetUrl } from '@/utils/browser-render-fallback.js';
 import { validateTargetUrl } from '../tools/cf-browser-worker/src/url-guard.js';
@@ -266,6 +267,101 @@ describe('formal: browser-render IP guard (IPGUARD-WORKER-001 / IPGUARD-MAPPED-0
 					summaly: summalyOk,
 					worker: workerOk,
 				});
+			}
+		}
+
+		expect(mismatches).toEqual([]);
+	});
+
+	test('parity (dynamic SpecialRanges): ipaddr.js の全 SpecialRanges 境界で Worker と summaly の判定が一致する', () => {
+		const isCidrTuple = (value: unknown): value is [ipaddr.IPv4 | ipaddr.IPv6, number] =>
+			Array.isArray(value)
+			&& value.length === 2
+			&& (value[0] instanceof ipaddr.IPv4 || value[0] instanceof ipaddr.IPv6)
+			&& typeof value[1] === 'number';
+
+		const extractRanges = <T extends ipaddr.IPv4 | ipaddr.IPv6>(
+			proto: object,
+			guard: (addr: ipaddr.IPv4 | ipaddr.IPv6) => addr is T,
+		): Array<{ name: string; addr: T; prefixLen: number }> => {
+			const record = proto as Record<string, unknown>;
+			const specialRanges = record['SpecialRanges'];
+			if (typeof specialRanges !== 'object' || specialRanges === null) return [];
+			const out: Array<{ name: string; addr: T; prefixLen: number }> = [];
+			for (const [name, raw] of Object.entries(specialRanges as Record<string, unknown>)) {
+				const entries = isCidrTuple(raw) ? [raw] : (Array.isArray(raw) ? raw : []);
+				for (const item of entries) {
+					if (isCidrTuple(item) && guard(item[0])) {
+						out.push({ name, addr: item[0], prefixLen: item[1] });
+					}
+				}
+			}
+			return out;
+		};
+
+		const cidrBounds = (value: bigint, bits: number, prefixLen: number): bigint[] => {
+			const maxVal = (1n << BigInt(bits)) - 1n;
+			const hostBits = BigInt(bits - prefixLen);
+			const hostMask = hostBits === 0n ? 0n : (1n << hostBits) - 1n;
+			const start = value & (maxVal ^ hostMask);
+			const end = start | hostMask;
+			const candidates = [start, end];
+			if (start > 0n) candidates.push(start - 1n);
+			if (end < maxVal) candidates.push(end + 1n);
+			return candidates;
+		};
+
+		const toBigIntV4 = (addr: ipaddr.IPv4): bigint =>
+			addr.octets.reduce((acc, octet) => (acc << 8n) | BigInt(octet), 0n);
+
+		const fromBigIntV4 = (value: bigint): string => [
+			Number((value >> 24n) & 0xffn),
+			Number((value >> 16n) & 0xffn),
+			Number((value >> 8n) & 0xffn),
+			Number(value & 0xffn),
+		].join('.');
+
+		const toBigIntV6 = (addr: ipaddr.IPv6): bigint =>
+			addr.parts.reduce((acc, part) => (acc << 16n) | BigInt(part), 0n);
+
+		const fromBigIntV6 = (value: bigint): string => {
+			const parts: string[] = [];
+			for (let i = 7; i >= 0; i--) {
+				parts.push(((value >> BigInt(i * 16)) & 0xffffn).toString(16));
+			}
+			return parts.join(':');
+		};
+
+		const v4Ranges = extractRanges(ipaddr.IPv4.prototype, (a): a is ipaddr.IPv4 => a instanceof ipaddr.IPv4);
+		const v6Ranges = extractRanges(ipaddr.IPv6.prototype, (a): a is ipaddr.IPv6 => a instanceof ipaddr.IPv6);
+		expect(v4Ranges.length).toBeGreaterThan(0);
+		expect(v6Ranges.length).toBeGreaterThan(0);
+
+		const mismatches: Array<{ range: string; host: string; summaly: boolean; worker: boolean }> = [];
+
+		for (const r of v4Ranges) {
+			for (const bound of cidrBounds(toBigIntV4(r.addr), 32, r.prefixLen)) {
+				const ip = fromBigIntV4(bound);
+				for (const host of [ip, `[::ffff:${ip}]`]) {
+					const url = `https://${host}/`;
+					const summalyOk = validateBrowserRenderTargetUrl(url) !== null;
+					const workerOk = validateTargetUrl(url).ok;
+					if (summalyOk !== workerOk) {
+						mismatches.push({ range: `v4:${r.name}/${r.prefixLen}`, host, summaly: summalyOk, worker: workerOk });
+					}
+				}
+			}
+		}
+
+		for (const r of v6Ranges) {
+			for (const bound of cidrBounds(toBigIntV6(r.addr), 128, r.prefixLen)) {
+				const host = `[${fromBigIntV6(bound)}]`;
+				const url = `https://${host}/`;
+				const summalyOk = validateBrowserRenderTargetUrl(url) !== null;
+				const workerOk = validateTargetUrl(url).ok;
+				if (summalyOk !== workerOk) {
+					mismatches.push({ range: `v6:${r.name}/${r.prefixLen}`, host, summaly: summalyOk, worker: workerOk });
+				}
 			}
 		}
 
