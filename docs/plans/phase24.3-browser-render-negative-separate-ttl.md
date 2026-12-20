@@ -29,3 +29,11 @@
 ## 検証
 
 `pnpm typecheck` / `pnpm eslint` / `pnpm build` / `SKIP_NETWORK_TEST=true pnpm test`（特に `test/browser-render-fallback.test.ts`・`test/browser-render-negative-store.test.ts`・`test/browser-render-negative-race.test.ts`）、および `fm-tlc formal/browser-render-negative/spec/NegCache.tla -c fixed.cfg --expect ok`
+
+## 完了状況（2026-12-20）
+
+- 完了。1985954（一時的な期限 `tempExpiresAt` の分離・4 か所の修正・形式検証と再現テストの取り込み）と f9aba4f（レビュー対応）。Antigravity とのペア開発で実装し、Claude が Stage 2 レビュー、phase21〜23 の実装セッションがデグレ確認（デグレなし。守る設計意図 4 項目はすべて保たれている）
+- SQLite のテーブル（v2）は変更していない。計画書の「v1」は起票時の誤記で、ベースの時点ですでに v2 だった
+- 形式検証: TLC fixed 934 状態で違反なし。O2 はゴースト変数で「長い窓 1 つにつき段階は 1 回だけ進む」に強め、no-dedup の mutant で破れることを確認した
+- レビュー対応（Low）: `markBrowserRenderHostNegative` の既定 TTL を 10 分に、早期 return の防御分岐にコメント、LEDGER の範囲と限界に 2 行
+- 記録のみ: 旧バージョンが clear で `expires_at` に 10 分の期限を書いた行があると、更新直後の最大 10 分だけ段階が進まないことがある（影響ごく小）
