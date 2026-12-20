@@ -3,6 +3,7 @@ import { debuglog } from 'node:util';
 import got, * as Got from 'got';
 import ipaddr from 'ipaddr.js';
 import type { IPv4, IPv6 } from 'ipaddr.js';
+import type { BrowserRenderNegativeRecord, BrowserRenderNegativeStore } from '@/utils/browser-render-negative-store.js';
 import { getEffectiveAgent, isExternalAgentSet } from '@/utils/got.js';
 import { generateHmacSignature } from '@/utils/proxy-fallback.js';
 
@@ -39,6 +40,9 @@ export interface BrowserRenderFetchOptions {
 export const DEFAULT_BROWSER_RENDER_TIMEOUT_MS = 15_000;
 export const DEFAULT_BROWSER_RENDER_DAILY_SECONDS = 480;
 export const DEFAULT_BROWSER_RENDER_NEGATIVE_TTL_MS = 24 * 60 * 60 * 1000;
+/** 救えなかった回数ごとに TTL を 4 倍にする (1 日 → 4 日 → 16 日 → 上限 30 日)。 */
+export const BROWSER_RENDER_UNRESCUABLE_TTL_FACTOR = 4;
+export const MAX_BROWSER_RENDER_UNRESCUABLE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 export const DEFAULT_BROWSER_RENDER_FAILURE_NEGATIVE_TTL_MS = 10 * 60 * 1000;
 export const DEFAULT_BROWSER_RENDER_MAX_RESPONSE_BYTES = 512 * 1024;
 export const DEFAULT_BROWSER_RENDER_MAX_QUEUE_WAIT_MS = 3_000;
@@ -80,7 +84,12 @@ let rateLimitedUntil = 0;
 let queuedCount = 0;
 let serialQueue: Promise<void> = Promise.resolve();
 const inFlightByUrl = new Map<string, Promise<BrowserRenderResult | null>>();
-const negativeHostCache = new Map<string, number>();
+/**
+ * ホストごとのネガティブキャッシュ。期限が切れても `strikes` (救えなかった回数) は残し、
+ * 次に救えなかったときの TTL の段階に使う。件数は `MAX_NEGATIVE_CACHE_ENTRIES` で抑える。
+ */
+const negativeHostCache = new Map<string, Readonly<BrowserRenderNegativeRecord>>();
+let negativeStore: BrowserRenderNegativeStore | null = null;
 
 function logFailure(info: BrowserRenderFailureLog, hook?: (info: BrowserRenderFailureLog) => void): void {
 	const sanitized: BrowserRenderFailureLog = {
@@ -206,17 +215,52 @@ export function validateBrowserRenderTargetUrl(rawUrl: string): URL | null {
 	return parsed;
 }
 
-export function isBrowserRenderHostNegative(hostname: string, nowMs = Date.now()): boolean {
-	const key = normalizeHost(hostname);
-	const expiresAt = negativeHostCache.get(key);
-	if (expiresAt === undefined) return false;
-	if (nowMs >= expiresAt) {
-		negativeHostCache.delete(key);
-		return false;
-	}
-	return true;
+/**
+ * 救えなかったホストを再起動後も覚えておくストアを登録する。登録したストアの close は呼び出し側の責任とする。
+ * ストアはモジュールで 1 つだけで、1 プロセスから使う前提とする (複数プロセスで同じファイルを共有すると、
+ * メモリ上の記録が優先されるため、ほかのプロセスが書いた回数を反映しない)。
+ */
+export function setBrowserRenderNegativeStore(store: BrowserRenderNegativeStore): void {
+	negativeStore = store;
 }
 
+/** `store` がいま登録されているストアのときだけ外す。別の Fastify インスタンスのストアを外さないため。 */
+export function clearBrowserRenderNegativeStore(store: BrowserRenderNegativeStore): void {
+	if (negativeStore === store) negativeStore = null;
+}
+
+function lookupNegativeRecord(key: string): Readonly<BrowserRenderNegativeRecord> | undefined {
+	const cached = negativeHostCache.get(key);
+	if (cached !== undefined) {
+		// 参照のたびに末尾へ移し、よく当たる記録を追い出しにくくする
+		negativeHostCache.delete(key);
+		negativeHostCache.set(key, cached);
+		return cached;
+	}
+	const stored = negativeStore?.get(key) ?? null;
+	if (stored == null) return undefined;
+	rememberNegativeRecord(key, stored);
+	return stored;
+}
+
+function rememberNegativeRecord(key: string, record: Readonly<BrowserRenderNegativeRecord>): void {
+	if (negativeHostCache.has(key)) {
+		negativeHostCache.delete(key);
+	} else if (negativeHostCache.size >= MAX_NEGATIVE_CACHE_ENTRIES) {
+		const oldest = negativeHostCache.keys().next().value;
+		if (oldest !== undefined) negativeHostCache.delete(oldest);
+	}
+	negativeHostCache.set(key, record);
+}
+
+export function isBrowserRenderHostNegative(hostname: string, nowMs = Date.now()): boolean {
+	const record = lookupNegativeRecord(normalizeHost(hostname));
+	return record !== undefined && nowMs < record.expiresAt;
+}
+
+/**
+ * Worker の失敗など、一時的な理由でホストを短時間外す。救えなかった回数は増やさず、ストアにも書かない。
+ */
 export function markBrowserRenderHostNegative(
 	hostname: string,
 	nowMs = Date.now(),
@@ -224,15 +268,55 @@ export function markBrowserRenderHostNegative(
 ): void {
 	const key = normalizeHost(hostname);
 	if (key === '') return;
-	const existing = negativeHostCache.get(key) ?? 0;
-	const nextExpires = Math.max(existing, nowMs + ttlMs);
-	if (negativeHostCache.has(key)) {
+	const existing = lookupNegativeRecord(key);
+	rememberNegativeRecord(key, {
+		expiresAt: Math.max(existing?.expiresAt ?? 0, nowMs + ttlMs),
+		strikes: existing?.strikes ?? 0,
+	});
+}
+
+/**
+ * 描画しても中身が取れなかったホストを外す。救えなかった回数に応じて TTL を伸ばし、ストアにも書く。
+ * 戻り値は設定した TTL (ミリ秒)。
+ *
+ * 回数を増やすのは、前の記録の期限が切れているときだけにする。同じホストの URL がキューに並んで
+ * 続けて描画されたとき、1 回の事象で TTL の段階が 2 段進まないようにするため。
+ */
+export function markBrowserRenderHostUnrescuable(hostname: string, nowMs = Date.now()): number {
+	const key = normalizeHost(hostname);
+	if (key === '') return 0;
+	const existing = lookupNegativeRecord(key);
+	const stillActive = existing !== undefined && existing.strikes > 0 && nowMs < existing.expiresAt;
+	if (stillActive) return existing.expiresAt - nowMs;
+	const strikes = (existing?.strikes ?? 0) + 1;
+	const ttlMs = Math.min(
+		DEFAULT_BROWSER_RENDER_NEGATIVE_TTL_MS * BROWSER_RENDER_UNRESCUABLE_TTL_FACTOR ** (strikes - 1),
+		MAX_BROWSER_RENDER_UNRESCUABLE_TTL_MS,
+	);
+	const record = { expiresAt: Math.max(existing?.expiresAt ?? 0, nowMs + ttlMs), strikes };
+	rememberNegativeRecord(key, record);
+	negativeStore?.put(key, record, nowMs);
+	debugLog('unrescuable host strikes=%d ttl_ms=%d', strikes, ttlMs);
+	return ttlMs;
+}
+
+/**
+ * 描画で救えたホストの「救えなかった回数」を 0 に戻す。期限は残す: 同じホストのほかの URL が並行して
+ * 救えなかった場合に、その期限まで消して描画を再開しないため。
+ */
+export function clearBrowserRenderHostStrikes(hostname: string, nowMs = Date.now()): void {
+	const key = normalizeHost(hostname);
+	if (key === '') return;
+	const existing = lookupNegativeRecord(key);
+	if (existing === undefined || existing.strikes === 0) return;
+	if (nowMs < existing.expiresAt) {
+		const record = { expiresAt: existing.expiresAt, strikes: 0 };
+		rememberNegativeRecord(key, record);
+		negativeStore?.put(key, record, nowMs);
+	} else {
 		negativeHostCache.delete(key);
-	} else if (negativeHostCache.size >= MAX_NEGATIVE_CACHE_ENTRIES) {
-		const oldest = negativeHostCache.keys().next().value;
-		if (oldest !== undefined) negativeHostCache.delete(oldest);
+		negativeStore?.delete(key);
 	}
-	negativeHostCache.set(key, nextExpires);
 }
 
 export function getBrowserRenderDailyUsage(nowMs = Date.now()): DailyUsageState {

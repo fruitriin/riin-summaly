@@ -12,7 +12,10 @@ import { SummalyPlugin as _SummalyPlugin } from '@/iplugin.js';
 import { general, parseGeneral, type GeneralScrapingOptions } from '@/general.js';
 import {
 	fetchBrowserRenderHead,
-	markBrowserRenderHostNegative,
+	clearBrowserRenderHostStrikes,
+	markBrowserRenderHostUnrescuable,
+	clearBrowserRenderNegativeStore,
+	setBrowserRenderNegativeStore,
 	type BrowserRenderConfig,
 } from '@/utils/browser-render-fallback.js';
 import { DEFAULT_BOT_UA, DEFAULT_OPERATION_TIMEOUT, DEFAULT_RESPONSE_TIMEOUT, assertPublicIpResponse, getEffectiveAgent, isFinalError, setAgent } from '@/utils/got.js';
@@ -39,6 +42,7 @@ import {
 } from '@/utils/domain-strategy-cache.js';
 import { buildCacheKey, stripTrackingParams } from '@/utils/cache-key.js';
 import { DEFAULT_SQLITE_CACHE_MAX_ENTRIES, SqliteSummaryCache } from '@/utils/sqlite-cache.js';
+import { BrowserRenderNegativeStore } from '@/utils/browser-render-negative-store.js';
 
 // 公開型として再 export（消費者が SerializableError['category'] でなく直接の名前で参照できるよう）
 export type { SummalyErrorCategory };
@@ -585,7 +589,7 @@ async function tryBrowserRenderFallback(
 	if (rendered == null) return null;
 
 	if (rendered.headHtml.trim() === '') {
-		markBrowserRenderHostNegative(parsedUrl.hostname);
+		markBrowserRenderHostUnrescuable(parsedUrl.hostname);
 		return null;
 	}
 
@@ -606,7 +610,7 @@ async function tryBrowserRenderFallback(
 	}
 
 	if (renderedSummary == null) {
-		markBrowserRenderHostNegative(parsedUrl.hostname);
+		markBrowserRenderHostUnrescuable(parsedUrl.hostname);
 		return null;
 	}
 
@@ -615,9 +619,10 @@ async function tryBrowserRenderFallback(
 		url: actualUrl,
 	});
 	if (isThinSummary(renderedResult) || (afterFetchError && !hasRichContent(renderedResult))) {
-		markBrowserRenderHostNegative(parsedUrl.hostname);
+		markBrowserRenderHostUnrescuable(parsedUrl.hostname);
 		return null;
 	}
+	clearBrowserRenderHostStrikes(parsedUrl.hostname);
 	return renderedResult;
 }
 
@@ -1168,10 +1173,26 @@ export default function (fastify: FastifyInstance, options: SummalyOptions, done
 	SqliteSummaryCache.open<CacheEntry>({
 		path: sqliteCachePath,
 		maxEntries: options.sqliteCacheMaxEntries ?? DEFAULT_SQLITE_CACHE_MAX_ENTRIES,
-	}).then((sqliteCache) => {
+	}).then(async (sqliteCache) => {
+		let negativeStore: BrowserRenderNegativeStore | null = null;
 		try {
+			// Browser Run で救えなかったホストを再起動後も外しておく (費用の上限を守るため)。
+			// L2 キャッシュを開いたあとに開くのは、L2 キャッシュがファイルの作成と WAL の設定を受け持つため
+			if (options.browserRender?.enabled === true && sqliteCache.isOperational) {
+				const store = await BrowserRenderNegativeStore.open(sqliteCachePath);
+				negativeStore = store;
+				setBrowserRenderNegativeStore(store);
+				fastify.addHook('onClose', async () => {
+					clearBrowserRenderNegativeStore(store);
+					store.close();
+				});
+			}
 			setup(sqliteCache);
 		} catch (e) {
+			if (negativeStore != null) {
+				clearBrowserRenderNegativeStore(negativeStore);
+				negativeStore.close();
+			}
 			sqliteCache.close();
 			done(e instanceof Error ? e : new Error(String(e)));
 			return;
