@@ -29,3 +29,9 @@
 
 - 抑制を URL 単位にする変更（ドメインへの質問として LEDGER に残す）
 - `championCause` 優先で呼び出し元に 404 でなく 403 が返る挙動（仕様か未確認。今回は触らない）
+
+## 完了状況（2026-12-20）
+
+- 完了。e35cfe5（got.ts の抑制条件・形式検証の取り込み・回帰テスト）と f3a41fd（レビュー対応）。Antigravity とのペア開発で実装し、Claude が Stage 2 レビュー、phase21〜23 の実装セッションがデグレ確認（デグレなし）
+- レビュー対応（Medium）: proxy・curl_cffi・home_relay 経由で content-type が空のレスポンスが `unsupported_type`（確定的な失敗）に分類されていたため、修正後はブロック型ホストが抑制されなくなるところだった。`categorizeError` で got 経由と同じ `bot_blocked` に寄せた
+- 記録のみ（Low）: challenger だけ `tls_error` のホストは抑制されなくなる（fan-out が増える側に倒れるので許容）。「抑制中は TTL を延長しない」は既存テストで固定できていない（以前からの弱点）
