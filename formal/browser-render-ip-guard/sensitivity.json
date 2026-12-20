@@ -1,0 +1,42 @@
+{
+  "baseline": {
+    "cmd": "cd lean && lake build && fm-lean-axioms . IpGuard && fm-escapes ."
+  },
+  "classes": [
+    {
+      "class": "B1: Worker と summaly の予約 IP 判定不一致（RFC 6145 / AS112 等）",
+      "mutants": [
+        {
+          "name": "lean/drop_extra_blocked_v6",
+          "cmd": "fm-mutate lean/IpGuard/Code.lean --after 'def workerIsPublic' --from 'workerBasePublicV6 v6 && !isIpaddrExtraBlockedV6 v6' --to 'workerBasePublicV6 v6' -- bash -c 'cd lean && lake build'",
+          "detectWhen": { "exit": [1], "output": "Proof\\.lean:\\d+:\\d+" }
+        }
+      ]
+    },
+    {
+      "class": "B2: summaly 側の IPv4 と IPv4-mapped IPv6 の判定不一致",
+      "mutants": [
+        {
+          "name": "lean/skip_mapped_extract",
+          "cmd": "fm-mutate lean/IpGuard/Code.lean --after 'def summalyIsPublic' --from 'ipaddrUnicastV4 (extractIPv4 v6)' --to 'true' -- bash -c 'cd lean && lake build'",
+          "detectWhen": { "exit": [1], "output": "Proof\\.lean:\\d+:\\d+" }
+        }
+      ]
+    },
+    {
+      "class": "B3: 証明の抜け道（sorry や独自 axiom で通した緑）",
+      "mutants": [
+        {
+          "name": "lean/sorry",
+          "cmd": "fm-mutate lean/IpGuard/Proof.lean --from 'theorem summaly_ipv4_mapped_equiv (ip : IPv4) :\n    summalyIsPublic (.v6 (toIPv4Mapped ip)) = summalyIsPublic (.v4 ip) := by\n  simp [summalyIsPublic, isIPv4Mapped_toIPv4Mapped, extract_toIPv4Mapped]\n  exact fun hu => not_6to4_of_ipaddrUnicastV4 ip hu' --to 'theorem summaly_ipv4_mapped_equiv (ip : IPv4) :\n    summalyIsPublic (.v6 (toIPv4Mapped ip)) = summalyIsPublic (.v4 ip) := by\n  sorry' -- bash -c 'cd lean && lake build && fm-lean-axioms . IpGuard'",
+          "detectWhen": { "exit": [1], "output": "sorryAx" }
+        },
+        {
+          "name": "lean/axiom",
+          "cmd": "fm-mutate lean/IpGuard/Proof.lean --from 'theorem summaly_ipv4_mapped_equiv (ip : IPv4) :\n    summalyIsPublic (.v6 (toIPv4Mapped ip)) = summalyIsPublic (.v4 ip) := by\n  simp [summalyIsPublic, isIPv4Mapped_toIPv4Mapped, extract_toIPv4Mapped]\n  exact fun hu => not_6to4_of_ipaddrUnicastV4 ip hu' --to 'axiom cheat_mapped (ip : IPv4) : summalyIsPublic (.v6 (toIPv4Mapped ip)) = summalyIsPublic (.v4 ip)\n\ntheorem summaly_ipv4_mapped_equiv (ip : IPv4) :\n    summalyIsPublic (.v6 (toIPv4Mapped ip)) = summalyIsPublic (.v4 ip) := cheat_mapped ip' -- bash -c 'cd lean && lake build && fm-lean-axioms . IpGuard'",
+          "detectWhen": { "exit": [1], "output": "IpGuard\\.cheat_mapped" }
+        }
+      ]
+    }
+  ]
+}

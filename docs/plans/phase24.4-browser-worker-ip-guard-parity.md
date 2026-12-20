@@ -23,3 +23,7 @@
 ## 検証
 
 `pnpm typecheck` / `pnpm eslint` / `pnpm build` / `SKIP_NETWORK_TEST=true pnpm test`、Worker のテスト、`lake build` と `fm-lean-axioms . IpGuard`
+
+## 運用者の作業
+
+`tools/cf-browser-worker/` の変更を本番反映するための Worker 再デプロイ（`wrangler deploy`）は `honban-ops` のセッションが行う。

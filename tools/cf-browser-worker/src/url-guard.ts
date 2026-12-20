@@ -49,8 +49,11 @@ const BLOCKED_IPV4_CIDRS: ReadonlyArray<readonly [string, number]> = [
 	['172.16.0.0', 12],
 	['192.0.0.0', 24],
 	['192.0.2.0', 24],
+	['192.31.196.0', 24],
+	['192.52.193.0', 24],
 	['192.88.99.0', 24],
 	['192.168.0.0', 16],
+	['192.175.48.0', 24],
 	['198.18.0.0', 15],
 	['198.51.100.0', 24],
 	['203.0.113.0', 24],
@@ -127,6 +130,10 @@ function isPublicIpv6(groups: number[]): boolean {
 		const embedded = ((g6 << 16) | g7) >>> 0;
 		return isPublicIpv4(embedded);
 	}
+	// ::ffff:0:0:0/96 (RFC 6145 IPv4-translated IPv6)
+	if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0xffff && g5 === 0) {
+		return false;
+	}
 	// 64:ff9b::/96 (NAT64 well-known prefix)
 	if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
 		return false;
@@ -137,6 +144,8 @@ function isPublicIpv6(groups: number[]): boolean {
 	}
 	// 100::/64 (discard-only)
 	if (g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0) return false;
+	// 2001::/23 (IETF protocol assignments: Teredo / benchmarking / AMT / AS112-v6 / ORCHID / Drone Remote ID)
+	if (g0 === 0x2001 && (g1 & 0xfe00) === 0x0000) return false;
 	// 2001:10::/28 (ORCHID)
 	if (g0 === 0x2001 && (g1 & 0xfff0) === 0x0010) return false;
 	// 2001:20::/28 (ORCHIDv2)
@@ -147,6 +156,12 @@ function isPublicIpv6(groups: number[]): boolean {
 	if (g0 === 0x2001 && g1 === 0x0000) return false;
 	// 2002::/16 (6to4)
 	if (g0 === 0x2002) return false;
+	// 2620:4f:8000::/48 (RFC 7534 Direct Delegation AS112-v6)
+	if (g0 === 0x2620 && g1 === 0x004f && g2 === 0x8000) return false;
+	// 3fff::/20 (RFC 9637 documentation)
+	if (g0 === 0x3fff && (g1 & 0xf000) === 0x0000) return false;
+	// 5f00::/16 (RFC 9602 SRv6)
+	if (g0 === 0x5f00) return false;
 	// fc00::/7 (ULA)
 	if ((g0 & 0xfe00) === 0xfc00) return false;
 	// fe80::/10 (link-local)

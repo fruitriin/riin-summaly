@@ -1,0 +1,5 @@
+name = "ipguard"
+defaultTargets = ["IpGuard"]
+
+[[lean_lib]]
+name = "IpGuard"

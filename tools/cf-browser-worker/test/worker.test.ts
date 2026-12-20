@@ -156,9 +156,39 @@ describe('url-guard', () => {
 			'https://[64:ff9b::c0a8:101]/',
 			'https://[64:ff9b:1::1]/',
 			'https://[2001:db8::1]/',
+			'https://192.31.196.1/',
+			'https://192.52.193.1/',
+			'https://192.175.48.1/',
+			'https://[::ffff:192.31.196.1]/',
+			'https://[::ffff:192.52.193.1]/',
+			'https://[::ffff:192.175.48.1]/',
+			'https://[::ffff:0:127.0.0.1]/',
+			'https://[::ffff:0:169.254.169.254]/',
+			'https://[2001:2::1]/',
+			'https://[2001:3::1]/',
+			'https://[2001:4:112::1]/',
+			'https://[2001:30::1]/',
+			'https://[2001:1ff:ffff::1]/',
+			'https://[2620:4f:8000::1]/',
+			'https://[3fff::1]/',
+			'https://[3fff:fff::1]/',
+			'https://[5f00::1]/',
 		];
 		for (const url of rejected) {
 			expect(validateTargetUrl(url).ok, url).toBe(false);
+		}
+
+		const allowed = [
+			'https://192.31.197.1/',
+			'https://192.52.194.1/',
+			'https://192.175.49.1/',
+			'https://[2001:200::1]/',
+			'https://[2620:4f:8001::1]/',
+			'https://[3fff:1000::1]/',
+			'https://[5f01::1]/',
+		];
+		for (const url of allowed) {
+			expect(validateTargetUrl(url).ok, url).toBe(true);
 		}
 	});
 });
