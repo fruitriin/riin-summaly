@@ -11,13 +11,16 @@ import { SummalyResult as _SummalyResult } from '@/summary.js';
 import { SummalyPlugin as _SummalyPlugin } from '@/iplugin.js';
 import { general, parseGeneral, type GeneralScrapingOptions } from '@/general.js';
 import {
+	DEFAULT_BROWSER_RENDER_MAX_QUEUE_WAIT_MS,
 	fetchBrowserRenderHead,
 	clearBrowserRenderHostStrikes,
 	markBrowserRenderHostUnrescuable,
 	clearBrowserRenderNegativeStore,
 	isBrowserRenderFetchErrorEnabled,
+	isBrowserRenderHostNegative,
 	recordBrowserRenderFetchError,
 	setBrowserRenderNegativeStore,
+	withBrowserRenderHostLock,
 	type BrowserRenderConfig,
 } from '@/utils/browser-render-fallback.js';
 import { DEFAULT_BOT_UA, DEFAULT_OPERATION_TIMEOUT, DEFAULT_RESPONSE_TIMEOUT, assertPublicIpResponse, getEffectiveAgent, isFinalError, setAgent } from '@/utils/got.js';
@@ -619,52 +622,66 @@ async function tryBrowserRenderFallback(
 	scrapingOptions: GeneralScrapingOptions,
 	afterFetchError = false,
 ): Promise<SummalyResult | null> {
-	if (afterFetchError) {
-		if (!isBrowserRenderFetchErrorEnabled(cfg)) return null;
-		if (!recordBrowserRenderFetchError(parsedUrl.hostname)) return null;
-	}
-	const rendered = await fetchBrowserRenderHead(actualUrl, cfg, {
-		trigger: afterFetchError ? 'fetch_error' : 'thin',
+	if (!cfg.enabled || cfg.secret === '' || cfg.url === '') return null;
+	if (afterFetchError && !isBrowserRenderFetchErrorEnabled(cfg)) return null;
+
+	const startedAt = Date.now();
+	const lockWaitMs = Math.min(DEFAULT_BROWSER_RENDER_MAX_QUEUE_WAIT_MS, cfg.timeoutMs);
+
+	return await withBrowserRenderHostLock(parsedUrl.hostname, lockWaitMs, async () => {
+		const remainingTimeoutMs = cfg.timeoutMs - Math.max(0, Date.now() - startedAt);
+		if (remainingTimeoutMs <= 0) return null;
+
+		if (afterFetchError) {
+			if (!recordBrowserRenderFetchError(parsedUrl.hostname)) return null;
+		} else if (isBrowserRenderHostNegative(parsedUrl.hostname)) {
+			return null;
+		}
+
+		const effectiveCfg = remainingTimeoutMs === cfg.timeoutMs ? cfg : { ...cfg, timeoutMs: remainingTimeoutMs };
+		const rendered = await fetchBrowserRenderHead(actualUrl, effectiveCfg, {
+			trigger: afterFetchError ? 'fetch_error' : 'thin',
+		});
+		if (rendered == null) return null;
+
+		if (rendered.headHtml.trim() === '') {
+			markBrowserRenderHostUnrescuable(parsedUrl.hostname);
+			return null;
+		}
+
+		let renderedSummary: Awaited<ReturnType<typeof general>>;
+		try {
+			const $ = cheerio.load(rendered.headHtml);
+			const syntheticRes = {
+				$,
+				response: {
+					headers: {},
+					statusCode: rendered.status,
+					url: rendered.finalUrl,
+				},
+			} as unknown as Parameters<typeof parseGeneral>[1];
+			renderedSummary = await parseGeneral(new URL(rendered.finalUrl), syntheticRes, scrapingOptions);
+		} catch {
+			markBrowserRenderHostUnrescuable(parsedUrl.hostname);
+			return null;
+		}
+
+		if (renderedSummary == null) {
+			markBrowserRenderHostUnrescuable(parsedUrl.hostname);
+			return null;
+		}
+
+		sanitizeSummaryUrls(renderedSummary);
+		const renderedResult = Object.assign(renderedSummary, {
+			url: actualUrl,
+		});
+		if (isThinSummary(renderedResult) || (afterFetchError && !hasRichContent(renderedResult))) {
+			markBrowserRenderHostUnrescuable(parsedUrl.hostname);
+			return null;
+		}
+		clearBrowserRenderHostStrikes(parsedUrl.hostname);
+		return renderedResult;
 	});
-	if (rendered == null) return null;
-
-	if (rendered.headHtml.trim() === '') {
-		markBrowserRenderHostUnrescuable(parsedUrl.hostname);
-		return null;
-	}
-
-	let renderedSummary: Awaited<ReturnType<typeof general>>;
-	try {
-		const $ = cheerio.load(rendered.headHtml);
-		const syntheticRes = {
-			$,
-			response: {
-				headers: {},
-				statusCode: rendered.status,
-				url: rendered.finalUrl,
-			},
-		} as unknown as Parameters<typeof parseGeneral>[1];
-		renderedSummary = await parseGeneral(new URL(rendered.finalUrl), syntheticRes, scrapingOptions);
-	} catch {
-		markBrowserRenderHostUnrescuable(parsedUrl.hostname);
-		return null;
-	}
-
-	if (renderedSummary == null) {
-		markBrowserRenderHostUnrescuable(parsedUrl.hostname);
-		return null;
-	}
-
-	sanitizeSummaryUrls(renderedSummary);
-	const renderedResult = Object.assign(renderedSummary, {
-		url: actualUrl,
-	});
-	if (isThinSummary(renderedResult) || (afterFetchError && !hasRichContent(renderedResult))) {
-		markBrowserRenderHostUnrescuable(parsedUrl.hostname);
-		return null;
-	}
-	clearBrowserRenderHostStrikes(parsedUrl.hostname);
-	return renderedResult;
 }
 
 /**

@@ -93,6 +93,7 @@ let rateLimitedUntil = 0;
 let queuedCount = 0;
 let serialQueue: Promise<void> = Promise.resolve();
 const inFlightByUrl = new Map<string, Promise<BrowserRenderResult | null>>();
+const hostLocks = new Map<string, Promise<void>>();
 interface CachedBrowserRenderNegativeRecord extends BrowserRenderNegativeRecord {
 	tempExpiresAt: number;
 }
@@ -466,7 +467,68 @@ export function resetBrowserRenderState(): void {
 	queuedCount = 0;
 	serialQueue = Promise.resolve();
 	inFlightByUrl.clear();
+	hostLocks.clear();
 	negativeHostCache.clear();
+}
+
+/**
+ * ホスト単位の排他ロックを取得して `fn` を実行する。
+ * 同じホストで先行処理が進行中なら完了を待ち、`waitTimeoutMs` を超えたら `fn` を実行せず `null` を返す。
+ * 例外やタイムアウトが起きても先行処理の完了後に必ずロックを解放し、他ホストの処理はブロックしない。
+ */
+export async function withBrowserRenderHostLock<T>(
+	hostname: string,
+	waitTimeoutMs: number,
+	fn: () => Promise<T>,
+	onTimeout?: () => void,
+): Promise<T | null> {
+	const key = normalizeHost(hostname);
+	if (key === '') return await fn();
+
+	const prev = hostLocks.get(key);
+	let release!: () => void;
+	const current = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	const tail = prev !== undefined ? prev.then(() => current) : current;
+	hostLocks.set(key, tail);
+
+	const cleanupTail = (): void => {
+		if (hostLocks.get(key) === tail) {
+			hostLocks.delete(key);
+		}
+	};
+
+	if (prev !== undefined) {
+		if (waitTimeoutMs <= 0) {
+			release();
+			void tail.finally(cleanupTail);
+			onTimeout?.();
+			return null;
+		}
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const acquired = await Promise.race([
+			prev.then(() => true),
+			new Promise<boolean>((resolve) => {
+				timer = setTimeout(() => resolve(false), waitTimeoutMs);
+			}),
+		]);
+		if (timer !== undefined) clearTimeout(timer);
+		if (!acquired) {
+			// タイムアウトした待機者は即座に自分のスロットを解放し、先行完了後に後続へ引き継ぐ
+			release();
+			void tail.finally(cleanupTail);
+			onTimeout?.();
+			return null;
+		}
+	}
+
+	try {
+		return await fn();
+	} finally {
+		release();
+		cleanupTail();
+	}
 }
 
 function canAttemptRender(
@@ -793,6 +855,11 @@ export async function fetchBrowserRenderHead(
 		if (waitTimer !== undefined) {
 			clearTimeout(waitTimer);
 			waitTimer = undefined;
+		}
+		if (!canAttemptRender(parsedTarget.hostname, cfg, nowFn(), trigger)) {
+			logFailure({ reason: 'skipped_before_execute' }, options?.onFailureLog);
+			finish(null);
+			return;
 		}
 		try {
 			const res = await executeRenderRequest(parsedTarget, cfg, jobDeadline, nowFn, options);
