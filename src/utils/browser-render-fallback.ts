@@ -338,7 +338,7 @@ export function isBrowserRenderHostNegative(hostname: string, nowMs = Date.now()
 export function markBrowserRenderHostNegative(
 	hostname: string,
 	nowMs = Date.now(),
-	ttlMs = DEFAULT_BROWSER_RENDER_NEGATIVE_TTL_MS,
+	ttlMs = DEFAULT_BROWSER_RENDER_FAILURE_NEGATIVE_TTL_MS,
 ): void {
 	const key = normalizeHost(hostname);
 	if (key === '') return;
@@ -365,6 +365,7 @@ export function markBrowserRenderHostUnrescuable(hostname: string, nowMs = Date.
 	const existing = lookupNegativeRecord(key);
 	const stillActive = existing !== undefined && existing.strikes > 0 && nowMs < existing.expiresAt;
 	if (stillActive) {
+		// 1 プロセス内の通常の順序では通らず、SQLite の既存行に残った firstErrorAt を消すための防御
 		if (existing.firstErrorAt !== null) {
 			const persisted: BrowserRenderNegativeRecord = {
 				expiresAt: existing.expiresAt,

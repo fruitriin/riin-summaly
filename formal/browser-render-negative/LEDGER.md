@@ -49,3 +49,5 @@
 - 長い窓を 1 bit で抽象化しているため、実際の TTL 値（1 日 → 4 日 → 16 日 → 30 日）の計算はユニットテスト（`test/browser-render-negative-race.test.ts`）で補っている
 - `clearBrowserRenderHostStrikes` との順序（救えた URL と救えなかった URL が同じ期間に混ざる）は、JSDoc の「期限は残す」の意図どおりとみなしてオラクルに入れていない
 - LRU（2,000 件）からの追い出しと SQLite からの読み戻し、複数プロセスでの共有、日次上限・429 のクールダウンはモデルに入れていない
+- `recordBrowserRenderFetchError`（`firstErrorAt` と 2 回目から描画の判定）はモデルに入れていない
+- `markBrowserRenderHostUnrescuable` の早期 return 時に残存 `firstErrorAt` を `null` に戻す防御はモデルに入れていない（ユニットテストで補っている）
