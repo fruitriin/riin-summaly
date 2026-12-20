@@ -476,7 +476,9 @@ async function fetchResponse(
 			//   延長しない (sliding 化すると「後から一部経路だけ復活」を TTL 失効後の 1 burst で
 			//   再発見できなくなる) ことをどちらか一方の regress からも守る
 			// - `!allGateFailed`: config 不備の中立状態は host の生死と無関係
-			if (err.hedgeFired && !suppressed && !allGateFailed && suppressHost != null) {
+			// - `!hasFinalCause`: 404 / 410 / unsupported_type 等の URL 単位の確定エラーを含む場合はホスト障害ではないため抑制しない
+			const hasFinalCause = err.causes.some((c) => isFinalError(c.error));
+			if (err.hedgeFired && !suppressed && !allGateFailed && !hasFinalCause && suppressHost != null) {
 				const all429 = err.causes.length > 0 && err.causes.every((c) =>
 					c.error instanceof Error && /^\s*429/.test(c.error.message),
 				);
