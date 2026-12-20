@@ -63,7 +63,7 @@ phase 番号は **着手順**（数値が小さいほど先）。同じ大番号
 | — | 22.2 | [docs/plans/phase22.2-curl-cffi-daemon-and-impersonate.md](docs/plans/phase22.2-curl-cffi-daemon-and-impersonate.md) — `fetch.py` の `CURLOPT_RESOLVE` IP 固定＋impersonate 更新＋HTTP/1.1 フォールバック、および `tools/curl-cffi-fetcher` 常駐デーモン化（UDS `http://unix:` / TCP、v2 HMAC＋nonce 認証） | M〜L | 完了 (2026-12-20、レビューで非 loopback の secret 必須化・スローロリス対策・環境変数プロキシ無効化・IDN の punycode 化を追加。959 件 + Python 18 件 pass) |
 | — | 22.3 | [docs/plans/phase22.3-sqlite-persistent-cache.md](docs/plans/phase22.3-sqlite-persistent-cache.md) — Node 標準 `node:sqlite` によるオプトイン L2 永続キャッシュ（`[summaly.cache].sqlitePath`、デフォルト無効、遅延バッチ書き込み、`inMemory = false` 単独動作対応） | M | 完了 (2026-12-20、レビューで setup() 例外時の done 漏れ・ファイル権限 0600・スキーマ版管理を追加。933 件 pass) |
 | — | 23.1 | [docs/plans/phase23.1-home-relay-egress.md](docs/plans/phase23.1-home-relay-egress.md) — 自宅回線リレー経路（`[scraping.home_relay]`、**デフォルト `enabled = false`**）。phase22.2 デーモン＋`CURLOPT_RESOLVE`＋v2 HMAC＋動的 WAN IP / IPv6 プレフィックス拒否で fail mode J を救援 | M〜L | 完了（2026-12-20、4d30d03..ddd0c92。自宅側の実機セットアップは運用者の作業） |
-| — | 23.2 | [docs/plans/phase23.2-cf-browser-rendering-fallback.md](docs/plans/phase23.2-cf-browser-rendering-fallback.md) — Cloudflare Browser Rendering フォールバック（`[scraping.browser_render]`、**デフォルト `enabled = false`**）。HTTP 200 + thin 時のみ `<head>` 描画（Worker 側 Durable Object によるブラウザ時間の日次上限＋完了時 phase15.1 取り下げ） | M〜L | 完了（2026-12-20、b4e3dda..8a4daea。Worker のデプロイと本番での確認は運用者の作業） |
+| — | 23.2 | [docs/plans/phase23.2-cf-browser-rendering-fallback.md](docs/plans/phase23.2-cf-browser-rendering-fallback.md) — Cloudflare Browser Rendering フォールバック（`[scraping.browser_render]`、**デフォルト `enabled = false`**）。HTTP 200 + thin 時のみ `<head>` 描画（Worker 側 Durable Object によるブラウザ時間の日次上限＋完了時 phase15.1 取り下げ） | M〜L | 完了（2026-12-20、b4e3dda..8a4daea。Followup #1〜#3 で取得エラー時の描画・ネガティブキャッシュの SQLite 保存・取得エラー側の予算制御を追加（..a5fe500）。本番への反映は運用者の作業） |
 
 ### 将来検討メモ (Plan は未起票)
 
@@ -152,7 +152,7 @@ phase23.1 完了（自宅回線リレー経路、既定 off。WAN / IPv6 / NAT64
 [独立トラック]
 phase21.5 完了（コメント誘導 ESLint プラグイン warn 導入） → phase21.6 完了（既存コメント引っ越し＋error 格上げ）
 phase22.1 見送り（<head> パース軽量化/打ち切り — Step 0 本番計測で NO-GO）
-phase23.2 完了（CF Browser Run フォールバック、既定 off。実機計測で GO、ニトリも取得可）
+phase23.2 完了（CF Browser Run フォールバック、既定 off。取得エラー時は許可リスト・2 回目から・1 日 180 秒の上限つき）
 ```
 
 ---
