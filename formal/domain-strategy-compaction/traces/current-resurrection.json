@@ -1,0 +1,167 @@
+{
+  "spec": "DomainStrategyCompaction.tla",
+  "config": "current.cfg",
+  "result": "violation",
+  "kind": "invariant",
+  "violated": "NoBootstrapResurrection",
+  "distinctStates": 26,
+  "states": [
+    {
+      "inMem": {
+        "k1": {
+          "present": true,
+          "strategy": "proxy",
+          "failures": 0
+        }
+      },
+      "action": [
+        "Init"
+      ],
+      "inMemTombstones": [],
+      "diskEntries": {
+        "k1": {
+          "present": false,
+          "strategy": "none",
+          "failures": 0,
+          "tombstone": false
+        }
+      },
+      "expectedLive": {
+        "k1": {
+          "strategy": "none",
+          "active": false
+        }
+      },
+      "invalidated": [],
+      "appends": 0
+    },
+    {
+      "inMem": {
+        "k1": {
+          "present": true,
+          "strategy": "proxy",
+          "failures": 1
+        }
+      },
+      "action": [
+        "RecordFailure",
+        "k1"
+      ],
+      "inMemTombstones": [],
+      "diskEntries": {
+        "k1": {
+          "present": true,
+          "strategy": "proxy",
+          "failures": 1,
+          "tombstone": false
+        }
+      },
+      "expectedLive": {
+        "k1": {
+          "strategy": "none",
+          "active": false
+        }
+      },
+      "invalidated": [],
+      "appends": 1
+    },
+    {
+      "inMem": {
+        "k1": {
+          "present": false,
+          "strategy": "none",
+          "failures": 0
+        }
+      },
+      "action": [
+        "RecordFailure",
+        "k1"
+      ],
+      "inMemTombstones": [
+        "k1"
+      ],
+      "diskEntries": {
+        "k1": {
+          "present": true,
+          "strategy": "proxy",
+          "failures": 2,
+          "tombstone": true
+        }
+      },
+      "expectedLive": {
+        "k1": {
+          "strategy": "none",
+          "active": false
+        }
+      },
+      "invalidated": [
+        "k1"
+      ],
+      "appends": 2
+    },
+    {
+      "inMem": {
+        "k1": {
+          "present": false,
+          "strategy": "none",
+          "failures": 0
+        }
+      },
+      "action": [
+        "Compact"
+      ],
+      "inMemTombstones": [
+        "k1"
+      ],
+      "diskEntries": {
+        "k1": {
+          "present": false,
+          "strategy": "none",
+          "failures": 0,
+          "tombstone": false
+        }
+      },
+      "expectedLive": {
+        "k1": {
+          "strategy": "none",
+          "active": false
+        }
+      },
+      "invalidated": [
+        "k1"
+      ],
+      "appends": 0
+    },
+    {
+      "inMem": {
+        "k1": {
+          "present": true,
+          "strategy": "proxy",
+          "failures": 0
+        }
+      },
+      "action": [
+        "Restart"
+      ],
+      "inMemTombstones": [],
+      "diskEntries": {
+        "k1": {
+          "present": false,
+          "strategy": "none",
+          "failures": 0,
+          "tombstone": false
+        }
+      },
+      "expectedLive": {
+        "k1": {
+          "strategy": "none",
+          "active": false
+        }
+      },
+      "invalidated": [
+        "k1"
+      ],
+      "appends": 0
+    }
+  ]
+}
