@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
 import { debuglog } from 'node:util';
 import got, * as Got from 'got';
@@ -5,7 +6,6 @@ import ipaddr from 'ipaddr.js';
 import type { IPv4, IPv6 } from 'ipaddr.js';
 import type { BrowserRenderNegativeRecord, BrowserRenderNegativeStore } from '@/utils/browser-render-negative-store.js';
 import { getEffectiveAgent, isExternalAgentSet } from '@/utils/got.js';
-import { generateHmacSignature } from '@/utils/proxy-fallback.js';
 
 export interface BrowserRenderConfig {
 	enabled: boolean;
@@ -130,6 +130,17 @@ function ensureDailyUsageCurrent(nowMs: number): DailyUsageState {
 		};
 	}
 	return dailyUsage;
+}
+
+/**
+ * Browser Run Worker 用の HMAC-SHA256 署名を生成する。
+ * 対象 URL をクエリに載せず POST ボディで送るため、`${ts}\n` と生ボディバイト列に対して署名する。
+ */
+export function generateBrowserRenderSignature(secret: string, ts: number, rawBody: string | Uint8Array): string {
+	const hmac = createHmac('sha256', secret);
+	hmac.update(`${ts}\n`, 'utf8');
+	hmac.update(rawBody);
+	return hmac.digest('hex');
 }
 
 export function resolveFetchErrorLimitMs(cfg: BrowserRenderConfig): number {
@@ -556,8 +567,9 @@ async function executeRenderRequest(
 		return null;
 	}
 
-	const sig = generateHmacSignature(cfg.secret, parsedTarget.href, ts);
-	const endpoint = `${cfg.url.replace(/\/+$/, '')}/render?url=${encodeURIComponent(parsedTarget.href)}`;
+	const bodyBytes = Buffer.from(JSON.stringify({ url: parsedTarget.href }), 'utf8');
+	const sig = generateBrowserRenderSignature(cfg.secret, ts, bodyBytes);
+	const endpoint = `${cfg.url.replace(/\/+$/, '')}/render`;
 	const abortController = new AbortController();
 	const deadlineTimer = setTimeout(() => {
 		abortController.abort(new Error('browser render deadline exceeded'));
@@ -567,11 +579,14 @@ async function executeRenderRequest(
 	let response: Got.Response<Uint8Array<ArrayBuffer>>;
 	try {
 		const req = got(endpoint, {
-			method: 'GET',
+			method: 'POST',
 			headers: {
+				'content-type': 'application/json',
+				'content-length': String(bodyBytes.byteLength),
 				'x-summaly-sig': sig,
 				'x-summaly-ts': String(ts),
 			},
+			body: bodyBytes,
 			timeout: { request: remainingForHttp },
 			retry: { limit: 0 },
 			followRedirect: false,

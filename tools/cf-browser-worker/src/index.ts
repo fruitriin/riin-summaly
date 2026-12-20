@@ -2,8 +2,10 @@
  * summaly Browser Run フォールバック Worker。
  *
  * 1. GET /health: 無認証・最小固定応答で疎通確認に応答
- * 2. GET /render?url=<encoded>: HMAC-SHA256 + ±5 分時刻窓 + URL ガード + Durable Objects 予約制日次上限を検証し、
+ * 2. POST /render: JSON ボディ {"url": "<対象 URL>"}（最大 8 KiB）を受け取り、
+ *    生バイト列への HMAC-SHA256 + ±5 分時刻窓 + URL ガード + Durable Objects 予約制日次上限を検証し、
  *    Cloudflare Browser Run quickAction("content") で取得した HTML からメタデータタグのみを抽出して返す。
+ *    対象 URL が Cloudflare のログにリクエスト URL として残らないよう、GET /render とクエリは 403 で拒否する。
  *
  * waitForSelector は使わない（OGP 不在ページで 422 code 6002 になり HTML が返らないため）。
  */
@@ -40,9 +42,11 @@ const DEFAULT_GOTO_TIMEOUT_MS = 10_000;
 const DEFAULT_MAX_CONCURRENCY = 2;
 const DEFAULT_RATE_LIMIT_RETRY_AFTER_SEC = 10;
 const CONCURRENCY_RETRY_AFTER_SEC = 5;
+const MAX_REQUEST_BODY_BYTES = 8 * 1024;
 const EXPLICIT_DAILY_LIMIT_PATTERN = /browser time limit exceeded|daily browser time/i;
 const RATE_LIMIT_TEXT_PATTERN = /rate limit exceeded/i;
 const TEXT_ENCODER = new TextEncoder();
+const TEXT_DECODER = new TextDecoder('utf-8', { fatal: true });
 
 let cachedHmacSecret: string | undefined;
 let cachedHmacKey: CryptoKey | undefined;
@@ -50,6 +54,21 @@ let cachedHmacKey: CryptoKey | undefined;
 function parsePositiveInt(raw: string | undefined, fallback: number): number {
 	const parsed = Number.parseInt(raw ?? '', 10);
 	return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+/**
+ * Workers Logs は console 出力の各行にリクエスト URL を付けて保存する。リクエスト URL に何が
+ * 入っているか分からない要求（クエリ付き・未知のパス）は、ログを 1 行も出さずに拒否する。
+ */
+function forbiddenWithoutLog(): Response {
+	return new Response('forbidden', {
+		status: 403,
+		headers: {
+			'content-type': 'text/plain',
+			'cache-control': 'no-store',
+			'x-summaly-browser': '1',
+		},
+	});
 }
 
 function forbidden(reason: string): Response {
@@ -66,7 +85,7 @@ function forbidden(reason: string): Response {
 
 /**
  * 描画の結果を 1 行ログに出す。Workers Logs で発火回数とブラウザ時間を数えるため。
- * 対象 URL はユーザーが投稿した URL で個人情報を含みうるので出さない (invocation logs も wrangler.toml で無効)。
+ * 対象 URL は POST ボディで受け取ってここにも出さない（例外 message にも含まれうるため出さない）。
  */
 function logResult(payload: unknown, status: number): void {
 	const p = (typeof payload === 'object' && payload !== null ? payload : {}) as { error?: unknown; browser_ms?: unknown };
@@ -90,7 +109,7 @@ function jsonResponse(payload: unknown, status: number): Response {
 	});
 }
 
-async function hmacSha256Hex(secret: string, message: string): Promise<string> {
+async function hmacSha256HexBytes(secret: string, prefix: string, rawBody: Uint8Array): Promise<string> {
 	let key: CryptoKey;
 	if (cachedHmacKey !== undefined && cachedHmacSecret === secret) {
 		key = cachedHmacKey;
@@ -105,10 +124,65 @@ async function hmacSha256Hex(secret: string, message: string): Promise<string> {
 		cachedHmacSecret = secret;
 		cachedHmacKey = key;
 	}
-	const sig = await crypto.subtle.sign('HMAC', key, TEXT_ENCODER.encode(message));
+	const prefixBytes = TEXT_ENCODER.encode(prefix);
+	const message = new Uint8Array(prefixBytes.byteLength + rawBody.byteLength);
+	message.set(prefixBytes, 0);
+	message.set(rawBody, prefixBytes.byteLength);
+	const sig = await crypto.subtle.sign('HMAC', key, message);
 	return [...new Uint8Array(sig)]
 		.map(b => b.toString(16).padStart(2, '0'))
 		.join('');
+}
+
+async function readRawBodyBytes(
+	request: Request,
+	maxBytes: number,
+): Promise<{ ok: true; bytes: Uint8Array } | { ok: false; reason: string }> {
+	const rawLength = request.headers.get('content-length');
+	if (rawLength === null || !/^\d+$/.test(rawLength.trim())) {
+		return { ok: false, reason: 'missing or invalid content-length' };
+	}
+	const declaredLength = Number(rawLength.trim());
+	if (!Number.isSafeInteger(declaredLength) || declaredLength < 0) {
+		return { ok: false, reason: 'missing or invalid content-length' };
+	}
+	if (declaredLength > maxBytes) {
+		return { ok: false, reason: 'body too large' };
+	}
+	if (request.body === null) {
+		return declaredLength === 0
+			? { ok: true, bytes: new Uint8Array(0) }
+			: { ok: false, reason: 'content-length mismatch' };
+	}
+
+	const reader = request.body.getReader();
+	const chunks: Uint8Array[] = [];
+	let total = 0;
+	try {
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			if (value.byteLength === 0) continue;
+			total += value.byteLength;
+			if (total > maxBytes) {
+				await reader.cancel().catch(() => undefined);
+				return { ok: false, reason: 'body too large' };
+			}
+			chunks.push(value);
+		}
+	} catch {
+		return { ok: false, reason: 'body read failed' };
+	}
+	if (total !== declaredLength) {
+		return { ok: false, reason: 'content-length mismatch' };
+	}
+	const bytes = new Uint8Array(total);
+	let offset = 0;
+	for (const chunk of chunks) {
+		bytes.set(chunk, offset);
+		offset += chunk.byteLength;
+	}
+	return { ok: true, bytes };
 }
 
 function constantTimeEqual(a: string, b: string): boolean {
@@ -196,12 +270,15 @@ function validateFinalUrlCandidate(
 
 export default {
 	async fetch(request: Request, env: Env): Promise<Response> {
-		if (request.method !== 'GET') {
-			return forbidden('method not allowed');
-		}
-
 		const reqUrl = new URL(request.url);
+		// 古い summaly の GET /render?url=... もここで止め、対象 URL をログに残させない
+		if (reqUrl.search !== '' || (reqUrl.pathname !== '/health' && reqUrl.pathname !== '/render')) {
+			return forbiddenWithoutLog();
+		}
 		if (reqUrl.pathname === '/health') {
+			if (request.method !== 'GET') {
+				return forbidden('method not allowed');
+			}
 			return new Response(JSON.stringify({ ok: true, service: 'summaly-browser' }), {
 				status: 200,
 				headers: {
@@ -211,15 +288,14 @@ export default {
 			});
 		}
 
-		if (reqUrl.pathname !== '/render') {
-			return forbidden('not found');
+		if (request.method !== 'POST') {
+			return forbidden('method not allowed');
 		}
 
-		const targetParam = reqUrl.searchParams.get('url');
 		const sigHeader = request.headers.get('x-summaly-sig');
 		const tsHeader = request.headers.get('x-summaly-ts');
-		if (targetParam === null || sigHeader === null || tsHeader === null) {
-			return forbidden('missing required parameters');
+		if (sigHeader === null || tsHeader === null) {
+			return forbidden('missing required headers');
 		}
 
 		const ts = Number(tsHeader);
@@ -235,10 +311,39 @@ export default {
 		if (!env.SHARED_SECRET) {
 			return forbidden('missing SHARED_SECRET');
 		}
-		const expected = await hmacSha256Hex(env.SHARED_SECRET, `${targetParam}\n${ts}`);
+
+		const mediaType = (request.headers.get('content-type') ?? '').split(';')[0].trim().toLowerCase();
+		if (mediaType !== 'application/json') {
+			return forbidden('invalid content-type');
+		}
+
+		const bodyResult = await readRawBodyBytes(request, MAX_REQUEST_BODY_BYTES);
+		if (!bodyResult.ok) {
+			return forbidden(bodyResult.reason);
+		}
+		const rawBytes = bodyResult.bytes;
+
+		// JSON を解釈する前に生バイト列に対して署名を検証し、再シリアライズによる差異を防ぐ
+		const expected = await hmacSha256HexBytes(env.SHARED_SECRET, `${ts}\n`, rawBytes);
 		if (!constantTimeEqual(expected, sigHeader)) {
 			return forbidden('signature mismatch');
 		}
+
+		let parsedBody: unknown;
+		try {
+			parsedBody = JSON.parse(TEXT_DECODER.decode(rawBytes));
+		} catch {
+			return forbidden('invalid json body');
+		}
+		if (
+			typeof parsedBody !== 'object'
+			|| parsedBody === null
+			|| Array.isArray(parsedBody)
+			|| typeof (parsedBody as { url?: unknown }).url !== 'string'
+		) {
+			return forbidden('invalid url field');
+		}
+		const targetParam = (parsedBody as { url: string }).url;
 
 		const validated = validateTargetUrl(targetParam);
 		if (!validated.ok) {

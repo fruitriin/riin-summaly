@@ -70,15 +70,44 @@ function makeConfig(url: string, overrides?: Partial<BrowserRenderConfig>): Brow
 	};
 }
 
-function verifyHmacRequest(req: http.IncomingMessage, secret = SECRET): { ok: boolean; targetUrl: string | null } {
-	const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
-	const targetUrl = reqUrl.searchParams.get('url');
+function readRequestBody(req: http.IncomingMessage): Promise<string> {
+	return new Promise((resolve, reject) => {
+		const chunks: Buffer[] = [];
+		req.on('data', (chunk: Buffer) => chunks.push(chunk));
+		req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+		req.on('error', reject);
+	});
+}
+
+function readTargetUrlFromBody(rawBody: string): string {
+	const parsed = JSON.parse(rawBody) as { url?: unknown };
+	return typeof parsed.url === 'string' ? parsed.url : '';
+}
+
+function verifyHmacRequest(req: http.IncomingMessage, rawBody: string, secret = SECRET): { ok: boolean; targetUrl: string | null } {
 	const sig = req.headers['x-summaly-sig'];
 	const ts = req.headers['x-summaly-ts'];
-	if (targetUrl === null || typeof sig !== 'string' || typeof ts !== 'string') {
+	const contentType = req.headers['content-type'];
+	const contentLength = req.headers['content-length'];
+	let targetUrl: string | null = null;
+	try {
+		const parsed = JSON.parse(rawBody) as { url?: unknown };
+		if (typeof parsed.url === 'string') targetUrl = parsed.url;
+	} catch {
+		return { ok: false, targetUrl: null };
+	}
+	if (
+		req.method !== 'POST'
+		|| req.url !== '/render'
+		|| contentType !== 'application/json'
+		|| contentLength !== String(Buffer.byteLength(rawBody, 'utf8'))
+		|| targetUrl === null
+		|| typeof sig !== 'string'
+		|| typeof ts !== 'string'
+	) {
 		return { ok: false, targetUrl };
 	}
-	const expected = createHmac('sha256', secret).update(`${targetUrl}\n${ts}`).digest('hex');
+	const expected = createHmac('sha256', secret).update(`${ts}\n${rawBody}`).digest('hex');
 	return { ok: sig === expected, targetUrl };
 }
 
@@ -275,19 +304,29 @@ describe('fetchBrowserRenderHead & summaly integration', () => {
 		});
 	}
 
-	test('HMAC 署名が正しく送られ、非 https / userinfo / private IP は送信前にスキップする', async () => {
+	test('HMAC 署名が正しく送られ、非 https / userinfo / private IP は送信前にスキップし、リクエスト URL・ヘッダーに対象 URL を含めない', async () => {
 		let hits = 0;
 		let hmacOk = false;
+		let seenMethod: string | undefined;
+		let seenReqUrl: string | undefined;
+		let seenHeaders: http.IncomingHttpHeaders = {};
+		let seenRawBody = '';
 		const workerUrl = await listenHttp((req, res) => {
 			hits++;
-			hmacOk = verifyHmacRequest(req).ok;
-			res.writeHead(200, { 'content-type': 'application/json' });
-			res.end(JSON.stringify({
-				status: 200,
-				final_url: 'https://example.com/ok',
-				head_html: '<head><title>OK</title></head>',
-				browser_ms: 1200,
-			}));
+			seenMethod = req.method;
+			seenReqUrl = req.url;
+			seenHeaders = req.headers;
+			void readRequestBody(req).then((rawBody) => {
+				seenRawBody = rawBody;
+				hmacOk = verifyHmacRequest(req, rawBody).ok;
+				res.writeHead(200, { 'content-type': 'application/json' });
+				res.end(JSON.stringify({
+					status: 200,
+					final_url: readTargetUrlFromBody(rawBody),
+					head_html: '<head><title>OK</title></head>',
+					browser_ms: 1200,
+				}));
+			});
 		});
 
 		delete process.env.SUMMALY_ALLOW_PRIVATE_IP;
@@ -299,9 +338,21 @@ describe('fetchBrowserRenderHead & summaly integration', () => {
 		expect(await fetchBrowserRenderHead('https://localhost/', cfg, { skipDnsCheck: true })).toBeNull();
 		expect(hits).toBe(0);
 
-		const res = await fetchBrowserRenderHead('https://example.com/ok', cfg, { skipDnsCheck: true });
+		const targetUrl = 'https://example.com/user/profile?token=secret-param-xyz&id=42';
+		const res = await fetchBrowserRenderHead(targetUrl, cfg, { skipDnsCheck: true });
 		expect(hits).toBe(1);
 		expect(hmacOk).toBe(true);
+		expect(seenMethod).toBe('POST');
+		expect(seenReqUrl).toBe('/render');
+		expect(readTargetUrlFromBody(seenRawBody)).toBe(targetUrl);
+		const forbidden = [targetUrl, encodeURIComponent(targetUrl), 'secret-param-xyz', 'example.com'];
+		for (const needle of forbidden) {
+			expect(seenReqUrl ?? '').not.toContain(needle);
+			for (const [key, val] of Object.entries(seenHeaders)) {
+				expect(key).not.toContain(needle);
+				expect(Array.isArray(val) ? val.join(',') : (val ?? '')).not.toContain(needle);
+			}
+		}
 		expect(res?.headHtml).toContain('<title>OK</title>');
 		expect(res?.browserMs).toBe(1200);
 	});
@@ -316,18 +367,20 @@ describe('fetchBrowserRenderHead & summaly integration', () => {
 			hits++;
 			active++;
 			maxActive = Math.max(maxActive, active);
-			const parsed = new URL(req.url ?? '/', 'http://127.0.0.1');
-			seenUrls.push(parsed.searchParams.get('url') ?? '');
-			setTimeout(() => {
-				active--;
-				res.writeHead(200, { 'content-type': 'application/json' });
-				res.end(JSON.stringify({
-					status: 200,
-					final_url: parsed.searchParams.get('url'),
-					head_html: '<head><title>Serial</title></head>',
-					browser_ms: 100,
-				}));
-			}, 40);
+			void readRequestBody(req).then((rawBody) => {
+				const target = readTargetUrlFromBody(rawBody);
+				seenUrls.push(target);
+				setTimeout(() => {
+					active--;
+					res.writeHead(200, { 'content-type': 'application/json' });
+					res.end(JSON.stringify({
+						status: 200,
+						final_url: target,
+						head_html: '<head><title>Serial</title></head>',
+						browser_ms: 100,
+					}));
+				}, 40);
+			});
 		});
 
 		const cfg = makeConfig(workerUrl);
@@ -450,16 +503,18 @@ describe('fetchBrowserRenderHead & summaly integration', () => {
 		let hits = 0;
 		const workerUrl = await listenHttp((req, res) => {
 			hits++;
-			const parsed = new URL(req.url ?? '/', 'http://127.0.0.1');
-			setTimeout(() => {
-				res.writeHead(200, { 'content-type': 'application/json' });
-				res.end(JSON.stringify({
-					status: 200,
-					final_url: parsed.searchParams.get('url'),
-					head_html: '<head><title>Slow</title></head>',
-					browser_ms: 100,
-				}));
-			}, 120);
+			void readRequestBody(req).then((rawBody) => {
+				const target = readTargetUrlFromBody(rawBody);
+				setTimeout(() => {
+					res.writeHead(200, { 'content-type': 'application/json' });
+					res.end(JSON.stringify({
+						status: 200,
+						final_url: target,
+						head_html: '<head><title>Slow</title></head>',
+						browser_ms: 100,
+					}));
+				}, 120);
+			});
 		});
 
 		const logs: BrowserRenderFailureLog[] = [];
@@ -556,14 +611,15 @@ describe('fetchBrowserRenderHead & summaly integration', () => {
 		let workerHeadHtml = '<head><meta property="og:title" content="SPA Rendered Title"><meta property="og:description" content="Rendered desc"><meta property="og:image" content="javascript:alert(1)"></head>';
 		const workerUrl = await listenHttp((req, res) => {
 			workerHits++;
-			const parsed = new URL(req.url ?? '/', 'http://127.0.0.1');
-			res.writeHead(200, { 'content-type': 'application/json' });
-			res.end(JSON.stringify({
-				status: 200,
-				final_url: parsed.searchParams.get('url'),
-				head_html: workerHeadHtml,
-				browser_ms: 1000,
-			}));
+			void readRequestBody(req).then((rawBody) => {
+				res.writeHead(200, { 'content-type': 'application/json' });
+				res.end(JSON.stringify({
+					status: 200,
+					final_url: readTargetUrlFromBody(rawBody),
+					head_html: workerHeadHtml,
+					browser_ms: 1000,
+				}));
+			});
 		});
 
 		const originUrl = await listenHttps((req, res) => {
@@ -700,14 +756,15 @@ describe('fetchBrowserRenderHead & summaly integration', () => {
 		let workerHeadHtml = '<head><meta property="og:title" content="Rendered Product"><meta property="og:description" content="Rendered desc"></head>';
 		const workerUrl = await listenHttp((req, res) => {
 			workerHits++;
-			const parsed = new URL(req.url ?? '/', 'http://127.0.0.1');
-			res.writeHead(200, { 'content-type': 'application/json' });
-			res.end(JSON.stringify({
-				status: 200,
-				final_url: parsed.searchParams.get('url'),
-				head_html: workerHeadHtml,
-				browser_ms: 1000,
-			}));
+			void readRequestBody(req).then((rawBody) => {
+				res.writeHead(200, { 'content-type': 'application/json' });
+				res.end(JSON.stringify({
+					status: 200,
+					final_url: readTargetUrlFromBody(rawBody),
+					head_html: workerHeadHtml,
+					browser_ms: 1000,
+				}));
+			});
 		});
 
 		const originUrl = await listenHttps((req, res) => {
@@ -851,14 +908,15 @@ describe('fetchBrowserRenderHead & summaly integration', () => {
 		let workerHits = 0;
 		const workerUrl = await listenHttp((req, res) => {
 			workerHits++;
-			const parsed = new URL(req.url ?? '/', 'http://127.0.0.1');
-			res.writeHead(200, { 'content-type': 'application/json' });
-			res.end(JSON.stringify({
-				status: 200,
-				final_url: parsed.searchParams.get('url'),
-				head_html: '<head><meta property="og:title" content="Rendered"></head>',
-				browser_ms: 1000,
-			}));
+			void readRequestBody(req).then((rawBody) => {
+				res.writeHead(200, { 'content-type': 'application/json' });
+				res.end(JSON.stringify({
+					status: 200,
+					final_url: readTargetUrlFromBody(rawBody),
+					head_html: '<head><meta property="og:title" content="Rendered"></head>',
+					browser_ms: 1000,
+				}));
+			});
 		});
 
 		const originUrl = await listenHttps((_req, res) => {

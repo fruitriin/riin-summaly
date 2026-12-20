@@ -48,9 +48,10 @@
 
 summaly と Worker のプロトコルが変わるので、デプロイの順番に注意する。
 
-1. Worker を先にデプロイする（この時点で、古い summaly の GET は 403 になり、Browser Run は失敗扱いになる。summaly は該当ホストを 10 分だけ一時的に外すだけで、データは壊れない）
+1. Worker のデプロイ直前の時刻（ミリ秒）を控えてから、Worker をデプロイする。この時点から summaly を更新するまでの間、古い summaly の `GET /render?url=...` は 403 になる。Worker はクエリ付きの要求をログを出さずに拒否するので、この間も対象 URL は Workers Logs に残らない
 2. 続けてすぐ summaly を更新して再起動する
-3. Browser Run を通るプレビューを 1 件出し、Workers Logs のイベントの JSON 全体（`$workers.event.request.*` を含む）に対象 URL が入っていないことを確かめる。f657282 以前のデプロイで記録された分は、保持期間が過ぎるまで残る
+3. 間の時間に summaly 側で起きること: thin で描画しようとしたホストは、メモリ上で 10 分外れるだけ（再起動で消える）。取得エラーで描画しようとしたホスト（`fetch_error`）は「救えなかった」として 1 日外れ、SQLite（`browser_render_negative_v2`）に残る。再起動後に `sqlite3 /var/lib/summaly/cache.sqlite "SELECT host, strikes, updated_at FROM browser_render_negative_v2 WHERE updated_at >= <控えた時刻>;"` で確かめ、summaly のログで同じ時刻に browser render の 403 が出ているホストの行は削除してよい
+4. Browser Run を通るプレビューを 1 件出し、200 が返ること、Workers Logs のイベントの JSON 全体（`$workers.event.request.*` を含む）に対象 URL が入っていないことを確かめる。f657282 以前のデプロイで記録された分は、保持期間が過ぎるまで残る
 
 切り戻すときは、summaly と Worker を両方そろえて戻す。
 
@@ -58,3 +59,11 @@ summaly と Worker のプロトコルが変わるので、デプロイの順番�
 
 - 上の検証が通る
 - 本番で Workers Logs に対象 URL が記録されないことを確かめる
+
+## 確認結果（実装時）
+
+- Durable Object（`https://quota/reserve`・`https://quota/finalize`）の URL・ボディに対象 URL が含まれないことを確認済み（`reservationId` / `date` / `reserveMs` / `actualMs` / `limitMs` / `maxConcurrency` / `nowMs` / `staleAfterMs` のみ送信。`tools/cf-browser-worker/test/worker.test.ts` でも検証）
+- `BROWSER.quickAction` が例外を投げた場合の `browser_render_failed` の `message` は応答 JSON には含まれるが、`logResult` は `{ event, status, error, browser_ms }` だけを出すためログには出力されないことを確認済み（同テストで検証）
+- レビュー対応（High H-1）: Workers Logs は `console.log` の各行にリクエスト URL を付けるため、古い summaly の `GET /render?url=...` を拒否するときの `[forbidden]` ログが対象 URL を記録させていた。クエリ付き・未知のパスの要求は、ログを 1 行も出さずに 403 を返すようにした（`forbiddenWithoutLog`）
+- レビュー対応（Medium M-1）: 切り替え期間に `fetch_error` 起因のホストが SQLite に残ることを、運用者の作業に書いた
+- レビュー対応（Low）: 拒否のテストで理由まで確かめる。上限内で宣言と実際の長さが違うケースを足した。README のデプロイ手順に注意を書いた。wrangler.toml に traces を有効にしないことを書いた

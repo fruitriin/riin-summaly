@@ -7,7 +7,7 @@ SPA のように初期 HTML へ OGP を含めないページ（thin summary）�
 - **`waitForSelector` は使いません**: 実機計測で OGP 不在ページが `timeout: 5000` でも約 10.7 秒消費して `422` (code `6002`) となり HTML が返らないことを確認したため、`gotoOptions: { waitUntil: "domcontentloaded", timeout: GOTO_TIMEOUT_MS }`（既定 `10000` ms）のみを使います。
 - **生 `<head>` の 256 KiB 切り詰めはしません**: 一部サイトの `<head>` は 207〜390 KiB あり、インライン `<script>` の後ろ（~125 KiB 付近）に `og:title` が置かれます。代わりに HTML 全体から `<base href>`・`<title>`・`<meta>`・アイコン / canonical / oEmbed / ActivityPub 系の `<link>`・`<script type="application/ld+json">` だけを抜き出し、抽出結果に `MAX_HEAD_BYTES`（既定 128 KiB）の上限をかけます。
 - **予約制の日次ブラウザ時間上限 + 同時実行制限 (Durable Objects SQLite)**: `/reserve` で見積もり時間（`min(GOTO_TIMEOUT_MS, 日次上限)`）を原子的に先行加算し、同時実行数（`MAX_CONCURRENCY`、既定 `2`）を制限します。描画完了後に `/finalize` で実測 `X-Browser-Ms-Used` との差分を補正します。`/reserve` 障害時は `503 quota_unavailable` で fail-close し、`/finalize` 障害時は描画結果を捨てずにログのみ残します。
-- **認証と URL ガード**: `tools/cf-proxy-worker/` と同じ HMAC-SHA256 (`x-summaly-sig` / `x-summaly-ts`、message `${url}\n${ts}`、±5 分窓、定数時間比較) を用い、`https:` 以外・userinfo 付き・プライベート IP / 予約域リテラル（IPv4-compatible IPv6 `::/96`・`fec0::/10`・`2001:10::/28`・`2001:20::/28`・`192.88.99.0/24`・NAT64 含む）・内部ホスト名を `403` で拒否します。
+- **認証と URL ガード**: `POST /render` で JSON ボディ `{"url": "<対象 URL>"}`（`content-type: application/json`、上限 8 KiB）を受け取り、生バイト列に対する HMAC-SHA256 (`x-summaly-sig` / `x-summaly-ts`、message `${ts}\n${rawBody}`、±5 分窓、定数時間比較) を JSON パース前に検証します。`GET /render` とクエリ付き要求は対象 URL のログ混入を防ぐため `403` で拒否します。`https:` 以外・userinfo 付き・プライベート IP / 予約域リテラル（`ipaddr.js` 2.4.0 と一致）・内部ホスト名を `403` で拒否します。
 
 ## セキュリティ上の既知の制限
 
@@ -35,11 +35,21 @@ SPA のように初期 HTML へ OGP を含めないページ（thin summary）�
 { "ok": true, "service": "summaly-browser" }
 ```
 
-### `GET /render?url=<encoded>`
+### `POST /render`
+
+対象 URL が Cloudflare の Workers Logs (`$workers.event.request.url`) などに記録されないよう、JSON ボディのみで受け取ります（`GET /render` とクエリ付き要求は `403`）。
 
 必須ヘッダ:
-- `x-summaly-sig`: HMAC-SHA256 hex（`${targetUrl}\n${ts}` を `SHARED_SECRET` で署名）
+- `content-type: application/json`
+- `content-length`: ボディのバイト長（最大 `8192` バイト）
+- `x-summaly-sig`: HMAC-SHA256 hex（`${ts}\n` + ボディの生 UTF-8 バイト列を `SHARED_SECRET` で署名）
 - `x-summaly-ts`: Unix ミリ秒
+
+リクエストボディ:
+
+```json
+{ "url": "https://example.com/page" }
+```
 
 成功応答 (`200`):
 
@@ -53,7 +63,7 @@ SPA のように初期 HTML へ OGP を含めないページ（thin summary）�
 ```
 
 主なエラー応答:
-- `403` `forbidden` — メソッド不正 / 認証失敗 / 期限切れ / 要求 URL がガード違反
+- `403` `forbidden` — メソッド不正 / 認証失敗 / 期限切れ / 要求 URL がガード違反。クエリ付き・未知のパスの要求はログを出さずに拒否する（Workers Logs がログの各行にリクエスト URL を付けるため）
 - `429` `{ "error": "daily_limit_exceeded", "used_ms": 481000, "limit_ms": 480000, "utc_date": "2026-05-15" }` — 日次上限到達（または上流の明確な日次時間上限エラー）
 - `429` `{ "error": "rate_limited", "retry_after_sec": 10 }` — 同時実行上限・一時的レート制限・分類不能な上流 429（誤って当日停止させないよう保守的にこちらへ倒す）
 - `502` `{ "error": "final_url_rejected", "reason": "...", "browser_ms": 1200 }` — 応答の最終 URL がガード違反（`head_html` は返さない）
@@ -70,6 +80,8 @@ npm install
 npx wrangler secret put SHARED_SECRET
 npx wrangler deploy
 ```
+
+summaly との間の呼び出し方（`POST /render` と JSON ボディ）を変えたときは、Worker を先にデプロイし、すぐあとに summaly を更新する。その間、古い summaly からの描画要求は 403 になる。切り戻すときは、summaly と Worker を両方そろえて戻す。`[observability.traces]` は有効にしない（fetch のスパンの属性に URL が入りうる）。
 
 デプロイ後、summaly 側で以下を設定します（`url` はオリジンのみ、パス・クエリ不可）:
 

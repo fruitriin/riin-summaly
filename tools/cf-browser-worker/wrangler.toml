@@ -2,10 +2,16 @@ name = "summaly-browser"
 main = "src/index.ts"
 compatibility_date = "2026-04-01"
 
-# Workers Logs は無効にする。invocation_logs = false にしても、Cloudflare は console.log の各行に
-# リクエスト URL ($workers.event.request.url。対象 URL をクエリに含む) を付けて保存するため
+# Workers Logs: 描画の発火回数とブラウザ時間を数えるために有効にする。
+# invocation_logs = false にしても、Cloudflare は console.log の各行に
+# リクエスト URL ($workers.event.request.url) を付けて保存するため、
+# 対象 URL はリクエスト URL には載せず POST /render の JSON ボディだけで渡す。
+# [observability.traces] は有効にしない (fetch のスパンの属性に URL が入りうる)。
 [observability]
-enabled = false
+enabled = true
+
+[observability.logs]
+invocation_logs = false
 
 [browser]
 binding = "BROWSER"
