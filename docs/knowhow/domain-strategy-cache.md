@@ -438,3 +438,28 @@ pathKey が個別 ID を含むサイト (redd.it / shindanmaker / ko-fi 等の�
   既存経路があり、その場合は部分票 tracker を破棄する
 - 将来検討: 昇格閾値の config 化 / `www.` エイリアスの正規化 (現状は別 host 扱い、pathKeysOf の
   既存粒度を踏襲)
+
+## compaction 時の破棄済みマーク保持と上限の扱い (phase24.2)
+
+`doCompact()` が `this.map` のライブエントリのみで runtime JSONL を書き換えていたため、閾値到達で `this.map` から削除済みの破棄済みマークが compaction で消失し、次回再起動時に bootstrap エントリが復活していた（TLA+ モデル検証 `DSC-COMPACT-001` で発見）。
+
+### 実装と互換性
+
+- **メモリ保持 (`invalidated`)**: `this.map` とは排他的な `invalidated: Map<string, DomainStrategyEntry>` に破棄済みマークを保持し、`doCompact()` では `[...this.map.values(), ...this.invalidated.values()]` を書き出す。
+- **登録・解除**:
+  - 登録: `recordFailure()` の閾値到達時、`loadJsonl('runtime')` の閾値到達行（保持期間内のもの）
+  - 解除: `recordSuccess()`、`maybePromoteHost()` の host 昇格時、`loadJsonl('runtime')` のライブ行、`clear()`（`hostPromotion` も併せてクリア）
+- **後方互換**: runtime JSONL の行スキーマは従来の `DomainStrategyEntry` のまま変更していないため、既存の永続化ファイルをそのまま読み込める。`RUNTIME_FILE_MODE` (`0o600`) とディレクトリ権限 (`0o700`) も維持している。
+- **起動直後の不要 compaction 抑制**: `appendsSinceCompaction` の初期値は `Math.max(0, loadedRuntimeLines - (this.map.size + this.invalidated.size))` とし、保持された破棄済みマーク行を重複履歴と誤認しないようにする。
+
+### 上限を超えたマークを落としたときの扱い
+
+破棄済みマークを永久保持すると JSONL とメモリが肥大化するため、2 つの上限を設けている（`pruneTombstones`）:
+
+- **保持期間上限 (`tombstoneTtlMs`)**: 既定 30 日（`DEFAULT_TOMBSTONE_TTL_MS`）。`now - entry.lastAttemptAt >= tombstoneTtlMs` のマークは `loadJsonl()` での保持対象から外し、`doCompact()` 時にも落とす。
+- **件数上限 (`maxTombstones`)**: 既定 1000 件（`DEFAULT_TOMBSTONE_MAX_ENTRIES`）。上限を超えた場合は最も古いマークから LRU 風に落とす。
+
+上限超過や期限切れでマークが落ちると、**次回再起動時に該当キーの bootstrap エントリが復活しうる（再試行される）**。これは「ファイル肥大化の防止」と「将来サイトやネットワーク環境が改善した際の自動再試行」のための意図的なトレードオフである。なお環境がまだ不適合であれば、N 連続失敗で再び破棄され、改めてマークが記録される。
+
+- **閾値引き上げ時の影響**: 起動時に `consecutiveFailureThreshold` を引き上げた場合、旧閾値で書かれた破棄済み行が `loadJsonl()` でライブとして読まれる影響は、修正後に破棄済みマークが保持期間（30 日）中ずっと残るぶん長くなる。
+- **デプロイ直後の古い破棄済み行**: 既存の runtime JSONL に残っていた 30 日超の古い破棄済み行は最初の compaction で落ち、次の再起動で bootstrap が再試行として復活しうる（想定内）。

@@ -58,6 +58,19 @@ export interface DomainStrategyCacheConfig {
 }
 
 /**
+ * `DomainStrategyCache` コンストラクタの内部・テスト向け拡張オプション。
+ * 公開 API (`DomainStrategyCacheConfig` / `SummalyOptions.domainStrategyCache`) には出さない。
+ */
+export interface DomainStrategyCacheInternalOptions extends DomainStrategyCacheConfig {
+	/** 破棄済みマークを compaction 後も保持する上限件数 (default 1000) */
+	maxTombstones?: number;
+	/** 破棄済みマークを compaction 後も保持する期間 ms (default 30 日) */
+	tombstoneTtlMs?: number;
+	/** 時刻取得関数 (テスト用、default Date.now) */
+	now?: () => number;
+}
+
+/**
  * `SummalyOptions.domainStrategyCache` の型 (TOML config 由来の値を運ぶ)。
  * `enabled === true` なら summaly レイヤで `DomainStrategyCache` を 1 つ作って共有する想定。
  *
@@ -71,6 +84,8 @@ export interface DomainStrategyCacheOptions extends DomainStrategyCacheConfig {
 const DEFAULT_MAX_ENTRIES = 5000;
 const DEFAULT_FAILURE_THRESHOLD = 3;
 const DEFAULT_COMPACTION_THRESHOLD = 1000;
+export const DEFAULT_TOMBSTONE_MAX_ENTRIES = 1000;
+export const DEFAULT_TOMBSTONE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 /**
  * host レベル昇格 (phase20.4): 同一 host で**異なる pathKey** が同じ非 default strategy で
@@ -146,7 +161,12 @@ export class DomainStrategyCache {
 	readonly runtimePath?: string;
 	readonly consecutiveFailureThreshold: number;
 	readonly compactionThreshold: number;
+	readonly maxTombstones: number;
+	readonly tombstoneTtlMs: number;
+	private readonly now: () => number;
 	private readonly map: Map<string, DomainStrategyEntry> = new Map();
+	/** 破棄済みマーク (`this.map` とは排他)。compaction で落とさないよう保持し、期限・件数上限で掃除する */
+	private readonly invalidated: Map<string, DomainStrategyEntry> = new Map();
 	/** `appendRuntime` (per-line append) 用の連発抑制フラグ */
 	private appendErrorLogged = false;
 	/** `doCompact` (rewrite) 用の連発抑制フラグ。append 系と分離することで一方が抑制されても他方は通る */
@@ -161,7 +181,7 @@ export class DomainStrategyCache {
 	 */
 	private readonly hostPromotion = new Map<string, { strategy: DomainStrategy; distinctKeys: Set<string> }>();
 
-	constructor(config: DomainStrategyCacheConfig = {}) {
+	constructor(config: DomainStrategyCacheInternalOptions = {}) {
 		this.maxEntries = config.maxEntries ?? DEFAULT_MAX_ENTRIES;
 		if (!Number.isInteger(this.maxEntries) || this.maxEntries < 1) {
 			throw new RangeError(`domainStrategyCache.maxEntries must be a positive integer, got ${this.maxEntries}`);
@@ -174,6 +194,15 @@ export class DomainStrategyCache {
 		if (!Number.isInteger(this.compactionThreshold) || this.compactionThreshold < 1) {
 			throw new RangeError(`domainStrategyCache.compactionThreshold must be a positive integer, got ${this.compactionThreshold}`);
 		}
+		this.maxTombstones = config.maxTombstones ?? DEFAULT_TOMBSTONE_MAX_ENTRIES;
+		if (!Number.isInteger(this.maxTombstones) || this.maxTombstones < 1) {
+			throw new RangeError(`domainStrategyCache.maxTombstones must be a positive integer, got ${this.maxTombstones}`);
+		}
+		this.tombstoneTtlMs = config.tombstoneTtlMs ?? DEFAULT_TOMBSTONE_TTL_MS;
+		if (!Number.isFinite(this.tombstoneTtlMs) || this.tombstoneTtlMs <= 0) {
+			throw new RangeError(`domainStrategyCache.tombstoneTtlMs must be a positive finite number, got ${this.tombstoneTtlMs}`);
+		}
+		this.now = config.now ?? Date.now;
 		this.bootstrapPath = config.bootstrapPath;
 		this.runtimePath = config.runtimePath;
 
@@ -182,7 +211,7 @@ export class DomainStrategyCache {
 		if (this.runtimePath != null) {
 			const loadedRuntimeLines = this.loadJsonl(this.runtimePath, 'runtime');
 			// 起動時点で既に重複履歴が多く溜まっていた場合のみ次回 append で compaction が効くよう差分を初期値にする
-			this.appendsSinceCompaction = Math.max(0, loadedRuntimeLines - this.map.size);
+			this.appendsSinceCompaction = Math.max(0, loadedRuntimeLines - (this.map.size + this.invalidated.size));
 		}
 	}
 
@@ -210,7 +239,8 @@ export class DomainStrategyCache {
 	 * 永続化: runtime JSONL に append。
 	 */
 	recordSuccess(pathKey: string, strategy: DomainStrategy): void {
-		const now = Date.now();
+		const now = this.now();
+		this.invalidated.delete(pathKey);
 		const existing = this.map.get(pathKey);
 		const entry: DomainStrategyEntry = (existing != null && existing.strategy === strategy)
 			? {
@@ -281,6 +311,7 @@ export class DomainStrategyCache {
 				lastSuccessAt: now,
 				lastAttemptAt: now,
 			};
+			this.invalidated.delete(host);
 			this.upsert(entry);
 			this.appendRuntime(entry); // 既存の JSONL 永続化・invalidate 機構にそのまま乗る
 			this.hostPromotion.delete(host);
@@ -292,17 +323,16 @@ export class DomainStrategyCache {
 	 *
 	 * - 既存エントリ無し → no-op (失敗を記録する対象が無い)
 	 * - 既存エントリあり → `consecutiveFailures++`
-	 *   - 閾値以上になったらエントリ破棄 (in-memory から delete + JSONL にも閾値到達状態を append)
+	 *   - 閾値以上になったらエントリ破棄 (in-memory から delete + 破棄済みマーク保持 + JSONL append)
 	 *
-	 * **注**: 閾値到達 → in-memory delete + JSONL append の順だが、append が I/O エラーで失敗した場合、
-	 * in-memory では消えているのに JSONL の最後の行は「閾値未満」のままとなり、次回起動時に bootstrap
-	 * の値があれば復元されてしまう (一時 I/O エラーで破棄が「なかったこと」になる)。連続失敗状況下では
-	 * 次の `recordFailure` で再び閾値到達 → 破棄が試みられるため、最終的には破棄が永続化される。
+	 * **注**: append が I/O エラーで失敗してもメモリ上の破棄済みマーク (`invalidated`) は残るため、
+	 * 次の compaction が成功すれば破棄が永続化される。compaction 成功前にプロセスが再起動した場合のみ
+	 * bootstrap の値が復元されうるが、連続失敗状況下では再び閾値到達で破棄が試みられる。
 	 */
 	recordFailure(pathKey: string): void {
 		const existing = this.map.get(pathKey);
 		if (existing == null) return;
-		const now = Date.now();
+		const now = this.now();
 		const newConsecutive = existing.consecutiveFailures + 1;
 		const entry: DomainStrategyEntry = {
 			...existing,
@@ -310,10 +340,10 @@ export class DomainStrategyCache {
 			lastAttemptAt: now,
 		};
 		if (newConsecutive >= this.consecutiveFailureThreshold) {
-			// 閾値到達 — in-memory から削除。JSONL には閾値到達状態を append しておくことで、
-			// 次回起動時のロードで `loadJsonl` が「この pathKey は破棄済み」と認識して
-			// bootstrap の値を上書き削除する。
+			// 閾値到達 — in-memory から削除して破棄済みマークを保持し、JSONL にも追記して
+			// 次回起動時や compaction 後も bootstrap の値を打ち消し続ける。
 			this.map.delete(pathKey);
+			this.recordTombstone(entry, now);
 			this.appendRuntime(entry);
 		} else {
 			this.upsert(entry);
@@ -333,6 +363,27 @@ export class DomainStrategyCache {
 
 	clear(): void {
 		this.map.clear();
+		this.invalidated.clear();
+		this.hostPromotion.clear();
+	}
+
+	private recordTombstone(entry: DomainStrategyEntry, now: number): void {
+		this.invalidated.delete(entry.pathKey);
+		this.invalidated.set(entry.pathKey, entry);
+		this.pruneTombstones(now);
+	}
+
+	private pruneTombstones(now: number): void {
+		for (const [key, entry] of this.invalidated) {
+			if (now - entry.lastAttemptAt >= this.tombstoneTtlMs) {
+				this.invalidated.delete(key);
+			}
+		}
+		while (this.invalidated.size > this.maxTombstones) {
+			const oldest = this.invalidated.keys().next().value;
+			if (oldest === undefined) break;
+			this.invalidated.delete(oldest);
+		}
 	}
 
 	/** 強制 compaction (テスト用)。通常は append 回数で自動発火する。 */
@@ -362,7 +413,8 @@ export class DomainStrategyCache {
 	 *   bootstrap は「同梱時点でのベスト経路」を表すスナップショットであり、過去の失敗カウントは
 	 *   実行環境では意味を持たないため
 	 * - **runtime (環境固有の学習履歴)**: `consecutiveFailures >= threshold` のエントリは
-	 *   「破棄済みマーク」として扱い、map から delete する (bootstrap で入っていれば打ち消し)
+	 *   「破棄済みマーク」として扱い、`map` から delete する (bootstrap を打ち消し) とともに、
+	 *   保持期間内のものは `invalidated` に残す。通常のライブ行は該当キーの `invalidated` を解除して `map` に反映する
 	 * - 後勝ち (= ファイル末尾に近いほうが優先) で同 pathKey を上書き
 	 * - 不正な行 (JSON parse 失敗 / schema 不一致) は無視
 	 * - ファイル未存在は OK (no-op)
@@ -380,6 +432,7 @@ export class DomainStrategyCache {
 			process.stderr.write(`[summaly][domainStrategyCache] failed to read ${label} JSONL ${path}: ${e instanceof Error ? e.message : String(e)}\n`);
 			return 0;
 		}
+		const now = this.now();
 		let count = 0;
 		for (const line of text.split('\n')) {
 			if (line.trim() === '') continue;
@@ -398,7 +451,11 @@ export class DomainStrategyCache {
 			} else if (parsed.consecutiveFailures >= this.consecutiveFailureThreshold) {
 				// runtime の閾値到達エントリは「破棄済みマーク」として扱い、bootstrap を打ち消す。
 				this.map.delete(parsed.pathKey);
+				if (now - parsed.lastAttemptAt < this.tombstoneTtlMs) {
+					this.recordTombstone(parsed, now);
+				}
 			} else {
+				this.invalidated.delete(parsed.pathKey);
 				this.upsert(parsed);
 			}
 		}
@@ -445,7 +502,7 @@ export class DomainStrategyCache {
 	}
 
 	/**
-	 * runtime JSONL を現在の map 内容で書き換える (compaction)。
+	 * runtime JSONL を現在の map 内容と保持期間・件数上限内の破棄済みマーク (invalidated) で書き換える (compaction)。
 	 *
 	 * 同期 I/O だが、`setImmediate` 経由で defer されているため呼び出しスタックは
 	 * リクエスト処理から切り離されている。`writeFileSync` で tmp に書いて `renameSync`
@@ -454,8 +511,10 @@ export class DomainStrategyCache {
 	private doCompact(): void {
 		this.compactingScheduled = false;
 		if (this.runtimePath == null) return;
-		const tmpPath = `${this.runtimePath}.tmp.${process.pid}.${Date.now()}`;
-		const lines = Array.from(this.map.values())
+		const now = this.now();
+		this.pruneTombstones(now);
+		const tmpPath = `${this.runtimePath}.tmp.${process.pid}.${now}`;
+		const lines = [...this.map.values(), ...this.invalidated.values()]
 			.map(e => JSON.stringify(e) + '\n')
 			.join('');
 		try {

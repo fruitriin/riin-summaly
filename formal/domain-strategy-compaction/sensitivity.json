@@ -1,0 +1,37 @@
+{
+  "baseline": {
+    "cmd": "/Users/riin/workspace/formal-bughunt/toolkit/bin/fm-tlc DomainStrategyCompaction.tla -c fixed.cfg --expect ok -q"
+  },
+  "classes": [
+    {
+      "class": "B1: 破棄済み bootstrap エントリの compaction 後復活",
+      "mutants": [
+        {
+          "name": "model/current_drop_tombstone",
+          "cmd": "/Users/riin/workspace/formal-bughunt/toolkit/bin/fm-tlc DomainStrategyCompaction.tla -c current.cfg -q",
+          "detectWhen": { "exit": [1], "output": "NoBootstrapResurrection が破れた" }
+        }
+      ]
+    },
+    {
+      "class": "B2: 閾値以上の失敗回数エントリが in-memory に残存",
+      "mutants": [
+        {
+          "name": "model/no_threshold_delete",
+          "cmd": "/Users/riin/workspace/formal-bughunt/toolkit/bin/fm-tlc DomainStrategyCompaction.tla -c mutant-no-threshold-delete.cfg -q",
+          "detectWhen": { "exit": [1], "output": "NoOverThresholdLive が破れた" }
+        }
+      ]
+    },
+    {
+      "class": "B3: recordSuccess の runtime 戦略が compaction + restart で消失",
+      "mutants": [
+        {
+          "name": "model/drop_live_on_compact",
+          "cmd": "/Users/riin/workspace/formal-bughunt/toolkit/bin/fm-tlc DomainStrategyCompaction.tla -c mutant-drop-live.cfg -q",
+          "detectWhen": { "exit": [1], "output": "LiveRuntimeSurvivesRestart が破れた" }
+        }
+      ]
+    }
+  ]
+}
