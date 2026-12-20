@@ -180,3 +180,7 @@ curl_cffi (phase12.5) は M〜L で済んだが、Playwright は **メモリ要�
 - [docs/knowhow/curl-cffi-tls-impersonation.md](../knowhow/curl-cffi-tls-impersonation.md) — spawn-per-request の防衛パターン (Playwright でも踏襲)
 - [docs/knowhow/domain-strategy-cache.md](../knowhow/domain-strategy-cache.md) — phase14 経路学習キャッシュへの統合方針
 - [docs/plans/phase12.5-curl-cffi-fetcher.md](phase12.5-curl-cffi-fetcher.md) — 構造的に同じパターンの先行例
+
+## 取り下げ（2026-12-20）
+
+[phase23.2-cf-browser-rendering-fallback.md](phase23.2-cf-browser-rendering-fallback.md) の Cloudflare Browser Run フォールバックで代替したため、この計画は取り下げる。VPS に Chromium を常駐させずに、JS 実行後の OGP を取得できる。実機計測では、fail mode J のニトリも Browser Run から取得できた。

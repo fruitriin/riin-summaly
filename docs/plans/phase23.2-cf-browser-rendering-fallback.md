@@ -88,19 +88,19 @@ dailyBrowserSeconds = 480
   - **費用の目安:** OGP のある SPA は 1 回 2〜3 秒。既定の 480 秒/日でおよそ 150〜200 回に当たる
 
 ### Step 2: Worker 実装 (`tools/cf-browser-worker/`) (M)
-- [ ] HMAC 認証＋**Durable Object によるブラウザ時間の日次上限強制**＋`quickAction("content")`（リソース遮断・`og:title` 待機）＋`<head>` 切り出しと `head_html` 返却の Worker を実装
-- [ ] `README.md` / `wrangler.toml` 整備・`tsc --noEmit` 通過
+- [x] HMAC 認証＋**Durable Object によるブラウザ時間の日次上限強制**＋`quickAction("content")`（リソース遮断・`og:title` 待機）＋`<head>` 切り出しと `head_html` 返却の Worker を実装
+- [x] `README.md` / `wrangler.toml` 整備・`tsc --noEmit` 通過
 
 ### Step 3: summaly 本体への後段フォールバック統合 (M)
-- [ ] `src/utils/browser-render-fallback.ts` 実装（ローカル日次上限カウンタ・ネガティブキャッシュ・HMAC 署名・`maxSize` ガード）
-- [ ] `src/index.ts` の `isThinSummary` 経路にオプトイン統合
-- [ ] `bin/config-loader.ts` / `bin/healthcheck.ts` / `config.example.toml` / `docs/deploy-examples/` 更新
+- [x] `src/utils/browser-render-fallback.ts` 実装（ローカル日次上限カウンタ・ネガティブキャッシュ・HMAC 署名・`maxSize` ガード）
+- [x] `src/index.ts` の `isThinSummary` 経路にオプトイン統合
+- [x] `bin/config-loader.ts` / `bin/healthcheck.ts` / `config.example.toml` / `docs/deploy-examples/` 更新
 
 ### Step 4: テスト・ドキュメント・`phase15.1` 取り下げ・品質ゲート (S〜M)
-- [ ] `test/browser-render-fallback.test.ts` 追加（thin 時のみ発火・非 thin 時は非発火・日次上限超過時スキップ・直列化・日次とレートの 429 の区別・ネガティブキャッシュ・HMAC 署名・`enabled=false` 無影響）
-- [ ] [phase15.1-playwright-fallback.md](phase15.1-playwright-fallback.md) に「phase23.2 で代替済み・取り下げ」を明記し、`TODO.md` からも取り下げ・アーカイブへ移動する
-- [ ] `docs/SETUP.md` / `docs/knowhow/spa-dynamic-ogp-unfixable.md` / `CHANGELOG.md` 更新
-- [ ] 全検証通過
+- [x] `test/browser-render-fallback.test.ts` 追加（thin 時のみ発火・非 thin 時は非発火・日次上限超過時スキップ・直列化・日次とレートの 429 の区別・ネガティブキャッシュ・HMAC 署名・`enabled=false` 無影響）
+- [x] [phase15.1-playwright-fallback.md](phase15.1-playwright-fallback.md) に「phase23.2 で代替済み・取り下げ」を明記し、`TODO.md` からも取り下げ・アーカイブへ移動する
+- [x] `docs/SETUP.md` / `docs/knowhow/spa-dynamic-ogp-unfixable.md` / `CHANGELOG.md` 更新
+- [x] 全検証通過
 
 ## 検証
 
@@ -111,3 +111,26 @@ dailyBrowserSeconds = 480
 ## サイズ見積もり
 
 M〜L（Step 1 の GO/NO-GO 確認後、Step 2 と Step 3-4 の 1〜2 セッション）
+
+## 実装完了状況
+
+2026-12-20 に完了し、取り込んだ（b4e3dda..8a4daea）。実装は Antigravity が担当し、Claude が 2 回レビューした（r1 は REQUEST_CHANGES、r2 で承認）。Step 1 の実機計測に合わせて、次の 2 点を設計詳細から変えている。
+
+- **待ち合わせ:** `waitForSelector` を使わず、`gotoOptions.waitUntil: "domcontentloaded"` と `gotoOptions.timeout: 10000` だけを指定する
+- **返す内容:** `<head>` を切り詰めず、HTML 全体（走査上限 4 MiB）から `<title>`・`<meta>`・関連 `<link>`・`<base>`・JSON-LD だけを抜き出し、128 KiB を上限に返す
+
+レビューでは次の点を強化した。
+
+- **日次上限（Worker）:** Durable Object の `/reserve`・`/finalize` で、見込みの時間を先に予約し、実測との差を補正する。同時に描画できるのは 2 件まで。DO が落ちたときは 503 で拒否する
+- **待ち時間（summaly 側）:** 行列は 3 件まで、待ち時間の上限は 3 秒。DNS 解決（2 秒）を含むジョブ全体に `timeoutMs` の締切を掛ける
+- **遷移先の扱い:** 最終 URL がガードを通らなければ、中身を返さず `final_url_rejected` にする
+- **失敗の記録:** 失敗したホストは 10 分間ネガティブキャッシュに入れる（429 は除く）。429 の分類は、判断に迷うものをレート上限の側に倒す
+- **型チェック:** Worker の型チェックを `pnpm typecheck` に含めた
+
+検証: Node 1005 passed・1 skipped（Worker 12 件を含む）、型チェック・eslint・ビルドはエラーなし。
+
+残り（運用者の作業）:
+
+- Worker のデプロイ（`wrangler deploy`、Durable Objects の migration を含む）
+- 本番での実際の描画の確認
+- `x-browser-final-url` ヘッダが実際に返るかの確認

@@ -1,5 +1,13 @@
 # SPA + JavaScript 動的 OGP 注入は summaly では救援不可
 
+> **2026-12-20 更新: Cloudflare Browser Run で救援できるようになった（phase23.2）**: 既定では無効の `[scraping.browser_render]` を有効にすると、通常経路の結果が thin だったときだけ、Cloudflare Browser Run で描画した HTML からメタタグを抜き出す。実機計測では、ニトリ商品ページの og:title・og:description・og:image がすべて取れた（ブラウザ時間 2.4 秒）。下の「救援不可」は、この機能を使わない場合の整理として読む。
+>
+> 実機計測で分かった落とし穴:
+> - `waitForSelector` で og:title を待つと、OGP のないページでは timeout に 5000 を指定しても約 10.7 秒かかって 422（code 6002）になり、HTML が返らない。ニトリでは、待ち合わせを入れると og:image が `undefined` の途中の状態を拾った。`waitUntil: "domcontentloaded"` だけで足りた
+> - 描画後の `<head>` は 207〜390 KiB あり、og:title は先頭から約 125 KiB の位置にあった（前にインラインスクリプトが並ぶ）。`<head>` を一定サイズで切り詰めると取りこぼすので、タグだけを抜き出す
+> - Browser Run の通信は bot として識別される（`cf-brapi-*` ヘッダと Web Bot Auth の署名）。WAF で拒否しているサイトは救えない可能性がある
+
+
 > **2026-05-10 第 2 例: monotaro (モノタロウ) も fail mode J 確定**: phase18 hedge race
 > + pino ログ拡張 (commit 206e646 / f485d77) で各経路の error message を本番 journalctl
 > から取れるようになり、monotaro の各経路を確定:

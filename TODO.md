@@ -35,7 +35,7 @@ phase 番号は **着手順**（数値が小さいほど先）。同じ大番号
 | — | 15.6 | [docs/plans/phase15.6-nsfw-card-suppress-shared.md](docs/plans/phase15.6-nsfw-card-suppress-shared.md) — NSFW プラグイン共通: card 抑制 + embed フル表示の二層構造を `dlsite` / `iwara` / `komiflo` / `nijie` に横展開。`src/utils/nsfw-card-suppress.ts` + `nsfw-embed-html.ts` の共通 helper 化、5 プラグインで sensitive=true のときのみ抑制発火、`renderEmbed` 経由フル表示。dlsite `/comic/` / iwara `www.` 等の sensitive=false 経路は素通し維持 | M | 完了 (2026-05-11、本番デプロイは運用者側) |
 | — | 15.5 | [docs/plans/phase15.5-dmm-card-suppress-embed.md](docs/plans/phase15.5-dmm-card-suppress-embed.md) — DMM プラグイン card 抑制 + embed フル表示の二層構造。phase15.3 の素朴実装で og:image / og:description が直球すぎた問題への対応。card は title 「【sitename】og:title」 / description 固定 「【R-18】 内容を伏せています」 / thumbnail null、`renderEmbed` で作品サムネ・あらすじをフル表示 (embed は明示展開原則)。XSS 防御 + CSP 多層防御 | M | 完了 (2026-05-10、本番デプロイは運用者側) |
 | — | 15.3 | [docs/plans/phase15.3-plugin-dmm.md](docs/plans/phase15.3-plugin-dmm.md) — DMM (FANZA) プラグイン。`dmm.co.jp` 全サブドメインで age_check ゲートを `facebookexternalhit/1.1` UA allowlist 経由で素通し (fail mode G、nintendo-store と同型)。`skipRedirectResolution = true` で HEAD probe による gate 書き換えを回避、`sensitive: true` 固定、両 config example でコメントアウトデフォルト (NSFW 慣例) | S | 完了 (2026-05-10、本番デプロイ + 動作確認は運用者側) |
-| 低 | 15.1 | [docs/plans/phase15.1-playwright-fallback.md](docs/plans/phase15.1-playwright-fallback.md) — Playwright モード (fail mode I 救援、SPA + JS 動的 OGP 注入対応)。phase14 経路学習キャッシュに `'playwright'` strategy を追加。`tools/playwright-fetcher/` 独立構成、allowlist 必須、メモリ要件あり (Vultr 拡張)。実ブラウザレンダリングのため最終手段位置付け | L〜XL | 未着手 (着手トリガー: fail mode I 発生頻度 月 N 件 / 個人的に preview したい SPA EC が増えた時) |
+| — | 15.1 | [docs/plans/phase15.1-playwright-fallback.md](docs/plans/phase15.1-playwright-fallback.md) — Playwright モード (fail mode I 救援、SPA + JS 動的 OGP 注入対応)。phase14 経路学習キャッシュに `'playwright'` strategy を追加。`tools/playwright-fetcher/` 独立構成、allowlist 必須、メモリ要件あり (Vultr 拡張)。実ブラウザレンダリングのため最終手段位置付け | L〜XL | 取り下げ（2026-12-20、phase23.2 の Browser Run フォールバックで代替） |
 | — | 15.4 | [docs/plans/phase15.4-plugin-nitori.md](docs/plans/phase15.4-plugin-nitori.md) — ニトリ (nitori-net.jp) プラグイン。公式 JSON API + curl_cffi 経路で TLS bot block 迂回を試みたが、**Followup #2 (2026-05-10)** で fail mode J 確定 (datacenter IP 全般 block、CF Workers proxy AS13335 でも 520 を観測)。プラグイン本体は維持、両 config example の `[plugins].allowed` からはコメントアウト形式で外す。家庭用 IP / library 直接利用者は引き続き使える。Followup #1 の curl_cffi CLI `--header` 機構は他の JSON API ケース用に資産として残す | M | 完了 (2026-05-10、fail mode J で本番運用は救援不可、Playwright (phase15.1) または residential proxy 待ち) |
 | — | 16.1 | [docs/plans/phase16.1-docs-route-strategy.md](docs/plans/phase16.1-docs-route-strategy.md) — ドキュメント網羅性更新 (経路優先システムを目玉特徴に位置づけ)。README に「経路優先システム」セクション新設 + 4 経路 (Summaly UA / SNS Bot UA / Proxy / curl_cffi) + 経路学習キャッシュの俯瞰、プラグイン表に kakuyomu 行 + 経路列追加、test/readme-plugins.test.ts で同期漏れを構造的にガード | S〜M | 完了 (2026-05-08) |
 | — | 16.2 | [docs/plans/phase16.2-deprecated-md.md](docs/plans/phase16.2-deprecated-md.md) — 廃止された機能の経緯記述を `DEPRECATED.md` に集約。旧 fastify-cli / 診断エンドポイント / parseFailureLogEndpoint / forceX プラグインフラグの 4 機能について「旧 / 新 / 廃止理由 / 移行手順」を一貫構成で記載、各 docs からは 1 行サマリ + リンクに簡素化 | S〜M | 完了 (2026-05-09) |
@@ -63,7 +63,7 @@ phase 番号は **着手順**（数値が小さいほど先）。同じ大番号
 | — | 22.2 | [docs/plans/phase22.2-curl-cffi-daemon-and-impersonate.md](docs/plans/phase22.2-curl-cffi-daemon-and-impersonate.md) — `fetch.py` の `CURLOPT_RESOLVE` IP 固定＋impersonate 更新＋HTTP/1.1 フォールバック、および `tools/curl-cffi-fetcher` 常駐デーモン化（UDS `http://unix:` / TCP、v2 HMAC＋nonce 認証） | M〜L | 完了 (2026-12-20、レビューで非 loopback の secret 必須化・スローロリス対策・環境変数プロキシ無効化・IDN の punycode 化を追加。959 件 + Python 18 件 pass) |
 | — | 22.3 | [docs/plans/phase22.3-sqlite-persistent-cache.md](docs/plans/phase22.3-sqlite-persistent-cache.md) — Node 標準 `node:sqlite` によるオプトイン L2 永続キャッシュ（`[summaly.cache].sqlitePath`、デフォルト無効、遅延バッチ書き込み、`inMemory = false` 単独動作対応） | M | 完了 (2026-12-20、レビューで setup() 例外時の done 漏れ・ファイル権限 0600・スキーマ版管理を追加。933 件 pass) |
 | — | 23.1 | [docs/plans/phase23.1-home-relay-egress.md](docs/plans/phase23.1-home-relay-egress.md) — 自宅回線リレー経路（`[scraping.home_relay]`、**デフォルト `enabled = false`**）。phase22.2 デーモン＋`CURLOPT_RESOLVE`＋v2 HMAC＋動的 WAN IP / IPv6 プレフィックス拒否で fail mode J を救援 | M〜L | 完了（2026-12-20、4d30d03..ddd0c92。自宅側の実機セットアップは運用者の作業） |
-| 低 | 23.2 | [docs/plans/phase23.2-cf-browser-rendering-fallback.md](docs/plans/phase23.2-cf-browser-rendering-fallback.md) — Cloudflare Browser Rendering フォールバック（`[scraping.browser_render]`、**デフォルト `enabled = false`**）。HTTP 200 + thin 時のみ `<head>` 描画（Worker 側 Durable Object によるブラウザ時間の日次上限＋完了時 phase15.1 取り下げ） | M〜L | Step 1 完了（2026-12-20 実機計測で GO。waitForSelector 不使用・head 切り詰めでなくメタ抽出・ニトリも救援可を確認）。Step 2〜4 は未着手 |
+| — | 23.2 | [docs/plans/phase23.2-cf-browser-rendering-fallback.md](docs/plans/phase23.2-cf-browser-rendering-fallback.md) — Cloudflare Browser Rendering フォールバック（`[scraping.browser_render]`、**デフォルト `enabled = false`**）。HTTP 200 + thin 時のみ `<head>` 描画（Worker 側 Durable Object によるブラウザ時間の日次上限＋完了時 phase15.1 取り下げ） | M〜L | 完了（2026-12-20、b4e3dda..8a4daea。Worker のデプロイと本番での確認は運用者の作業） |
 
 ### 将来検討メモ (Plan は未起票)
 
@@ -119,7 +119,7 @@ phase12.6 完了（sqex プラグイン + forceProxyFallback 新設、エラー�
 phase13.1 ほぼ完了（Step 1+2+3+4 部分+6+7 完了 2026-05-08、Step 5 dev 手動のみ残）
 phase14   ほぼ完了（Step 1+2+3+4+6+7+5 部分 (`/api/strategy-cache`) 完了 2026-05-08、残る Step 5 UI パネル + 目視検証のみ — 手動範囲）
    ↓
-phase15.1 未着手（Playwright モード、fail mode I 救援。着手トリガー: 発生頻度月 N 件 / 個人的に preview したい SPA EC 増加）
+phase15.1 取り下げ（phase23.2 で代替）
    ↓
 phase18   完了（Hedged fallback、champion / challenger 並列発火で経路選定全自動化、BREAKING、phase18.1 派生対応含む）
    ↓
@@ -152,7 +152,7 @@ phase23.1 完了（自宅回線リレー経路、既定 off。WAN / IPv6 / NAT64
 [独立トラック]
 phase21.5 完了（コメント誘導 ESLint プラグイン warn 導入） → phase21.6 完了（既存コメント引っ越し＋error 格上げ）
 phase22.1 見送り（<head> パース軽量化/打ち切り — Step 0 本番計測で NO-GO）
-phase23.2 未着手（CF Browser Rendering、既定 off — Step 1 GO/NO-GO 後）
+phase23.2 完了（CF Browser Run フォールバック、既定 off。実機計測で GO、ニトリも取得可）
 ```
 
 ---
