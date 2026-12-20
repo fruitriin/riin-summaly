@@ -23,6 +23,12 @@ import {
 	isAllowedHomeRelayUrl,
 	resolveHomeRelaySecret,
 } from '../src/utils/home-relay.js';
+import {
+	DEFAULT_BROWSER_RENDER_DAILY_SECONDS,
+	DEFAULT_BROWSER_RENDER_TIMEOUT_MS,
+	isPublicIpAddress,
+	resolveBrowserRenderSecret,
+} from '../src/utils/browser-render-fallback.js';
 import { FACEBOOK_BOT_UA } from '../src/utils/user-agents.js';
 
 export interface ServerOptions {
@@ -136,7 +142,7 @@ const DEFAULT_PARSE_FAILURE_LOG_BLOCKED_JSONL_PATH = './data/parse-failures-bloc
 const TOP_LEVEL_KEYS = ['server', 'summaly', 'scraping', 'plugins', 'diagnostics', 'embed'] as const;
 const SERVER_KEYS = ['host', 'port'] as const;
 const EMBED_KEYS = ['enabled', 'publicUrl', 'frameAncestors'] as const;
-const SCRAPING_KEYS = ['fallback', 'proxy', 'curl_cffi', 'home_relay', 'strategy_cache'] as const;
+const SCRAPING_KEYS = ['fallback', 'proxy', 'curl_cffi', 'home_relay', 'browser_render', 'strategy_cache'] as const;
 const SCRAPING_FALLBACK_KEYS = ['enabled', 'userAgent', 'hedgedThresholdMs', 'hedgeSuppressTtlMs'] as const;
 const SCRAPING_PROXY_KEYS = ['enabled', 'url', 'secret', 'timeoutMs', 'startupCheck'] as const;
 const SCRAPING_CURL_CFFI_KEYS = [
@@ -145,6 +151,9 @@ const SCRAPING_CURL_CFFI_KEYS = [
 ] as const;
 const SCRAPING_HOME_RELAY_KEYS = [
 	'enabled', 'url', 'secret', 'timeoutMs', 'impersonate', 'onlyOnFallback',
+] as const;
+const SCRAPING_BROWSER_RENDER_KEYS = [
+	'enabled', 'url', 'secret', 'timeoutMs', 'dailyBrowserSeconds',
 ] as const;
 const SCRAPING_STRATEGY_CACHE_KEYS = [
 	'enabled', 'bootstrapPath', 'runtimePath', 'maxEntries', 'consecutiveFailureThreshold', 'compactionThreshold',
@@ -290,6 +299,7 @@ function parseScrapingSection(rawScraping: Toml, out: SummalyOptions): void {
 	parseProxySection(t.proxy, out);
 	parseCurlCffiSection(t['curl_cffi'], out);
 	parseHomeRelaySection(t['home_relay'], out);
+	parseBrowserRenderSection(t['browser_render'], out);
 	parseStrategyCacheSection(t['strategy_cache'], out);
 }
 
@@ -496,6 +506,64 @@ function parseHomeRelaySection(rawHomeRelay: Toml, out: SummalyOptions): void {
 		timeoutMs,
 		impersonate,
 		onlyOnFallback,
+	};
+}
+
+function parseBrowserRenderSection(rawBrowserRender: Toml, out: SummalyOptions): void {
+	if (rawBrowserRender === undefined) return;
+	const t = expectTable(rawBrowserRender, 'scraping.browser_render');
+	expectKnownKeys(t, SCRAPING_BROWSER_RENDER_KEYS, 'scraping.browser_render');
+
+	const enabled = readBoolean(t, 'enabled', 'scraping.browser_render.enabled') ?? false;
+	if (!enabled) return;
+
+	const url = readNonEmptyString(t, 'url', 'scraping.browser_render.url');
+	if (url === undefined) {
+		throw new RangeError('config: `scraping.browser_render.url` is required when scraping.browser_render.enabled = true');
+	}
+	const isPlaceholder = /<[^>]+>/.test(url);
+	let parsedUrl: URL;
+	try {
+		parsedUrl = new URL(url.replace(/<[^>]+>/g, 'placeholder'));
+	} catch {
+		throw new RangeError('config: `scraping.browser_render.url` must be a valid https URL');
+	}
+	if (parsedUrl.protocol !== 'https:') {
+		throw new RangeError('config: `scraping.browser_render.url` must use https: scheme');
+	}
+	if (parsedUrl.username !== '' || parsedUrl.password !== '') {
+		throw new RangeError('config: `scraping.browser_render.url` must not contain userinfo');
+	}
+	if (!isPlaceholder) {
+		const rawHost = parsedUrl.hostname.toLowerCase().replace(/\.+$/, '');
+		const host = rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost;
+		if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) {
+			throw new RangeError('config: `scraping.browser_render.url` must not target localhost or internal hostnames');
+		}
+		if (ipaddr.isValid(host) && !isPublicIpAddress(host)) {
+			throw new RangeError('config: `scraping.browser_render.url` must not target private or non-public IP addresses');
+		}
+	}
+
+	const configSecret = readString(t, 'secret', 'scraping.browser_render.secret');
+	const secret = resolveBrowserRenderSecret(configSecret);
+	if (secret === '') {
+		throw new RangeError(
+			'config: scraping.browser_render.enabled = true ですが secret が未設定です。'
+			+ ' 環境変数 SUMMALY_BROWSER_RENDER_SECRET または `[scraping.browser_render].secret` のいずれかを設定してください',
+		);
+	}
+
+	const timeoutMs = readPositiveInteger(t, 'timeoutMs', 'scraping.browser_render.timeoutMs') ?? DEFAULT_BROWSER_RENDER_TIMEOUT_MS;
+	const dailyBrowserSeconds = readPositiveInteger(t, 'dailyBrowserSeconds', 'scraping.browser_render.dailyBrowserSeconds')
+		?? DEFAULT_BROWSER_RENDER_DAILY_SECONDS;
+
+	out.browserRender = {
+		enabled: true,
+		url,
+		secret,
+		timeoutMs,
+		dailyBrowserSeconds,
 	};
 }
 

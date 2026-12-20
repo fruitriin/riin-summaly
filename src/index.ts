@@ -4,11 +4,17 @@
  */
 
 import got, { type Agents as GotAgents } from 'got';
+import * as cheerio from 'cheerio';
 import { LRUCache } from 'lru-cache';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { SummalyResult as _SummalyResult } from '@/summary.js';
 import { SummalyPlugin as _SummalyPlugin } from '@/iplugin.js';
-import { general, type GeneralScrapingOptions } from '@/general.js';
+import { general, parseGeneral, type GeneralScrapingOptions } from '@/general.js';
+import {
+	fetchBrowserRenderHead,
+	markBrowserRenderHostNegative,
+	type BrowserRenderConfig,
+} from '@/utils/browser-render-fallback.js';
 import { DEFAULT_BOT_UA, DEFAULT_OPERATION_TIMEOUT, DEFAULT_RESPONSE_TIMEOUT, assertPublicIpResponse, getEffectiveAgent, setAgent } from '@/utils/got.js';
 import { plugins as builtinPlugins } from '@/plugins/index.js';
 import { KNOWN_SHORT_HOSTS } from '@/utils/short-urls.js';
@@ -269,6 +275,12 @@ export type SummalyOptions = {
 	homeRelay?: import('@/utils/home-relay.js').HomeRelayConfig;
 
 	/**
+	 * 薄口 (thin) 判定後のみ発火する Cloudflare Browser Run フォールバック設定。
+	 * `undefined` または `enabled === false` なら無効（既存挙動に一切影響しない）。
+	 */
+	browserRender?: BrowserRenderConfig;
+
+	/**
 	 * Hedged race の champion 単独猶予期間 (ms) (phase18)。
 	 * champion がこの時間内に valid な response を返さなければ、challengers (残り全 strategy) を
 	 * 並列発火する。デフォルト 5000 (5 秒)。0 にすると即時並列発火 (debug / explore 用)。
@@ -517,6 +529,74 @@ function recordCacheFailure(state: CacheRecordingState): void {
 	cache.recordFailure(state.recordKey);
 }
 
+function sanitizeSummaryUrls(summary: Awaited<ReturnType<typeof general>>): void {
+	if (summary == null) return;
+	// 結果に含まれる URL を sanitize（https/http/data:<10KB> のみ許可）
+	summary.icon = sanitizeUrl(summary.icon);
+	summary.thumbnail = sanitizeUrl(summary.thumbnail);
+	if (summary.player.url != null) {
+		const sanitizedPlayer = sanitizeUrl(summary.player.url);
+		if (sanitizedPlayer == null) {
+			// URL が弾かれたら allow / 寸法も残さずプレーヤー全体をリセットする
+			// （url が null なのに allow が残ると利用側が誤って permission を渡す可能性がある）
+			summary.player = { url: null, width: null, height: null, allow: [] };
+		} else {
+			summary.player.url = sanitizedPlayer;
+		}
+	}
+	if (summary.medias != null) {
+		summary.medias = summary.medias
+			.map(u => sanitizeUrl(u))
+			.filter((u): u is string => u != null);
+	}
+}
+
+async function tryBrowserRenderFallback(
+	actualUrl: string,
+	parsedUrl: URL,
+	cfg: BrowserRenderConfig,
+	scrapingOptions: GeneralScrapingOptions,
+): Promise<SummalyResult | null> {
+	const rendered = await fetchBrowserRenderHead(actualUrl, cfg);
+	if (rendered == null) return null;
+
+	if (rendered.headHtml.trim() === '') {
+		markBrowserRenderHostNegative(parsedUrl.hostname);
+		return null;
+	}
+
+	let renderedSummary: Awaited<ReturnType<typeof general>>;
+	try {
+		const $ = cheerio.load(rendered.headHtml);
+		const syntheticRes = {
+			$,
+			response: {
+				headers: {},
+				statusCode: rendered.status,
+				url: rendered.finalUrl,
+			},
+		} as unknown as Parameters<typeof parseGeneral>[1];
+		renderedSummary = await parseGeneral(new URL(rendered.finalUrl), syntheticRes, scrapingOptions);
+	} catch {
+		return null;
+	}
+
+	if (renderedSummary == null) {
+		markBrowserRenderHostNegative(parsedUrl.hostname);
+		return null;
+	}
+
+	sanitizeSummaryUrls(renderedSummary);
+	const renderedResult = Object.assign(renderedSummary, {
+		url: actualUrl,
+	});
+	if (isThinSummary(renderedResult)) {
+		markBrowserRenderHostNegative(parsedUrl.hostname);
+		return null;
+	}
+	return renderedResult;
+}
+
 /**
  * Summarize an web page
  */
@@ -590,24 +670,7 @@ export const summaly = async (url: string, options?: SummalyOptions): Promise<Su
 		throw new Error('failed summarize');
 	}
 
-	// 結果に含まれる URL を sanitize（https/http/data:<10KB> のみ許可）
-	summary.icon = sanitizeUrl(summary.icon);
-	summary.thumbnail = sanitizeUrl(summary.thumbnail);
-	if (summary.player.url != null) {
-		const sanitizedPlayer = sanitizeUrl(summary.player.url);
-		if (sanitizedPlayer == null) {
-			// URL が弾かれたら allow / 寸法も残さずプレーヤー全体をリセットする
-			// （url が null なのに allow が残ると利用側が誤って permission を渡す可能性がある）
-			summary.player = { url: null, width: null, height: null, allow: [] };
-		} else {
-			summary.player.url = sanitizedPlayer;
-		}
-	}
-	if (summary.medias != null) {
-		summary.medias = summary.medias
-			.map(u => sanitizeUrl(u))
-			.filter((u): u is string => u != null);
-	}
+	sanitizeSummaryUrls(summary);
 
 	const result = Object.assign(summary, {
 		url: actualUrl,
@@ -621,6 +684,12 @@ export const summaly = async (url: string, options?: SummalyOptions): Promise<Su
 	// 順序を入れ替えて `summary` を直接渡すと `summary.url` が undefined で thin 判定が壊れる。
 	if (isThinSummary(result)) {
 		recordCacheFailure(cacheRecording);
+		if (!match && opts.browserRender?.enabled === true) {
+			const rescued = await tryBrowserRenderFallback(actualUrl, _url, opts.browserRender, scrapingOptions);
+			if (rescued != null) {
+				return rescued;
+			}
+		}
 	} else {
 		recordCacheSuccess(cacheRecording);
 	}

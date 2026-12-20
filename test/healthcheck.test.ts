@@ -579,3 +579,61 @@ describe('runConfigHealthchecks — home_relay', () => {
 		expect(() => runConfigHealthchecks(cfg)).not.toThrow();
 	});
 });
+
+describe('runConfigHealthchecks — browser_render', () => {
+	test('enabled = false なら placeholder でも通過する', () => {
+		const cfg = emptyConfig();
+		cfg.summaly.browserRender = {
+			enabled: false,
+			url: 'https://summaly-browser.<your>.workers.dev',
+			secret: '...',
+			timeoutMs: 15000,
+			dailyBrowserSeconds: 480,
+		};
+		expect(() => runConfigHealthchecks(cfg)).not.toThrow();
+	});
+
+	test('enabled = true で placeholder URL / secret は起動失敗', () => {
+		const cfgUrl = emptyConfig();
+		cfgUrl.summaly.browserRender = {
+			enabled: true,
+			url: 'https://summaly-browser.<your>.workers.dev',
+			secret: 'real-secret',
+			timeoutMs: 15000,
+			dailyBrowserSeconds: 480,
+		};
+		expect(() => runConfigHealthchecks(cfgUrl)).toThrow(/browser_render\.url が placeholder/);
+
+		const cfgSecretDots = emptyConfig();
+		cfgSecretDots.summaly.browserRender = {
+			enabled: true,
+			url: 'https://summaly-browser.example.workers.dev',
+			secret: '...',
+			timeoutMs: 15000,
+			dailyBrowserSeconds: 480,
+		};
+		expect(() => runConfigHealthchecks(cfgSecretDots)).toThrow(/browser_render\.secret が placeholder/);
+
+		const cfgSecretAngle = emptyConfig();
+		cfgSecretAngle.summaly.browserRender = {
+			enabled: true,
+			url: 'https://summaly-browser.example.workers.dev',
+			secret: '<your-secret>',
+			timeoutMs: 15000,
+			dailyBrowserSeconds: 480,
+		};
+		expect(() => runConfigHealthchecks(cfgSecretAngle)).toThrow(/browser_render\.secret が placeholder/);
+	});
+
+	test('実値設定なら通過', () => {
+		const cfg = emptyConfig();
+		cfg.summaly.browserRender = {
+			enabled: true,
+			url: 'https://summaly-browser.example.workers.dev',
+			secret: 'real-secret',
+			timeoutMs: 15000,
+			dailyBrowserSeconds: 480,
+		};
+		expect(() => runConfigHealthchecks(cfg)).not.toThrow();
+	});
+});

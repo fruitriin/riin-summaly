@@ -33,8 +33,28 @@ export function runConfigHealthchecks(config: ParsedConfig): void {
 	checkProxy(config);
 	checkCurlCffi(config);
 	checkHomeRelay(config);
+	checkBrowserRender(config);
 	checkEmbed(config);
 	checkSqliteCache(config);
+}
+
+function checkBrowserRender(config: ParsedConfig): void {
+	const cfg = config.summaly.browserRender;
+	if (cfg === undefined || !cfg.enabled) return;
+
+	if (PLACEHOLDER_PATTERN.test(cfg.url)) {
+		throw new Error(
+			`config: scraping.browser_render.url が placeholder のままです: ${cfg.url}\n`
+			+ `  対処: tools/cf-browser-worker/README.md に従って Worker をデプロイし、https URL を `
+			+ `[scraping.browser_render].url に設定してください`,
+		);
+	}
+	if (cfg.secret === '' || cfg.secret === '...' || PLACEHOLDER_PATTERN.test(cfg.secret)) {
+		throw new Error(
+			`config: scraping.browser_render.secret が placeholder のままです\n`
+			+ `  対処: env SUMMALY_BROWSER_RENDER_SECRET に Worker 側 SHARED_SECRET と同じ値を設定してください`,
+		);
+	}
 }
 
 function checkHomeRelay(config: ParsedConfig): void {

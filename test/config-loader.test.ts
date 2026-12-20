@@ -12,7 +12,7 @@
  * - `useRange` の internal default を true に
  */
 
-import { describe, expect, test } from 'vitest';
+import { afterEach, describe, expect, test } from 'vitest';
 import { parseTomlConfigString } from '../bin/config-loader.js';
 
 describe('parseTomlConfigString — 基本パース', () => {
@@ -809,5 +809,107 @@ describe('parseTomlConfigString — [summaly.cache] SQLite 永続キャッシュ
 				sqliteMaxEntries = ${bad}
 			`)).toThrow(/positive integer/);
 		}
+	});
+});
+
+describe('parseTomlConfigString — [scraping.browser_render]', () => {
+	const origEnv = process.env.SUMMALY_BROWSER_RENDER_SECRET;
+
+	afterEach(() => {
+		if (origEnv === undefined) delete process.env.SUMMALY_BROWSER_RENDER_SECRET;
+		else process.env.SUMMALY_BROWSER_RENDER_SECRET = origEnv;
+	});
+
+	test('未設定 / enabled = false では browserRender は undefined', () => {
+		expect(parseTomlConfigString('').summaly.browserRender).toBeUndefined();
+		const cfg = parseTomlConfigString(`
+			[scraping.browser_render]
+			enabled = false
+			url = "https://summaly-browser.<your>.workers.dev"
+			secret = "..."
+		`);
+		expect(cfg.summaly.browserRender).toBeUndefined();
+	});
+
+	test('enabled = true で既定値・env secret 優先が反映される', () => {
+		delete process.env.SUMMALY_BROWSER_RENDER_SECRET;
+		const cfg = parseTomlConfigString(`
+			[scraping.browser_render]
+			enabled = true
+			url = "https://summaly-browser.example.workers.dev"
+			secret = "toml-secret"
+		`);
+		expect(cfg.summaly.browserRender).toEqual({
+			enabled: true,
+			url: 'https://summaly-browser.example.workers.dev',
+			secret: 'toml-secret',
+			timeoutMs: 15000,
+			dailyBrowserSeconds: 480,
+		});
+
+		process.env.SUMMALY_BROWSER_RENDER_SECRET = 'env-secret';
+		const envCfg = parseTomlConfigString(`
+			[scraping.browser_render]
+			enabled = true
+			url = "https://summaly-browser.example.workers.dev"
+			timeoutMs = 20000
+			dailyBrowserSeconds = 300
+		`);
+		expect(envCfg.summaly.browserRender?.secret).toBe('env-secret');
+		expect(envCfg.summaly.browserRender?.timeoutMs).toBe(20000);
+		expect(envCfg.summaly.browserRender?.dailyBrowserSeconds).toBe(300);
+	});
+
+	test('url 欠如・非 https・userinfo・private IP・secret 欠如・未知キー・不正数値を拒否する', () => {
+		delete process.env.SUMMALY_BROWSER_RENDER_SECRET;
+		expect(() => parseTomlConfigString(`
+			[scraping.browser_render]
+			enabled = true
+			secret = "s"
+		`)).toThrow(/browser_render\.url/);
+		expect(() => parseTomlConfigString(`
+			[scraping.browser_render]
+			enabled = true
+			url = "http://summaly-browser.example.workers.dev"
+			secret = "s"
+		`)).toThrow(/https:/);
+		expect(() => parseTomlConfigString(`
+			[scraping.browser_render]
+			enabled = true
+			url = "https://user:pw@summaly-browser.example.workers.dev"
+			secret = "s"
+		`)).toThrow(/userinfo/);
+		expect(() => parseTomlConfigString(`
+			[scraping.browser_render]
+			enabled = true
+			url = "https://127.0.0.1:8787"
+			secret = "s"
+		`)).toThrow(/private|non-public/);
+		expect(() => parseTomlConfigString(`
+			[scraping.browser_render]
+			enabled = true
+			url = "https://summaly-browser.example.workers.dev"
+		`)).toThrow(/SUMMALY_BROWSER_RENDER_SECRET/);
+		expect(() => parseTomlConfigString(`
+			[scraping.browser_render]
+			enabled = true
+			url = "https://summaly-browser.example.workers.dev"
+			secret = "s"
+			unknownKey = true
+		`)).toThrow(/unknown key/);
+		expect(() => parseTomlConfigString(`
+			[scraping.browser_render]
+			enabled = true
+			url = "https://summaly-browser.example.workers.dev"
+			secret = "s"
+			timeoutMs = 0
+		`)).toThrow(/positive integer/);
+		expect(() => parseTomlConfigString(`
+			[scraping.browser_render]
+			enabled = true
+			url = "https://summaly-browser.example.workers.dev"
+			secret = "s"
+			dailyBrowserSeconds = -1
+		`)).toThrow(/positive integer/);
 	});
 });
