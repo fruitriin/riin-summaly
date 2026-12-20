@@ -626,4 +626,86 @@ describe('cf-browser-worker fetch handler', () => {
 		expect(dailyBody.error).toBe('daily_limit_exceeded');
 		db.close();
 	});
+	test('クエリ付き・未知のパスの要求はログを 1 行も出さずに 403 にする', async () => {
+		const { env, db, calls } = createSqliteQuotaEnv();
+		const captured: string[] = [];
+		const origLog = console.log;
+		const origError = console.error;
+		console.log = (...args: unknown[]) => { captured.push(args.map(a => String(a)).join(' ')); };
+		console.error = (...args: unknown[]) => { captured.push(args.map(a => String(a)).join(' ')); };
+		const target = 'https://example.com/private?token=leak-check-24-5';
+		const rawBody = JSON.stringify({ url: target });
+		const ts = Date.now();
+		try {
+			const requests = [
+				// 古い summaly の呼び出し方
+				makeRenderRequest('', ts, { method: 'GET', url: `https://worker.example/render?url=${encodeURIComponent(target)}` }),
+				makeRenderRequest(rawBody, ts, { url: `https://worker.example/render?url=${encodeURIComponent(target)}` }),
+				new Request(`https://worker.example/health?url=${encodeURIComponent(target)}`),
+				new Request(`https://worker.example/${encodeURIComponent(target)}`),
+				makeRenderRequest(rawBody, ts, { url: 'https://worker.example/render/extra' }),
+			];
+			for (const req of requests) {
+				expect((await worker.fetch(req, env)).status, req.url).toBe(403);
+			}
+		} finally {
+			console.log = origLog;
+			console.error = origError;
+		}
+		expect(captured).toEqual([]);
+		expect(calls).toHaveLength(0);
+		db.close();
+	});
+
+	test('拒否の理由: 各ケースが想定どおりの検査で 403 になる', async () => {
+		const { env, db } = createSqliteQuotaEnv();
+		const reasons: string[] = [];
+		const origLog = console.log;
+		console.log = (...args: unknown[]) => {
+			if (args[0] === '[forbidden]') reasons.push(String(args[1]));
+		};
+		const rawBody = JSON.stringify({ url: 'https://example.com/' });
+		const ts = Date.now();
+		const streamRequest = (body: string, declaredLength: number): Request => new Request('https://worker.example/render', {
+			method: 'POST',
+			headers: {
+				'content-type': 'application/json',
+				'content-length': String(declaredLength),
+				'x-summaly-sig': sign(body, ts),
+				'x-summaly-ts': String(ts),
+			},
+			body: new ReadableStream<Uint8Array>({
+				start(controller) {
+					controller.enqueue(new TextEncoder().encode(body));
+					controller.close();
+				},
+			}),
+			duplex: 'half',
+		} as RequestInit & { duplex: 'half' });
+		const cases: Array<[string, Request]> = [
+			['method not allowed', makeRenderRequest('', ts, { method: 'GET' })],
+			['missing required headers', makeRenderRequest(rawBody, ts, { headers: { 'x-summaly-sig': undefined } })],
+			['timestamp out of window', makeRenderRequest(rawBody, ts - 400_000)],
+			['invalid content-type', makeRenderRequest(rawBody, ts, { headers: { 'content-type': 'text/plain' } })],
+			['missing or invalid content-length', makeRenderRequest(rawBody, ts, { headers: { 'content-length': undefined } })],
+			['body too large', makeRenderRequest(JSON.stringify({ url: `https://example.com/${'a'.repeat(8 * 1024)}` }), ts)],
+			// 上限内で宣言と実際の長さが違う（短い・長い）
+			['content-length mismatch', streamRequest(rawBody, rawBody.length + 20)],
+			['content-length mismatch', streamRequest(rawBody, rawBody.length - 5)],
+			['signature mismatch', makeRenderRequest(`${rawBody} `, ts, { sig: sign(rawBody, ts) })],
+			['invalid json body', makeRenderRequest('not-json', ts)],
+			['invalid url field', makeRenderRequest('{"url":123}', ts)],
+			['https only', makeRenderRequest(JSON.stringify({ url: 'http://example.com/' }), ts)],
+		];
+		try {
+			for (const [expected, req] of cases) {
+				reasons.length = 0;
+				expect((await worker.fetch(req, env)).status, expected).toBe(403);
+				expect(reasons, expected).toEqual([expected]);
+			}
+		} finally {
+			console.log = origLog;
+		}
+		db.close();
+	});
 });

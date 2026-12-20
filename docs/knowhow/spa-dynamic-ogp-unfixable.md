@@ -7,6 +7,7 @@
 > - 描画後の `<head>` は 207〜390 KiB あり、og:title は先頭から約 125 KiB の位置にあった（前にインラインスクリプトが並ぶ）。`<head>` を一定サイズで切り詰めると取りこぼすので、タグだけを抜き出す
 > - Browser Run の通信は bot として識別される（`cf-brapi-*` ヘッダと Web Bot Auth の署名）。WAF で拒否しているサイトは救えない可能性がある
 > - Workers Logs は `invocation_logs = false` にしても `console.log` の各行に `$workers.event.request.url`・`$workers.event.request.search.*` を付けて保存する。ユーザーが投稿した対象 URL などの機密値をクエリに載せず、`POST` の JSON ボディで渡して生バイト列に HMAC 署名する（`GET` やクエリ付きは `403` で拒否する）
+> - 同じ理由で、リクエスト URL に何が入っているか分からない要求（クエリ付き・未知のパス）を拒否するときは、`console.log` を 1 行も出さない。拒否理由のログが、対象 URL 入りのリクエスト URL を記録させる
 
 
 > **2026-05-10 第 2 例: monotaro (モノタロウ) も fail mode J 確定**: phase18 hedge race

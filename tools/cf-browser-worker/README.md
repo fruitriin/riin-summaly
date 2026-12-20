@@ -63,7 +63,7 @@ SPA のように初期 HTML へ OGP を含めないページ（thin summary）�
 ```
 
 主なエラー応答:
-- `403` `forbidden` — メソッド不正 / 認証失敗 / 期限切れ / 要求 URL がガード違反
+- `403` `forbidden` — メソッド不正 / 認証失敗 / 期限切れ / 要求 URL がガード違反。クエリ付き・未知のパスの要求はログを出さずに拒否する（Workers Logs がログの各行にリクエスト URL を付けるため）
 - `429` `{ "error": "daily_limit_exceeded", "used_ms": 481000, "limit_ms": 480000, "utc_date": "2026-05-15" }` — 日次上限到達（または上流の明確な日次時間上限エラー）
 - `429` `{ "error": "rate_limited", "retry_after_sec": 10 }` — 同時実行上限・一時的レート制限・分類不能な上流 429（誤って当日停止させないよう保守的にこちらへ倒す）
 - `502` `{ "error": "final_url_rejected", "reason": "...", "browser_ms": 1200 }` — 応答の最終 URL がガード違反（`head_html` は返さない）
@@ -80,6 +80,8 @@ npm install
 npx wrangler secret put SHARED_SECRET
 npx wrangler deploy
 ```
+
+summaly との間の呼び出し方（`POST /render` と JSON ボディ）を変えたときは、Worker を先にデプロイし、すぐあとに summaly を更新する。その間、古い summaly からの描画要求は 403 になる。切り戻すときは、summaly と Worker を両方そろえて戻す。`[observability.traces]` は有効にしない（fetch のスパンの属性に URL が入りうる）。
 
 デプロイ後、summaly 側で以下を設定します（`url` はオリジンのみ、パス・クエリ不可）:
 

@@ -56,6 +56,21 @@ function parsePositiveInt(raw: string | undefined, fallback: number): number {
 	return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
+/**
+ * Workers Logs は console 出力の各行にリクエスト URL を付けて保存する。リクエスト URL に何が
+ * 入っているか分からない要求（クエリ付き・未知のパス）は、ログを 1 行も出さずに拒否する。
+ */
+function forbiddenWithoutLog(): Response {
+	return new Response('forbidden', {
+		status: 403,
+		headers: {
+			'content-type': 'text/plain',
+			'cache-control': 'no-store',
+			'x-summaly-browser': '1',
+		},
+	});
+}
+
 function forbidden(reason: string): Response {
 	console.log('[forbidden]', reason);
 	return new Response('forbidden', {
@@ -256,6 +271,10 @@ function validateFinalUrlCandidate(
 export default {
 	async fetch(request: Request, env: Env): Promise<Response> {
 		const reqUrl = new URL(request.url);
+		// 古い summaly の GET /render?url=... もここで止め、対象 URL をログに残させない
+		if (reqUrl.search !== '' || (reqUrl.pathname !== '/health' && reqUrl.pathname !== '/render')) {
+			return forbiddenWithoutLog();
+		}
 		if (reqUrl.pathname === '/health') {
 			if (request.method !== 'GET') {
 				return forbidden('method not allowed');
@@ -269,14 +288,8 @@ export default {
 			});
 		}
 
-		if (reqUrl.pathname !== '/render') {
-			return forbidden('not found');
-		}
 		if (request.method !== 'POST') {
 			return forbidden('method not allowed');
-		}
-		if (reqUrl.search !== '') {
-			return forbidden('query not allowed');
 		}
 
 		const sigHeader = request.headers.get('x-summaly-sig');
