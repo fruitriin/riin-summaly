@@ -116,6 +116,13 @@ function logFailure(info: BrowserRenderFailureLog, hook?: (info: BrowserRenderFa
 	hook?.(sanitized);
 }
 
+/**
+ * 呼び出し元から失敗ログを出力する（対象 URL は含めない）。
+ */
+export function logBrowserRenderFailure(info: BrowserRenderFailureLog, hook?: (info: BrowserRenderFailureLog) => void): void {
+	logFailure(info, hook);
+}
+
 function getUtcDateString(nowMs: number): string {
 	return new Date(nowMs).toISOString().slice(0, 10);
 }
@@ -603,7 +610,6 @@ async function executeRenderRequest(
 	const trigger: BrowserRenderTrigger = options?.trigger ?? 'thin';
 
 	const beforeDnsNow = nowFn();
-	if (!canAttemptRender(parsedTarget.hostname, cfg, beforeDnsNow, trigger)) return null;
 
 	const remainingBeforeDns = jobDeadline - beforeDnsNow;
 	if (remainingBeforeDns <= 0) {

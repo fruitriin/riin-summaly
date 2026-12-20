@@ -944,15 +944,26 @@ describe('fetchBrowserRenderHead & summaly integration', () => {
 
 	test('withBrowserRenderHostLock: 別ホストは並行・例外後に解放・タイムアウト時はスキップして後続を詰まらせない', async () => {
 		// 1) 別ホストは互いに待たない
+		let activeCount = 0;
+		let maxActive = 0;
+		let aFinished = false;
+		let thirdStarted = false;
 		let releaseA!: () => void;
 		const aHold = new Promise<void>((r) => { releaseA = r; });
 		let aEntered!: () => void;
 		const aEnteredP = new Promise<void>((r) => { aEntered = r; });
 
 		const pA = withBrowserRenderHostLock('host-a.example', 1000, async () => {
-			aEntered();
-			await aHold;
-			return 'a';
+			activeCount++;
+			maxActive = Math.max(maxActive, activeCount);
+			try {
+				aEntered();
+				await aHold;
+				aFinished = true;
+				return 'a';
+			} finally {
+				activeCount--;
+			}
 		});
 		await aEnteredP;
 		const resB = await withBrowserRenderHostLock('host-b.example', 100, async () => 'b');
@@ -972,15 +983,27 @@ describe('fetchBrowserRenderHead & summaly integration', () => {
 				timedOutCalled = true;
 			},
 		);
-		const pThird = withBrowserRenderHostLock('host-a.example', 1000, async () => 'third');
+		const pThird = withBrowserRenderHostLock('host-a.example', 1000, async () => {
+			thirdStarted = true;
+			activeCount++;
+			maxActive = Math.max(maxActive, activeCount);
+			try {
+				expect(aFinished).toBe(true);
+				return 'third';
+			} finally {
+				activeCount--;
+			}
+		});
 
 		expect(await pTimeout).toBeNull();
 		expect(timedOutCalled).toBe(true);
 		expect(skippedFnCalled).toBe(false);
+		expect(thirdStarted).toBe(false);
 
 		releaseA();
 		expect(await pA).toBe('a');
 		expect(await pThird).toBe('third');
+		expect(maxActive).toBe(1);
 
 		// 3) 例外で終わっても排他は解放され、次の処理が実行できる
 		await expect(withBrowserRenderHostLock('host-err.example', 1000, async () => {
@@ -1146,4 +1169,66 @@ describe('fetchBrowserRenderHead & summaly integration', () => {
 			vi.mocked(parseGeneral).mockImplementation(actualGeneral.parseGeneral);
 		}
 	});
+
+	test('summaly(): 同一 URL の並行要求は進行中結果を共有し、Worker が速い場合・排他待ち上限を超える遅い場合の両方で 1 回だけ呼ぶ', async () => {
+		process.env.SUMMALY_ALLOW_PRIVATE_IP = 'true';
+
+		let workerHits = 0;
+		let workerDelayMs = 20;
+
+		const originUrl = await listenHttps((_req, res) => {
+			res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+			res.end('<html><head><title>127.0.0.1</title></head></html>');
+		});
+		const workerUrl = await listenHttp((req, res) => {
+			workerHits++;
+			void readRequestBody(req).then((rawBody) => {
+				const targetUrl = readTargetUrlFromBody(rawBody);
+				setTimeout(() => {
+					res.writeHead(200, { 'content-type': 'application/json' });
+					res.end(JSON.stringify({
+						status: 200,
+						final_url: targetUrl,
+						head_html: '<head><title>Rescued</title><meta property="og:description" content="Loaded by browser" /></head>',
+						browser_ms: 50,
+					}));
+				}, workerDelayMs);
+			});
+		});
+
+		const cfg = makeConfig(workerUrl, { timeoutMs: 6000 });
+		const opts = { followRedirects: false, browserRender: cfg };
+
+		// 1) 速い Worker: 1 回だけ呼ばれ、両方が救済結果を受け取り、変更が他方に波及しない
+		workerHits = 0;
+		workerDelayMs = 20;
+		const [fast1, fast2] = await Promise.all([
+			summaly(`${originUrl}/same-url-fast`, opts),
+			summaly(`${originUrl}/same-url-fast`, opts),
+		]);
+		expect(workerHits).toBe(1);
+		expect(fast1.title).toBe('Rescued');
+		expect(fast1.description).toBe('Loaded by browser');
+		expect(fast2.title).toBe('Rescued');
+		expect(fast2.description).toBe('Loaded by browser');
+
+		fast1.title = 'Mutated';
+		fast1.player.allow.push('test-mutation-marker');
+		expect(fast2.title).toBe('Rescued');
+		expect(fast2.player.allow).not.toContain('test-mutation-marker');
+
+		// 2) 遅い Worker (排他待ち上限 3 秒より長い): 2 件目もタイムアウトせず両方救済される
+		resetBrowserRenderState();
+		workerHits = 0;
+		workerDelayMs = 3200;
+		const [slow1, slow2] = await Promise.all([
+			summaly(`${originUrl}/same-url-slow`, opts),
+			summaly(`${originUrl}/same-url-slow`, opts),
+		]);
+		expect(workerHits).toBe(1);
+		expect(slow1.title).toBe('Rescued');
+		expect(slow1.description).toBe('Loaded by browser');
+		expect(slow2.title).toBe('Rescued');
+		expect(slow2.description).toBe('Loaded by browser');
+	}, 15_000);
 });

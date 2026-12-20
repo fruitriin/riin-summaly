@@ -18,6 +18,7 @@ import {
 	clearBrowserRenderNegativeStore,
 	isBrowserRenderFetchErrorEnabled,
 	isBrowserRenderHostNegative,
+	logBrowserRenderFailure,
 	recordBrowserRenderFetchError,
 	setBrowserRenderNegativeStore,
 	withBrowserRenderHostLock,
@@ -615,6 +616,19 @@ function hasRichContent(result: SummalyResult): boolean {
 	return result.player.url != null;
 }
 
+const inFlightBrowserRenderByKey = new Map<string, Promise<SummalyResult | null>>();
+
+function cloneSummalyResult(result: SummalyResult): SummalyResult {
+	return {
+		...result,
+		player: {
+			...result.player,
+			allow: [...result.player.allow],
+		},
+		...(result.medias !== undefined ? { medias: [...result.medias] } : {}),
+	};
+}
+
 async function tryBrowserRenderFallback(
 	actualUrl: string,
 	parsedUrl: URL,
@@ -625,63 +639,87 @@ async function tryBrowserRenderFallback(
 	if (!cfg.enabled || cfg.secret === '' || cfg.url === '') return null;
 	if (afterFetchError && !isBrowserRenderFetchErrorEnabled(cfg)) return null;
 
+	const inFlightKey = `${afterFetchError ? 'fetch_error' : 'thin'}\n${actualUrl}`;
+	const existingInFlight = inFlightBrowserRenderByKey.get(inFlightKey);
+	if (existingInFlight !== undefined) {
+		const shared = await existingInFlight;
+		return shared == null ? null : cloneSummalyResult(shared);
+	}
+
 	const startedAt = Date.now();
 	const lockWaitMs = Math.min(DEFAULT_BROWSER_RENDER_MAX_QUEUE_WAIT_MS, cfg.timeoutMs);
 
-	return await withBrowserRenderHostLock(parsedUrl.hostname, lockWaitMs, async () => {
-		const remainingTimeoutMs = cfg.timeoutMs - Math.max(0, Date.now() - startedAt);
-		if (remainingTimeoutMs <= 0) return null;
+	const task = (async (): Promise<SummalyResult | null> => {
+		return await withBrowserRenderHostLock(
+			parsedUrl.hostname,
+			lockWaitMs,
+			async () => {
+				const remainingTimeoutMs = cfg.timeoutMs - Math.max(0, Date.now() - startedAt);
+				if (remainingTimeoutMs <= 0) return null;
 
-		if (afterFetchError) {
-			if (!recordBrowserRenderFetchError(parsedUrl.hostname)) return null;
-		} else if (isBrowserRenderHostNegative(parsedUrl.hostname)) {
-			return null;
+				if (afterFetchError) {
+					if (!recordBrowserRenderFetchError(parsedUrl.hostname)) return null;
+				} else if (isBrowserRenderHostNegative(parsedUrl.hostname)) {
+					return null;
+				}
+
+				const effectiveCfg = remainingTimeoutMs === cfg.timeoutMs ? cfg : { ...cfg, timeoutMs: remainingTimeoutMs };
+				const rendered = await fetchBrowserRenderHead(actualUrl, effectiveCfg, {
+					trigger: afterFetchError ? 'fetch_error' : 'thin',
+				});
+				if (rendered == null) return null;
+
+				if (rendered.headHtml.trim() === '') {
+					markBrowserRenderHostUnrescuable(parsedUrl.hostname);
+					return null;
+				}
+
+				let renderedSummary: Awaited<ReturnType<typeof general>>;
+				try {
+					const $ = cheerio.load(rendered.headHtml);
+					const syntheticRes = {
+						$,
+						response: {
+							headers: {},
+							statusCode: rendered.status,
+							url: rendered.finalUrl,
+						},
+					} as unknown as Parameters<typeof parseGeneral>[1];
+					renderedSummary = await parseGeneral(new URL(rendered.finalUrl), syntheticRes, scrapingOptions);
+				} catch {
+					markBrowserRenderHostUnrescuable(parsedUrl.hostname);
+					return null;
+				}
+
+				if (renderedSummary == null) {
+					markBrowserRenderHostUnrescuable(parsedUrl.hostname);
+					return null;
+				}
+
+				sanitizeSummaryUrls(renderedSummary);
+				const renderedResult = Object.assign(renderedSummary, {
+					url: actualUrl,
+				});
+				if (isThinSummary(renderedResult) || (afterFetchError && !hasRichContent(renderedResult))) {
+					markBrowserRenderHostUnrescuable(parsedUrl.hostname);
+					return null;
+				}
+				clearBrowserRenderHostStrikes(parsedUrl.hostname);
+				return renderedResult;
+			},
+			() => logBrowserRenderFailure({ reason: 'host_lock_wait_timeout' }),
+		);
+	})();
+
+	inFlightBrowserRenderByKey.set(inFlightKey, task);
+	try {
+		const res = await task;
+		return res == null ? null : cloneSummalyResult(res);
+	} finally {
+		if (inFlightBrowserRenderByKey.get(inFlightKey) === task) {
+			inFlightBrowserRenderByKey.delete(inFlightKey);
 		}
-
-		const effectiveCfg = remainingTimeoutMs === cfg.timeoutMs ? cfg : { ...cfg, timeoutMs: remainingTimeoutMs };
-		const rendered = await fetchBrowserRenderHead(actualUrl, effectiveCfg, {
-			trigger: afterFetchError ? 'fetch_error' : 'thin',
-		});
-		if (rendered == null) return null;
-
-		if (rendered.headHtml.trim() === '') {
-			markBrowserRenderHostUnrescuable(parsedUrl.hostname);
-			return null;
-		}
-
-		let renderedSummary: Awaited<ReturnType<typeof general>>;
-		try {
-			const $ = cheerio.load(rendered.headHtml);
-			const syntheticRes = {
-				$,
-				response: {
-					headers: {},
-					statusCode: rendered.status,
-					url: rendered.finalUrl,
-				},
-			} as unknown as Parameters<typeof parseGeneral>[1];
-			renderedSummary = await parseGeneral(new URL(rendered.finalUrl), syntheticRes, scrapingOptions);
-		} catch {
-			markBrowserRenderHostUnrescuable(parsedUrl.hostname);
-			return null;
-		}
-
-		if (renderedSummary == null) {
-			markBrowserRenderHostUnrescuable(parsedUrl.hostname);
-			return null;
-		}
-
-		sanitizeSummaryUrls(renderedSummary);
-		const renderedResult = Object.assign(renderedSummary, {
-			url: actualUrl,
-		});
-		if (isThinSummary(renderedResult) || (afterFetchError && !hasRichContent(renderedResult))) {
-			markBrowserRenderHostUnrescuable(parsedUrl.hostname);
-			return null;
-		}
-		clearBrowserRenderHostStrikes(parsedUrl.hostname);
-		return renderedResult;
-	});
+	}
 }
 
 /**
