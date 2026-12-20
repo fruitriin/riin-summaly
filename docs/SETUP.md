@@ -481,6 +481,36 @@ onlyOnFallback = true
 4. `--wan-ip-url`（既定無効、5 分ごとに環境変数プロキシ無効で再検出）と静的 `--deny-cidrs`（環境変数 `SUMMALY_DENY_CIDRS` も可）は併用できます。
 5. `nitori` プラグインは `home_relay` が有効な場合、`onlyOnFallback` の設定にかかわらず**毎回 `home_relay` 経由で** OCC API を呼び出します（`curl_cffi` と両方有効時は `home_relay` を優先）。
 
+Cloudflare Browser Run フォールバック (`browser_render`、オプトイン)
+----------------------------------------------------------------
+
+SPA のように初期 HTML へ OGP を含めないページ（汎用パスで `isThinSummary()` 判定になった URL）に対してのみ、独立 Worker (`tools/cf-browser-worker/`) の Cloudflare Browser Run `quickAction("content")` でメタデータ HTML を取得し、`parseGeneral()` に再投入するオプトイン経路です。既定は `enabled = false` で、未設定環境の挙動に一切影響しません。
+
+```toml
+[scraping.browser_render]
+enabled = true
+url = "https://summaly-browser.<your>.workers.dev"
+# secret は環境変数 SUMMALY_BROWSER_RENDER_SECRET 経由を推奨
+timeoutMs = 15000
+dailyBrowserSeconds = 480
+```
+
+| 設定キー | 説明 | デフォルト |
+|:--|:--|:--|
+| `enabled` | Browser Run フォールバックを有効化 | `false` |
+| `url` | Worker エンドポイント URL（`https:` 必須、userinfo / プライベート IP 不可） | 必須 |
+| `secret` | HMAC 共有シークレット（環境変数 `SUMMALY_BROWSER_RENDER_SECRET` 優先） | 必須 |
+| `timeoutMs` | Worker リクエストのタイムアウト（ミリ秒、正整数） | `15000` |
+| `dailyBrowserSeconds` | UTC 日ごとのブラウザ実行時間上限（秒、正整数。Free 枠 600 秒の 80%） | `480` |
+
+### 発火条件・保護機構
+
+- **薄口限定**: 汎用パスが `isThinSummary()` と判定した後だけ発火します。プラグイン一致 URL や通常ページでは一切呼びません。
+- **直列化 + in-flight 共有**: Free プランのレート制限（1 req/10s）に合わせ、全呼び出しを直列化し、同一 URL の並列リクエストを 1 本化します。
+- **24 時間ネガティブキャッシュ**: レンダリング後も薄口のままだった host は 24 時間スキップします。
+- **429 の静かなスキップ**: Worker は `daily_limit_exceeded`（当日 UTC 終了まで停止）と `rate_limited`（短時間クールダウン）を応答本文で区別して返し、summaly 側は元の結果を維持します。
+- **Worker のデプロイ手順**: [tools/cf-browser-worker/README.md](../tools/cf-browser-worker/README.md) を参照してください。
+
 経路学習キャッシュ
 ----------------------------------------------------------------
 

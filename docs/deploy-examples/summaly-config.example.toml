@@ -60,6 +60,15 @@ secret = "..."                          # 推奨: env SUMMALY_HOME_RELAY_SECRET 
 # impersonate = "chrome"
 # onlyOnFallback = true                 # true: 他経路全滅時 (非確定エラー) のみ Stage 2 で発火し学習記録しない
 
+[scraping.browser_render]
+# 薄口 (thin) 判定後のみ Cloudflare Browser Run Worker 経由で再抽出するオプトイン経路。
+# デプロイ手順は tools/cf-browser-worker/README.md 参照。
+enabled = false
+url = "https://summaly-browser.<your>.workers.dev"
+secret = "..."                          # 推奨: env SUMMALY_BROWSER_RENDER_SECRET 経由
+# timeoutMs = 15000
+# dailyBrowserSeconds = 480             # UTC 日ごとのブラウザ時間上限 (Free 枠 600 秒の 80%)
+
 [scraping.fallback]
 # phase18 hedge race の fallback_ua 経路として並列発火する (旧 phase11.9 cascade を継承)。
 # 省略時 UA は `facebookexternalhit/1.1`。

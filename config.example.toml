@@ -103,6 +103,16 @@ secret = "..."                                               # 推奨: env SUMMA
 # impersonate = "chrome"
 # onlyOnFallback = true                                      # true: 他経路全滅時 (非確定エラー) のみ Stage 2 で発火し学習記録しない
 
+[scraping.browser_render]
+# 薄口 (thin) 判定後のみ Cloudflare Browser Run Worker 経由で再抽出するオプトイン経路。
+# デプロイ手順は tools/cf-browser-worker/README.md 参照。
+# 既定 enabled = false（未設定環境の起動・実行に一切影響しない）。
+enabled = false
+url = "https://summaly-browser.<your>.workers.dev"
+secret = "..."                                               # 推奨: env SUMMALY_BROWSER_RENDER_SECRET 経由
+# timeoutMs = 15000
+# dailyBrowserSeconds = 480                                  # UTC 日ごとのブラウザ時間上限 (Free 枠 600 秒の 80%)
+
 [scraping.fallback]
 # Bot block 検出時に別 UA で経路として並列発火する (phase11.9 → phase18 で hedge race 対象経路に変更)。
 # `SummalyBot` 文字列を WAF が弾くサイト (`playing-games.com` 等) を救援する用途。
