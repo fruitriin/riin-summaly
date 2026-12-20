@@ -245,6 +245,21 @@ export async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, mes
  * **AbortSignal**: hedged race の勝者確定後 cancellation のために伝搬。各経路で best-effort の
  * 中断を行う (`getResponse` は got リクエスト abort、`viaCurlCffi` は subprocess SIGKILL)。
  */
+/**
+ * curl_cffi / home_relay 経路では、プラグインが固定した UA (`pinnedUserAgent`) 以外の UA を外す。
+ * impersonate は TLS 指紋とブラウザの UA を揃えて送るため、SummalyBot などの UA で上書きすると
+ * 食い違いを WAF に検出され、yodobashi などは応答を止める (curl 28)。
+ */
+export function stripUnpinnedUserAgent<T extends { headers?: GotOptions['headers'] }>(args: T, uaPinned: boolean): T {
+	if (uaPinned || args.headers == null) return args;
+	const headers: GotOptions['headers'] = {};
+	for (const [name, value] of Object.entries(args.headers)) {
+		if (name.toLowerCase() === 'user-agent') continue;
+		headers[name] = value;
+	}
+	return { ...args, headers };
+}
+
 async function fetchByStrategy(
 	args: Omit<GotOptions, 'method'>,
 	strategy: DomainStrategy,
@@ -253,6 +268,7 @@ async function fetchByStrategy(
 	curlCffiCfg: import('@/utils/curl-cffi-fetch.js').CurlCffiFallbackConfig | undefined,
 	homeRelayCfg: import('@/utils/home-relay.js').HomeRelayConfig | undefined,
 	signal: AbortSignal,
+	uaPinned = false,
 ): Promise<Got.Response<string> | null> {
 	if (strategy === 'default') {
 		return await getResponse({ ...args, method: 'GET' }, signal);
@@ -277,14 +293,14 @@ async function fetchByStrategy(
 		const targetUrl = new URL(args.url);
 		if (targetUrl.protocol !== 'https:') return null;
 		const { viaCurlCffi } = await import('@/utils/curl-cffi-fetch.js');
-		return await viaCurlCffi({ ...args, method: 'GET' }, curlCffiCfg, signal);
+		return await viaCurlCffi({ ...stripUnpinnedUserAgent(args, uaPinned), method: 'GET' }, curlCffiCfg, signal);
 	}
 	// strategy === 'home_relay'
 	if (homeRelayCfg == null || !homeRelayCfg.enabled || homeRelayCfg.secret === '') return null;
 	const targetUrl = new URL(args.url);
 	if (targetUrl.protocol !== 'https:') return null;
 	const { viaHomeRelay } = await import('@/utils/home-relay.js');
-	return await viaHomeRelay({ ...args, method: 'GET' }, homeRelayCfg, signal);
+	return await viaHomeRelay({ ...stripUnpinnedUserAgent(args, uaPinned), method: 'GET' }, homeRelayCfg, signal);
 }
 
 /**
@@ -378,6 +394,7 @@ async function fetchResponse(
 		challengers = ALL_STRATEGIES.filter((s) => s !== effectiveChampion);
 	}
 	const thresholdMs = opts?.hedgedThresholdMs ?? DEFAULT_HEDGED_THRESHOLD_MS;
+	const uaPinned = opts?.pinnedUserAgent != null && opts.pinnedUserAgent !== '';
 	const operationTimeoutMs = args.operationTimeout ?? DEFAULT_OPERATION_TIMEOUT;
 	const operationDeadline = Date.now() + operationTimeoutMs;
 
@@ -391,7 +408,7 @@ async function fetchResponse(
 			operationTimeout: remainingMs,
 			responseTimeout: Math.min(args.responseTimeout ?? DEFAULT_RESPONSE_TIMEOUT, remainingMs),
 		};
-		return await fetchByStrategy(boundedArgs, strategy, fallback, proxyCfg, curlCffiCfg, homeRelayCfg, signal);
+		return await fetchByStrategy(boundedArgs, strategy, fallback, proxyCfg, curlCffiCfg, homeRelayCfg, signal, uaPinned);
 	};
 
 	try {
