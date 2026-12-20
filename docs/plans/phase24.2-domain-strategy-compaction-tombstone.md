@@ -30,3 +30,10 @@
 ## 検証
 
 `pnpm typecheck` / `pnpm eslint` / `pnpm build` / `SKIP_NETWORK_TEST=true pnpm test`、および `fm-tlc formal/domain-strategy-compaction/DomainStrategyCompaction.tla -c fixed.cfg --expect ok`
+
+## 完了状況（2026-12-20）
+
+- 完了。9cd761c（破棄済みマークの保持・compaction での書き出し・形式検証の取り込み・回帰テスト）と a6f0ee3（レビュー対応）。Antigravity とのペア開発で実装し、Claude が Stage 2 レビュー、phase21〜23 の実装セッションがデグレ確認（デグレなし）
+- 上限は保持 30 日・1000 件で確定し、TOML には出さない（同梱の bootstrap は 9 行で、上限で落ちても 3 回の失敗で再破棄されるため）
+- レビュー対応（Medium）: 上限とテスト用の時刻関数が公開の `DomainStrategyCacheConfig` に入り、`src/index.ts` で渡されないまま公開 API に見えていたため、内部用の `DomainStrategyCacheInternalOptions` に移した
+- 記録のみ（Low）: 起動時に `consecutiveFailureThreshold` を引き上げたときの影響が残る期間が延びる（LEDGER・knowhow に記載）。デプロイ直後、30 日超の古い破棄済み行は最初の compaction で落ち、次の再起動で bootstrap が再試行として復活しうる（想定内）。`clear()` で `hostPromotion` も消すようにした（呼び出し元はテストのみ）
