@@ -27,3 +27,11 @@
 ## 運用者の作業
 
 `tools/cf-browser-worker/` の変更を本番反映するための Worker 再デプロイ（`wrangler deploy`）は `honban-ops` のセッションが行う。
+
+## 完了状況（2026-12-20）
+
+- 完了。9c1ecce（Worker に予約域 8 つを追加・突き合わせテスト・Lean の取り込み）と b14509a（レビュー対応）。Antigravity とのペア開発で実装し、Claude がコード・セキュリティレビュー、phase21〜23 の実装セッションがデグレ確認（デグレなし）
+- 一致の保証: ipaddr.js 2.4.0 の `SpecialRanges` をテスト内で列挙し、各範囲の先頭・末尾・直前・直後で summaly と Worker の判定を突き合わせる（ipaddr.js を上げて範囲が増えると自動で落ちる）。レビューでは本物の両関数に 160 万件のランダム入力を与えて食い違い 0 件だった
+- レビュー対応（Medium）: Lean の証明は仕様側の ipaddr モデルと Worker モデルを同じ式で書いていたため、定義上の一致しか示していなかった。ORACLE・LEDGER の主張を「Worker モデルと手書きの ipaddr モデルの一致」に弱め、ipaddr.js 実装への忠実性は上記のテストで確かめる形にした
+- 記録のみ: AS112・AMT などは IANA 上 globally reachable だが、summaly 側との一致を優先して拒否する。Worker の `final_url` 検査は遷移後の事後検査（以前からの性質）
+- 運用者の作業: Worker（tools/cf-browser-worker）の再デプロイ。設定・シークレット・migration の追加はない
