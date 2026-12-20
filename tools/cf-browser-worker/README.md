@@ -7,7 +7,7 @@ SPA のように初期 HTML へ OGP を含めないページ（thin summary）�
 - **`waitForSelector` は使いません**: 実機計測で OGP 不在ページが `timeout: 5000` でも約 10.7 秒消費して `422` (code `6002`) となり HTML が返らないことを確認したため、`gotoOptions: { waitUntil: "domcontentloaded", timeout: GOTO_TIMEOUT_MS }`（既定 `10000` ms）のみを使います。
 - **生 `<head>` の 256 KiB 切り詰めはしません**: 一部サイトの `<head>` は 207〜390 KiB あり、インライン `<script>` の後ろ（~125 KiB 付近）に `og:title` が置かれます。代わりに HTML 全体から `<base href>`・`<title>`・`<meta>`・アイコン / canonical / oEmbed / ActivityPub 系の `<link>`・`<script type="application/ld+json">` だけを抜き出し、抽出結果に `MAX_HEAD_BYTES`（既定 128 KiB）の上限をかけます。
 - **予約制の日次ブラウザ時間上限 + 同時実行制限 (Durable Objects SQLite)**: `/reserve` で見積もり時間（`min(GOTO_TIMEOUT_MS, 日次上限)`）を原子的に先行加算し、同時実行数（`MAX_CONCURRENCY`、既定 `2`）を制限します。描画完了後に `/finalize` で実測 `X-Browser-Ms-Used` との差分を補正します。`/reserve` 障害時は `503 quota_unavailable` で fail-close し、`/finalize` 障害時は描画結果を捨てずにログのみ残します。
-- **認証と URL ガード**: `tools/cf-proxy-worker/` と同じ HMAC-SHA256 (`x-summaly-sig` / `x-summaly-ts`、message `${url}\n${ts}`、±5 分窓、定数時間比較) を用い、`https:` 以外・userinfo 付き・プライベート IP / 予約域リテラル（IPv4-compatible IPv6 `::/96`・`fec0::/10`・`2001:10::/28`・`2001:20::/28`・`192.88.99.0/24`・NAT64 含む）・内部ホスト名を `403` で拒否します。
+- **認証と URL ガード**: `POST /render` で JSON ボディ `{"url": "<対象 URL>"}`（`content-type: application/json`、上限 8 KiB）を受け取り、生バイト列に対する HMAC-SHA256 (`x-summaly-sig` / `x-summaly-ts`、message `${ts}\n${rawBody}`、±5 分窓、定数時間比較) を JSON パース前に検証します。`GET /render` とクエリ付き要求は対象 URL のログ混入を防ぐため `403` で拒否します。`https:` 以外・userinfo 付き・プライベート IP / 予約域リテラル（`ipaddr.js` 2.4.0 と一致）・内部ホスト名を `403` で拒否します。
 
 ## セキュリティ上の既知の制限
 
@@ -35,11 +35,21 @@ SPA のように初期 HTML へ OGP を含めないページ（thin summary）�
 { "ok": true, "service": "summaly-browser" }
 ```
 
-### `GET /render?url=<encoded>`
+### `POST /render`
+
+対象 URL が Cloudflare の Workers Logs (`$workers.event.request.url`) などに記録されないよう、JSON ボディのみで受け取ります（`GET /render` とクエリ付き要求は `403`）。
 
 必須ヘッダ:
-- `x-summaly-sig`: HMAC-SHA256 hex（`${targetUrl}\n${ts}` を `SHARED_SECRET` で署名）
+- `content-type: application/json`
+- `content-length`: ボディのバイト長（最大 `8192` バイト）
+- `x-summaly-sig`: HMAC-SHA256 hex（`${ts}\n` + ボディの生 UTF-8 バイト列を `SHARED_SECRET` で署名）
 - `x-summaly-ts`: Unix ミリ秒
+
+リクエストボディ:
+
+```json
+{ "url": "https://example.com/page" }
+```
 
 成功応答 (`200`):
 

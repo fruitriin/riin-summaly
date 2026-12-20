@@ -6,6 +6,7 @@
 > - `waitForSelector` で og:title を待つと、OGP のないページでは timeout に 5000 を指定しても約 10.7 秒かかって 422（code 6002）になり、HTML が返らない。ニトリでは、待ち合わせを入れると og:image が `undefined` の途中の状態を拾った。`waitUntil: "domcontentloaded"` だけで足りた
 > - 描画後の `<head>` は 207〜390 KiB あり、og:title は先頭から約 125 KiB の位置にあった（前にインラインスクリプトが並ぶ）。`<head>` を一定サイズで切り詰めると取りこぼすので、タグだけを抜き出す
 > - Browser Run の通信は bot として識別される（`cf-brapi-*` ヘッダと Web Bot Auth の署名）。WAF で拒否しているサイトは救えない可能性がある
+> - Workers Logs は `invocation_logs = false` にしても `console.log` の各行に `$workers.event.request.url`・`$workers.event.request.search.*` を付けて保存する。ユーザーが投稿した対象 URL などの機密値をクエリに載せず、`POST` の JSON ボディで渡して生バイト列に HMAC 署名する（`GET` やクエリ付きは `403` で拒否する）
 
 
 > **2026-05-10 第 2 例: monotaro (モノタロウ) も fail mode J 確定**: phase18 hedge race

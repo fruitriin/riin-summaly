@@ -112,20 +112,25 @@ describe('TLC の反例の再生（summaly() 全体）', () => {
 		let workerHits = 0;
 		const workerUrl = await listen(http.createServer((req, res) => {
 			workerHits++;
-			const target = new URL(req.url ?? '/', 'http://x').searchParams.get('url') ?? '';
-			if (target.endsWith('/b')) {
-				// FinishFail(j2): Worker の一時的な失敗
-				res.writeHead(500, { 'content-type': 'application/json' }).end('{"error":"render_failed"}');
-				return;
-			}
-			// FinishOk(j1, thin): 描画しても title がホスト名だけ。icon は判定を待たせるための専用パス
-			res.writeHead(200, { 'content-type': 'application/json' });
-			res.end(JSON.stringify({
-				status: 200,
-				final_url: target,
-				head_html: '<head><title>127.0.0.1</title><link rel="icon" href="/slow-icon-a.png"></head>',
-				browser_ms: 1000,
-			}));
+			const chunks: Buffer[] = [];
+			req.on('data', (chunk: Buffer) => chunks.push(chunk));
+			req.on('end', () => {
+				const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { url?: string };
+				const target = parsed.url ?? '';
+				if (target.endsWith('/b')) {
+					// FinishFail(j2): Worker の一時的な失敗
+					res.writeHead(500, { 'content-type': 'application/json' }).end('{"error":"render_failed"}');
+					return;
+				}
+				// FinishOk(j1, thin): 描画しても title がホスト名だけ。icon は判定を待たせるための専用パス
+				res.writeHead(200, { 'content-type': 'application/json' });
+				res.end(JSON.stringify({
+					status: 200,
+					final_url: target,
+					head_html: '<head><title>127.0.0.1</title><link rel="icon" href="/slow-icon-a.png"></head>',
+					browser_ms: 1000,
+				}));
+			});
 		}), 'http');
 
 		let iconRequested!: () => void;

@@ -58,3 +58,8 @@ summaly と Worker のプロトコルが変わるので、デプロイの順番�
 
 - 上の検証が通る
 - 本番で Workers Logs に対象 URL が記録されないことを確かめる
+
+## 確認結果（実装時）
+
+- Durable Object（`https://quota/reserve`・`https://quota/finalize`）の URL・ボディに対象 URL が含まれないことを確認済み（`reservationId` / `date` / `reserveMs` / `actualMs` / `limitMs` / `maxConcurrency` / `nowMs` / `staleAfterMs` のみ送信。`tools/cf-browser-worker/test/worker.test.ts` でも検証）
+- `BROWSER.quickAction` が例外を投げた場合の `browser_render_failed` の `message` は応答 JSON には含まれるが、`logResult` は `{ event, status, error, browser_ms }` だけを出すためログには出力されないことを確認済み（同テストで検証）

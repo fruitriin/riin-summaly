@@ -8,8 +8,39 @@ import worker, { type BrowserQuickActionPayload, type Env } from '../src/index.j
 
 const SECRET = 'test-shared-secret';
 
-function sign(targetUrl: string, ts: number, secret = SECRET): string {
-	return createHmac('sha256', secret).update(`${targetUrl}\n${ts}`).digest('hex');
+function sign(rawBody: string, ts: number, secret = SECRET): string {
+	return createHmac('sha256', secret).update(`${ts}\n${rawBody}`).digest('hex');
+}
+
+function makeRenderRequest(
+	rawBody: string,
+	ts: number,
+	overrides?: {
+		url?: string;
+		method?: string;
+		headers?: Record<string, string | undefined>;
+		sig?: string;
+	},
+): Request {
+	const url = overrides?.url ?? 'https://worker.example/render';
+	const method = overrides?.method ?? 'POST';
+	const headers = new Headers({
+		'content-type': 'application/json',
+		'content-length': String(Buffer.byteLength(rawBody, 'utf8')),
+		'x-summaly-sig': overrides?.sig ?? sign(rawBody, ts),
+		'x-summaly-ts': String(ts),
+	});
+	if (overrides?.headers) {
+		for (const [key, value] of Object.entries(overrides.headers)) {
+			if (value === undefined) headers.delete(key);
+			else headers.set(key, value);
+		}
+	}
+	return new Request(url, {
+		method,
+		headers,
+		body: method === 'GET' || method === 'HEAD' ? undefined : rawBody,
+	});
 }
 
 function createSqliteStore(): { store: BrowserQuotaStore; db: DatabaseSync } {
@@ -308,43 +339,158 @@ describe('cf-browser-worker fetch handler', () => {
 		db.close();
 	});
 
-	test('認証・メソッド・URL ガード違反はすべて 403', async () => {
+	test('認証・メソッド・クエリ・ボディ検証・URL ガード違反はすべて 403', async () => {
 		const { env, db, calls } = createSqliteQuotaEnv();
 		const target = 'https://example.com/';
+		const rawBody = JSON.stringify({ url: target });
 		const ts = Date.now();
-		const sig = sign(target, ts);
 
-		expect((await worker.fetch(new Request('https://worker.example/render', { method: 'POST' }), env)).status).toBe(403);
+		// GET /render は廃止して 403、クエリ付き POST /render も 403
 		expect((await worker.fetch(
-			new Request(`https://worker.example/render?url=${encodeURIComponent(target)}`, {
-				headers: { 'x-summaly-sig': 'bad', 'x-summaly-ts': String(ts) },
+			makeRenderRequest(rawBody, ts, {
+				method: 'GET',
+				url: `https://worker.example/render?url=${encodeURIComponent(target)}`,
 			}),
+			env,
+		)).status).toBe(403);
+		expect((await worker.fetch(
+			makeRenderRequest(rawBody, ts, {
+				url: `https://worker.example/render?url=${encodeURIComponent(target)}`,
+			}),
+			env,
+		)).status).toBe(403);
+
+		// ヘッダ欠落・署名不一致・ボディ 1 文字改ざん・期限切れ
+		expect((await worker.fetch(new Request('https://worker.example/render', { method: 'POST' }), env)).status).toBe(403);
+		expect((await worker.fetch(makeRenderRequest(rawBody, ts, { sig: 'bad' }), env)).status).toBe(403);
+		expect((await worker.fetch(
+			makeRenderRequest(`${rawBody} `, ts, { sig: sign(rawBody, ts) }),
 			env,
 		)).status).toBe(403);
 		const oldTs = ts - 400_000;
+		expect((await worker.fetch(makeRenderRequest(rawBody, oldTs), env)).status).toBe(403);
+
+		// content-type / content-length / 上限超過（宣言・実ストリームとも）
 		expect((await worker.fetch(
-			new Request(`https://worker.example/render?url=${encodeURIComponent(target)}`, {
-				headers: { 'x-summaly-sig': sign(target, oldTs), 'x-summaly-ts': String(oldTs) },
-			}),
+			makeRenderRequest(rawBody, ts, { headers: { 'content-type': 'text/plain' } }),
 			env,
 		)).status).toBe(403);
-		for (const bad of ['http://example.com/', 'https://u:p@example.com/', 'https://192.168.1.10/']) {
-			expect((await worker.fetch(
-				new Request(`https://worker.example/render?url=${encodeURIComponent(bad)}`, {
-					headers: { 'x-summaly-sig': sign(bad, ts), 'x-summaly-ts': String(ts) },
-				}),
-				env,
-			)).status).toBe(403);
-		}
-		const okRes = await worker.fetch(
-			new Request(`https://worker.example/render?url=${encodeURIComponent(target)}`, {
-				headers: { 'x-summaly-sig': sig, 'x-summaly-ts': String(ts) },
-			}),
+		expect((await worker.fetch(
+			makeRenderRequest(rawBody, ts, { headers: { 'content-length': undefined } }),
 			env,
-		);
+		)).status).toBe(403);
+		const oversizedBody = JSON.stringify({ url: `https://example.com/${'a'.repeat(8 * 1024)}` });
+		expect((await worker.fetch(makeRenderRequest(oversizedBody, ts), env)).status).toBe(403);
+		const spoofedStream = new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.enqueue(new TextEncoder().encode(oversizedBody));
+				controller.close();
+			},
+		});
+		expect((await worker.fetch(
+			new Request('https://worker.example/render', {
+				method: 'POST',
+				headers: {
+					'content-type': 'application/json',
+					'content-length': '10',
+					'x-summaly-sig': sign(oversizedBody, ts),
+					'x-summaly-ts': String(ts),
+				},
+				body: spoofedStream,
+				duplex: 'half',
+			} as RequestInit & { duplex: 'half' }),
+			env,
+		)).status).toBe(403);
+
+		// 有効署名でも JSON 不正・url 欠如・url が文字列以外
+		for (const badBody of ['not-json', '{}', '{"url":123}', '[]']) {
+			expect((await worker.fetch(makeRenderRequest(badBody, ts), env)).status, badBody).toBe(403);
+		}
+
+		// URL ガード違反
+		for (const bad of ['http://example.com/', 'https://u:p@example.com/', 'https://192.168.1.10/']) {
+			expect((await worker.fetch(makeRenderRequest(JSON.stringify({ url: bad }), ts), env)).status, bad).toBe(403);
+		}
+
+		// 正常系
+		const okRes = await worker.fetch(makeRenderRequest(rawBody, ts), env);
 		expect(okRes.status).toBe(200);
 		expect(calls).toHaveLength(1);
 		db.close();
+	});
+
+	test('console.log / console.error および DO 呼び出しに対象 URL が一切出ない', async () => {
+		const { env, db, setBrowserHandler, setQuotaInterceptor } = createSqliteQuotaEnv();
+		const capturedLogs: string[] = [];
+		const origLog = console.log;
+		const origError = console.error;
+		const quotaBodies: string[] = [];
+
+		console.log = (...args: unknown[]) => {
+			capturedLogs.push(args.map(a => String(a)).join(' '));
+		};
+		console.error = (...args: unknown[]) => {
+			capturedLogs.push(args.map(a => String(a)).join(' '));
+		};
+
+		const secretToken = 'unique-leak-check-98765';
+		const secretPrivToken = 'secret-priv-98765';
+		const secretUrl = `https://example.com/secret-path?token=${secretToken}`;
+		const privUrl = `https://192.168.1.10/${secretPrivToken}`;
+		const ts = Date.now();
+
+		try {
+			setQuotaInterceptor((_pathname, body) => {
+				quotaBodies.push(JSON.stringify(body));
+				return null;
+			});
+
+			// 1) 成功 (200)
+			expect((await worker.fetch(makeRenderRequest(JSON.stringify({ url: secretUrl }), ts), env)).status).toBe(200);
+
+			// 2) 各種 403（署名不一致・URL ガード違反・不正 JSON・GET /render）
+			expect((await worker.fetch(makeRenderRequest(JSON.stringify({ url: secretUrl }), ts, { sig: 'wrong' }), env)).status).toBe(403);
+			expect((await worker.fetch(makeRenderRequest(JSON.stringify({ url: privUrl }), ts), env)).status).toBe(403);
+			expect((await worker.fetch(makeRenderRequest(`{bad:${secretToken}`, ts), env)).status).toBe(403);
+			expect((await worker.fetch(
+				makeRenderRequest('', ts, { method: 'GET', url: 'https://worker.example/render' }),
+				env,
+			)).status).toBe(403);
+
+			// 3) Browser Run 例外（例外 message に対象 URL を含める）
+			setBrowserHandler(async () => {
+				throw new Error(`Navigation failed for ${secretUrl}`);
+			});
+			expect((await worker.fetch(makeRenderRequest(JSON.stringify({ url: secretUrl }), ts), env)).status).toBe(502);
+
+			// 4) 上流 500
+			setBrowserHandler(async () => new Response(`fail ${secretUrl}`, { status: 500 }));
+			expect((await worker.fetch(makeRenderRequest(JSON.stringify({ url: secretUrl }), ts), env)).status).toBe(502);
+
+			// 5) DO /reserve 障害 (503)
+			setQuotaInterceptor((pathname) => pathname === '/reserve' ? new Response(`boom ${secretUrl}`, { status: 500 }) : null);
+			expect((await worker.fetch(makeRenderRequest(JSON.stringify({ url: secretUrl }), ts), env)).status).toBe(503);
+		} finally {
+			console.log = origLog;
+			console.error = origError;
+			db.close();
+		}
+
+		expect(capturedLogs.length).toBeGreaterThan(0);
+		expect(quotaBodies.length).toBeGreaterThan(0);
+		const forbiddenSubstrings = [
+			secretUrl,
+			encodeURIComponent(secretUrl),
+			secretToken,
+			privUrl,
+			encodeURIComponent(privUrl),
+			secretPrivToken,
+		];
+		for (const line of [...capturedLogs, ...quotaBodies]) {
+			for (const needle of forbiddenSubstrings) {
+				expect(line).not.toContain(needle);
+			}
+		}
 	});
 
 	test('quickAction に waitForSelector を渡さず domcontentloaded と timeout を指定し、抽出結果と browser_ms を返す', async () => {
@@ -363,12 +509,7 @@ describe('cf-browser-worker fetch handler', () => {
 
 		const target = 'https://example.com/page';
 		const ts = Date.now();
-		const res = await worker.fetch(
-			new Request(`https://worker.example/render?url=${encodeURIComponent(target)}`, {
-				headers: { 'x-summaly-sig': sign(target, ts), 'x-summaly-ts': String(ts) },
-			}),
-			env,
-		);
+		const res = await worker.fetch(makeRenderRequest(JSON.stringify({ url: target }), ts), env);
 		expect(res.status).toBe(200);
 		expect(calls).toHaveLength(1);
 		expect(calls[0]).toEqual({
@@ -398,12 +539,7 @@ describe('cf-browser-worker fetch handler', () => {
 		store.finalize({ reservationId: 'pre', date: today, actualMs: 9000, limitMs: 10_000 });
 
 		const ts = Date.now();
-		const req = (url: string) => worker.fetch(
-			new Request(`https://worker.example/render?url=${encodeURIComponent(url)}`, {
-				headers: { 'x-summaly-sig': sign(url, ts), 'x-summaly-ts': String(ts) },
-			}),
-			env,
-		);
+		const req = (url: string) => worker.fetch(makeRenderRequest(JSON.stringify({ url }), ts), env);
 		const results = await Promise.all([
 			req('https://example.com/a'),
 			req('https://example.com/b'),
@@ -421,23 +557,13 @@ describe('cf-browser-worker fetch handler', () => {
 		const ts = Date.now();
 
 		setQuotaInterceptor((pathname) => pathname === '/reserve' ? new Response('boom', { status: 500 }) : null);
-		const reserveFail = await worker.fetch(
-			new Request(`https://worker.example/render?url=${encodeURIComponent(target)}`, {
-				headers: { 'x-summaly-sig': sign(target, ts), 'x-summaly-ts': String(ts) },
-			}),
-			env,
-		);
+		const reserveFail = await worker.fetch(makeRenderRequest(JSON.stringify({ url: target }), ts), env);
 		expect(reserveFail.status).toBe(503);
 		expect(await reserveFail.json()).toEqual({ error: 'quota_unavailable' });
 		expect(calls).toHaveLength(0);
 
 		setQuotaInterceptor((pathname) => pathname === '/finalize' ? new Response('boom', { status: 500 }) : null);
-		const finalizeFail = await worker.fetch(
-			new Request(`https://worker.example/render?url=${encodeURIComponent(target)}`, {
-				headers: { 'x-summaly-sig': sign(target, ts), 'x-summaly-ts': String(ts) },
-			}),
-			env,
-		);
+		const finalizeFail = await worker.fetch(makeRenderRequest(JSON.stringify({ url: target }), ts), env);
 		expect(finalizeFail.status).toBe(200);
 		expect(calls).toHaveLength(1);
 		db.close();
@@ -455,12 +581,7 @@ describe('cf-browser-worker fetch handler', () => {
 				'x-browser-final-url': 'http://internal.example/',
 			},
 		}));
-		const headerRes = await worker.fetch(
-			new Request(`https://worker.example/render?url=${encodeURIComponent(target)}`, {
-				headers: { 'x-summaly-sig': sign(target, ts), 'x-summaly-ts': String(ts) },
-			}),
-			env,
-		);
+		const headerRes = await worker.fetch(makeRenderRequest(JSON.stringify({ url: target }), ts), env);
 		expect(headerRes.status).toBe(502);
 		const headerBody = await headerRes.json() as { error: string; head_html?: string };
 		expect(headerBody.error).toBe('final_url_rejected');
@@ -474,12 +595,7 @@ describe('cf-browser-worker fetch handler', () => {
 			status: 200,
 			headers: { 'content-type': 'application/json' },
 		}));
-		const metaRes = await worker.fetch(
-			new Request(`https://worker.example/render?url=${encodeURIComponent(target)}`, {
-				headers: { 'x-summaly-sig': sign(target, ts), 'x-summaly-ts': String(ts) },
-			}),
-			env,
-		);
+		const metaRes = await worker.fetch(makeRenderRequest(JSON.stringify({ url: target }), ts), env);
 		expect(metaRes.status).toBe(502);
 		const metaBody = await metaRes.json() as { error: string; head_html?: string };
 		expect(metaBody.error).toBe('final_url_rejected');
@@ -491,12 +607,7 @@ describe('cf-browser-worker fetch handler', () => {
 		const { env, db, setBrowserHandler } = createSqliteQuotaEnv();
 		const target = 'https://example.com/rl';
 		const ts = Date.now();
-		const call = () => worker.fetch(
-			new Request(`https://worker.example/render?url=${encodeURIComponent(target)}`, {
-				headers: { 'x-summaly-sig': sign(target, ts), 'x-summaly-ts': String(ts) },
-			}),
-			env,
-		);
+		const call = () => worker.fetch(makeRenderRequest(JSON.stringify({ url: target }), ts), env);
 
 		setBrowserHandler(async () => new Response(JSON.stringify({ errors: [{ code: 2001, message: 'Rate limit exceeded' }] }), {
 			status: 429,
