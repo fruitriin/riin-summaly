@@ -114,3 +114,5 @@ ADDF 本体へは、Step 1〜3 のように直接ファイルをコピーしな�
 
 - 理由: 上流の ADDF のほうが新しく、ディレクトリ構成が summaly 導入時と違う（`templates/` ではなく `.claude/addf/templates/` や `.claude/commands/`）。
 - Issue では、phase21.5・21.6 で入れた ESLint プラグイン `comment-hygiene` もあわせて提案する。Step 4 の「CI ガード等で強制すると逆効果」は、phase21.5・21.6 の運用で覆った。
+
+提案 Issue: https://github.com/fruitriin/ADDF/issues/38 （2026-12-20 起票）
