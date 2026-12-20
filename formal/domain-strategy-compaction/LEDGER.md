@@ -44,13 +44,13 @@
   5. `Restart`: （修正前）`diskEntries` が空なので bootstrap の `k1 -> proxy (failures=0)` が復活（`NoBootstrapResurrection` 違反）
 - **実装での検証**: `test/formal-domain-strategy-compaction.test.ts`（TLC 反例再生・自動 `setImmediate` compaction・`recordSuccess` 解除・host 昇格解除・保持期間上限・件数上限・`clear()`・既存 JSONL 互換・`0o600` 権限維持の全ケースがパス）
 - **ドメインへの質問**:
-  - 破棄済みマークの上限（既定 30 日 / 1000 件）や、上限超過・期限切れ後に bootstrap が再試行される挙動のチューニングが必要か？
-- **判断**: バグとして修正（phase24.2: メモリ上の `invalidated` Map で破棄済みマークを保持し `doCompact()` で書き出す。上限は 30 日 / 1000 件。`clear()` では `invalidated` と `hostPromotion` を両方クリアする）
+  - 破棄済みマークの上限（既定 30 日 / 1000 件、TOML 非公開）で確定（2026-12-20 確認済み）。
+- **判断**: バグとして修正（phase24.2: メモリ上の `invalidated` Map で破棄済みマークを保持し `doCompact()` で書き出す。上限は 30 日 / 1000 件・TOML 非公開。`clear()` では `invalidated` と `hostPromotion` を両方クリアする。r2 で `maxTombstones`・`tombstoneTtlMs`・`now` を内部向け型 `DomainStrategyCacheInternalOptions` へ分離）
 - **固定（lock）**: `SKIP_NETWORK_TEST=true pnpm test`、`fm-tlc formal/domain-strategy-compaction/DomainStrategyCompaction.tla -c formal/domain-strategy-compaction/fixed.cfg --expect ok`
 
 ## 付帯観察（モデル外）
 
 - `clear()` で `this.hostPromotion` も併せて消すように修正した（`map` / `invalidated` クリア後に古い部分票だけが残って次回昇格するのを防ぐため）。
-- `consecutiveFailureThreshold` を起動時に引き上げると、旧閾値で書かれた tombstone 行が `loadJsonl()` の `>= this.consecutiveFailureThreshold` を満たさなくなり、破棄済みエントリがライブエントリとして復活しうる。今回の修正では既存挙動を維持（悪化なし）しており、この点は **未検証**。
+- 起動時に `consecutiveFailureThreshold` を引き上げた場合、旧閾値で書かれた tombstone 行が `loadJsonl()` の `>= this.consecutiveFailureThreshold` を満たさなくなり、破棄済みエントリがライブエントリとして読まれる影響が、修正後は保持期間（30 日）中ずっと残るぶん長くなる（**未検証**）。
 
 思いつかなかった種類のバグは、この検査では何にも守られていない。

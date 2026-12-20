@@ -306,4 +306,55 @@ describe('formal: DomainStrategyCache compaction (DSC-COMPACT-001)', () => {
 		const cache2 = new DomainStrategyCache(opts);
 		expect(cache2.lookup('https://example.com/')).toBeUndefined();
 	});
+
+	test('runtime JSONL が「tombstone → ライブ → tombstone」と並ぶとき破棄状態が compaction + 再起動後も維持される', () => {
+		const { bootstrapPath, runtimePath } = setupTempCacheFiles();
+		const now = Date.now();
+		const rows: DomainStrategyEntry[] = [
+			{
+				pathKey: 'example.com',
+				strategy: 'proxy',
+				successCount: 1,
+				consecutiveFailures: 2,
+				lastSuccessAt: now - 3000,
+				lastAttemptAt: now - 2000,
+			},
+			{
+				pathKey: 'example.com',
+				strategy: 'default',
+				successCount: 1,
+				consecutiveFailures: 0,
+				lastSuccessAt: now - 1000,
+				lastAttemptAt: now - 1000,
+			},
+			{
+				pathKey: 'example.com',
+				strategy: 'default',
+				successCount: 1,
+				consecutiveFailures: 2,
+				lastSuccessAt: now - 1000,
+				lastAttemptAt: now,
+			},
+		];
+		writeFileSync(runtimePath, rows.map(r => JSON.stringify(r) + '\n').join(''), 'utf8');
+
+		const opts = {
+			bootstrapPath,
+			runtimePath,
+			consecutiveFailureThreshold: 2,
+			compactionThreshold: 10,
+		};
+		const cache1 = new DomainStrategyCache(opts);
+		expect(cache1.lookup('https://example.com/')).toBeUndefined();
+
+		cache1.forceCompaction();
+		const lines = readFileSync(runtimePath, 'utf8').split('\n').filter(Boolean);
+		expect(lines.length).toBe(1);
+		const compacted = JSON.parse(lines[0]) as DomainStrategyEntry;
+		expect(compacted.strategy).toBe('default');
+		expect(compacted.consecutiveFailures).toBe(2);
+
+		const cache2 = new DomainStrategyCache(opts);
+		expect(cache2.lookup('https://example.com/')).toBeUndefined();
+	});
 });
