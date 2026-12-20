@@ -170,11 +170,10 @@ export function categorizeError(
 	//    statusCode を先に見ると `bot_blocked` / `origin_error` と誤判定してしまう。意味重視で先にメッセージ判定する。
 	if (errorMessage != null) {
 		if (/Private IP rejected|Invalid IP/i.test(errorMessage)) return 'ssrf_blocked';
-		// `Rejected by type filter undefined` (= content-type ヘッダが欠落) は IP block 系の
-		// malformed response の典型 (Amazon が Vultr Tokyo IP に対して 200 + 空 content-type を返す等)。
-		// 真の非 HTML (`Rejected by type filter application/pdf`) と区別して `bot_blocked` に振り分け、
-		// proxy fallback で救援できる経路に乗せる。
-		if (/Rejected by type filter undefined/i.test(errorMessage)) return 'bot_blocked';
+		// `Rejected by type filter undefined` や `proxy`/`curl_cffi`/`home_relay` 経由の空 content-type
+		// (`Rejected by type filter  (via ...)`) は IP block 系の malformed response の典型。
+		// 真の非 HTML (`Rejected by type filter application/pdf`) と区別して `bot_blocked` に振り分ける。
+		if (/Rejected by type filter(?:\s+undefined)?(?:\s+\(via [^)]+\))?\s*$/i.test(errorMessage)) return 'bot_blocked';
 		if (/Rejected by type filter/i.test(errorMessage)) return 'unsupported_type';
 		if (/maxSize exceeded/i.test(errorMessage)) return 'content_too_large';
 		if (/timeout|timed out|aborted/i.test(errorMessage)) return 'timeout';

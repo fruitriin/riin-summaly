@@ -1,0 +1,40 @@
+{
+  "spec": "HedgeSuppress.tla",
+  "config": "current.cfg",
+  "result": "violation",
+  "kind": "invariant",
+  "violated": "NoBrickFromDeadUrl",
+  "distinctStates": 5,
+  "states": [
+    {
+      "suppressSource": "none",
+      "action": [
+        "Init"
+      ],
+      "brickedByDeadUrl": false,
+      "suppressed": false,
+      "hostState": "challenger_ok",
+      "suppressCount": 0
+    },
+    {
+      "suppressSource": "dead_url",
+      "action": [
+        "FetchDeadUrl"
+      ],
+      "brickedByDeadUrl": false,
+      "suppressed": true,
+      "hostState": "challenger_ok",
+      "suppressCount": 1
+    },
+    {
+      "suppressSource": "dead_url",
+      "action": [
+        "FetchValidUrl"
+      ],
+      "brickedByDeadUrl": true,
+      "suppressed": true,
+      "hostState": "challenger_ok",
+      "suppressCount": 1
+    }
+  ]
+}

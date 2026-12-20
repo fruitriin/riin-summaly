@@ -1,0 +1,27 @@
+{
+  "baseline": {
+    "cmd": "/Users/riin/workspace/formal-bughunt/toolkit/bin/fm-tlc HedgeSuppress.tla -c fixed.cfg --expect ok -q && /Users/riin/workspace/formal-bughunt/toolkit/bin/fm-tlc HedgeSuppress.tla -c sanity-outage-suppress.cfg --expect violation -q"
+  },
+  "classes": [
+    {
+      "class": "B1: 単一の URL 確定エラー (404/410/unsupported_type) によるホスト全体抑制",
+      "mutants": [
+        {
+          "name": "model/current_suppress_on_final_error",
+          "cmd": "/Users/riin/workspace/formal-bughunt/toolkit/bin/fm-tlc HedgeSuppress.tla -c current.cfg -q",
+          "detectWhen": { "exit": [1], "output": "NoBrickFromDeadUrl が破れた" }
+        }
+      ]
+    },
+    {
+      "class": "B2: 全経路非 final error 障害時に抑制が発火しない",
+      "mutants": [
+        {
+          "name": "model/mutant_never_suppress",
+          "cmd": "/Users/riin/workspace/formal-bughunt/toolkit/bin/fm-tlc HedgeSuppress.tla -c mutant-never-suppress.cfg --expect violation -q",
+          "detectWhen": { "exit": [1], "output": "違反なし" }
+        }
+      ]
+    }
+  ]
+}
