@@ -885,6 +885,24 @@ describe('parseTomlConfigString — [scraping.browser_render]', () => {
 			url = "https://127.0.0.1:8787"
 			secret = "s"
 		`)).toThrow(/private|non-public/);
+		for (const badOrigin of [
+			'https://summaly-browser.example.workers.dev/render',
+			'https://summaly-browser.example.workers.dev?a=1',
+			'https://summaly-browser.example.workers.dev#frag',
+		]) {
+			expect(() => parseTomlConfigString(`
+				[scraping.browser_render]
+				enabled = true
+				url = "${badOrigin}"
+				secret = "s"
+			`)).toThrow(/origin only/);
+		}
+		expect(parseTomlConfigString(`
+			[scraping.browser_render]
+			enabled = true
+			url = "https://summaly-browser.example.workers.dev/"
+			secret = "s"
+		`).summaly.browserRender?.url).toBe('https://summaly-browser.example.workers.dev/');
 		expect(() => parseTomlConfigString(`
 			[scraping.browser_render]
 			enabled = true

@@ -1,4 +1,5 @@
 import { lookup } from 'node:dns/promises';
+import { debuglog } from 'node:util';
 import got, * as Got from 'got';
 import ipaddr from 'ipaddr.js';
 import type { IPv4, IPv6 } from 'ipaddr.js';
@@ -20,21 +21,36 @@ export interface BrowserRenderResult {
 	browserMs: number;
 }
 
+export interface BrowserRenderFailureLog {
+	reason: string;
+	status?: number;
+	error?: string;
+}
+
 export interface BrowserRenderFetchOptions {
 	now?: () => number;
 	skipDnsCheck?: boolean;
+	maxQueueWaitMs?: number;
+	dnsTimeoutMs?: number;
+	dnsLookup?: (hostname: string) => Promise<Array<{ address: string }>>;
+	onFailureLog?: (info: BrowserRenderFailureLog) => void;
 }
 
 export const DEFAULT_BROWSER_RENDER_TIMEOUT_MS = 15_000;
 export const DEFAULT_BROWSER_RENDER_DAILY_SECONDS = 480;
 export const DEFAULT_BROWSER_RENDER_NEGATIVE_TTL_MS = 24 * 60 * 60 * 1000;
+export const DEFAULT_BROWSER_RENDER_FAILURE_NEGATIVE_TTL_MS = 10 * 60 * 1000;
 export const DEFAULT_BROWSER_RENDER_MAX_RESPONSE_BYTES = 512 * 1024;
+export const DEFAULT_BROWSER_RENDER_MAX_QUEUE_WAIT_MS = 3_000;
+export const DEFAULT_BROWSER_RENDER_DNS_TIMEOUT_MS = 2_000;
+export const MAX_BROWSER_RENDER_QUEUE_DEPTH = 3;
 
 const DEFAULT_RATE_LIMIT_COOLDOWN_MS = 10_000;
 const MIN_RATE_LIMIT_COOLDOWN_MS = 1_000;
 const MAX_RATE_LIMIT_COOLDOWN_MS = 60_000;
 const MAX_NEGATIVE_CACHE_ENTRIES = 2_000;
-const MAX_QUEUE_DEPTH = 16;
+
+const debugLog = debuglog('summaly:browser-render');
 
 const BLOCKED_HOSTNAMES = new Set([
 	'localhost',
@@ -65,6 +81,16 @@ let queuedCount = 0;
 let serialQueue: Promise<void> = Promise.resolve();
 const inFlightByUrl = new Map<string, Promise<BrowserRenderResult | null>>();
 const negativeHostCache = new Map<string, number>();
+
+function logFailure(info: BrowserRenderFailureLog, hook?: (info: BrowserRenderFailureLog) => void): void {
+	const sanitized: BrowserRenderFailureLog = {
+		reason: info.reason,
+		...(info.status !== undefined ? { status: info.status } : {}),
+		...(info.error !== undefined ? { error: info.error } : {}),
+	};
+	debugLog('skip reason=%s status=%s error=%s', sanitized.reason, sanitized.status ?? '-', sanitized.error ?? '-');
+	hook?.(sanitized);
+}
 
 function getUtcDateString(nowMs: number): string {
 	return new Date(nowMs).toISOString().slice(0, 10);
@@ -97,7 +123,7 @@ export function resolveBrowserRenderSecret(configSecret?: string): string {
 }
 
 /**
- * IP リテラルが public unicast か検証する（IPv4-mapped IPv6 展開・NAT64 拒否を含む）。
+ * IP リテラルが public unicast か検証する（IPv4-mapped IPv6 展開・NAT64 / 6to4 / 予約域拒否を含む）。
  */
 export function isPublicIpAddress(rawIp: string): boolean {
 	let parsed: IPv4 | IPv6;
@@ -112,13 +138,31 @@ export function isPublicIpAddress(rawIp: string): boolean {
 			parsed = v6.toIPv4Address();
 		} else {
 			const p = v6.parts;
-			// 64:ff9b::/96 (NAT64 well-known) と 64:ff9b:1::/48 (NAT64 local-use) を拒否
+			// ::/96 (unspecified / loopback / IPv4-compatible IPv6 含む)
+			if (p[0] === 0 && p[1] === 0 && p[2] === 0 && p[3] === 0 && p[4] === 0 && p[5] === 0) {
+				return false;
+			}
+			// 64:ff9b::/96 (NAT64 well-known) と 64:ff9b:1::/48 (NAT64 local-use)
 			if (p[0] === 0x0064 && p[1] === 0xff9b && p[2] === 0 && p[3] === 0 && p[4] === 0 && p[5] === 0) {
 				return false;
 			}
 			if (p[0] === 0x0064 && p[1] === 0xff9b && p[2] === 0x0001) {
 				return false;
 			}
+			// 2001:10::/28 (ORCHID) と 2001:20::/28 (ORCHIDv2)
+			if (p[0] === 0x2001 && ((p[1] & 0xfff0) === 0x0010 || (p[1] & 0xfff0) === 0x0020)) {
+				return false;
+			}
+			// fec0::/10 (deprecated site-local)
+			if ((p[0] & 0xffc0) === 0xfec0) {
+				return false;
+			}
+		}
+	} else {
+		const o = (parsed as IPv4).octets;
+		// 192.88.99.0/24 (6to4 relay anycast)
+		if (o[0] === 192 && o[1] === 88 && o[2] === 99) {
+			return false;
 		}
 	}
 	return parsed.range() === 'unicast';
@@ -180,13 +224,15 @@ export function markBrowserRenderHostNegative(
 ): void {
 	const key = normalizeHost(hostname);
 	if (key === '') return;
+	const existing = negativeHostCache.get(key) ?? 0;
+	const nextExpires = Math.max(existing, nowMs + ttlMs);
 	if (negativeHostCache.has(key)) {
 		negativeHostCache.delete(key);
 	} else if (negativeHostCache.size >= MAX_NEGATIVE_CACHE_ENTRIES) {
 		const oldest = negativeHostCache.keys().next().value;
 		if (oldest !== undefined) negativeHostCache.delete(oldest);
 	}
-	negativeHostCache.set(key, nowMs + ttlMs);
+	negativeHostCache.set(key, nextExpires);
 }
 
 export function getBrowserRenderDailyUsage(nowMs = Date.now()): DailyUsageState {
@@ -211,39 +257,91 @@ function canAttemptRender(hostname: string, cfg: BrowserRenderConfig, nowMs: num
 	return true;
 }
 
-async function passesDnsPublicCheck(hostname: string, skipDnsCheck: boolean): Promise<boolean> {
-	if (skipDnsCheck || isPrivateIpAllowed()) return true;
+async function checkDnsPublicWithTimeout(
+	hostname: string,
+	skipDnsCheck: boolean,
+	timeoutMs: number,
+	customLookup?: (host: string) => Promise<Array<{ address: string }>>,
+): Promise<'ok' | 'timeout' | 'rejected'> {
+	if (skipDnsCheck || isPrivateIpAllowed()) return 'ok';
 	const host = normalizeHost(hostname);
-	if (ipaddr.isValid(host)) return isPublicIpAddress(host);
+	if (ipaddr.isValid(host)) {
+		return isPublicIpAddress(host) ? 'ok' : 'rejected';
+	}
+	if (timeoutMs <= 0) return 'timeout';
+
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const lookupPromise = (customLookup ?? (h => lookup(h, { all: true })))(host)
+		.then((records) => {
+			if (records.length === 0) return 'rejected' as const;
+			return records.every(r => isPublicIpAddress(r.address)) ? 'ok' as const : 'rejected' as const;
+		})
+		.catch(() => 'rejected' as const);
+
+	const timeoutPromise = new Promise<'timeout'>((resolve) => {
+		timer = setTimeout(() => resolve('timeout'), timeoutMs);
+	});
+
 	try {
-		const records = await lookup(host, { all: true });
-		if (records.length === 0) return false;
-		return records.every(r => isPublicIpAddress(r.address));
-	} catch {
-		return false;
+		return await Promise.race([lookupPromise, timeoutPromise]);
+	} finally {
+		if (timer !== undefined) clearTimeout(timer);
 	}
 }
 
-function pickSafeFinalUrl(candidate: unknown, fallback: string): string {
-	if (typeof candidate !== 'string' || candidate === '') return fallback;
-	const parsed = validateBrowserRenderTargetUrl(candidate);
-	return parsed !== null ? parsed.href : fallback;
+function extractErrorField(rawText: string): string | undefined {
+	try {
+		const parsed = JSON.parse(rawText) as { error?: unknown };
+		return typeof parsed.error === 'string' && parsed.error !== '' ? parsed.error : undefined;
+	} catch {
+		return undefined;
+	}
 }
 
 async function executeRenderRequest(
 	parsedTarget: URL,
 	cfg: BrowserRenderConfig,
+	jobDeadline: number,
 	nowFn: () => number,
-	skipDnsCheck: boolean,
+	options?: BrowserRenderFetchOptions,
 ): Promise<BrowserRenderResult | null> {
-	const nowMs = nowFn();
-	if (!canAttemptRender(parsedTarget.hostname, cfg, nowMs)) return null;
-	if (!(await passesDnsPublicCheck(parsedTarget.hostname, skipDnsCheck))) return null;
+	const skipDnsCheck = options?.skipDnsCheck ?? false;
+	const dnsTimeoutMs = options?.dnsTimeoutMs ?? DEFAULT_BROWSER_RENDER_DNS_TIMEOUT_MS;
+	const logHook = options?.onFailureLog;
+
+	const beforeDnsNow = nowFn();
+	if (!canAttemptRender(parsedTarget.hostname, cfg, beforeDnsNow)) return null;
+
+	const remainingBeforeDns = jobDeadline - beforeDnsNow;
+	if (remainingBeforeDns <= 0) {
+		logFailure({ reason: 'job_timeout' }, logHook);
+		return null;
+	}
+
+	const dnsResult = await checkDnsPublicWithTimeout(
+		parsedTarget.hostname,
+		skipDnsCheck,
+		Math.min(dnsTimeoutMs, remainingBeforeDns),
+		options?.dnsLookup,
+	);
+	if (dnsResult !== 'ok') {
+		logFailure({ reason: dnsResult === 'timeout' ? 'dns_timeout' : 'dns_rejected' }, logHook);
+		return null;
+	}
 
 	const ts = nowFn();
+	const remainingForHttp = jobDeadline - ts;
+	if (remainingForHttp <= 0) {
+		logFailure({ reason: 'job_timeout' }, logHook);
+		return null;
+	}
+
 	const sig = generateHmacSignature(cfg.secret, parsedTarget.href, ts);
 	const endpoint = `${cfg.url.replace(/\/+$/, '')}/render?url=${encodeURIComponent(parsedTarget.href)}`;
 	const abortController = new AbortController();
+	const deadlineTimer = setTimeout(() => {
+		abortController.abort(new Error('browser render deadline exceeded'));
+	}, remainingForHttp);
 
 	let response: Got.Response<Uint8Array<ArrayBuffer>>;
 	try {
@@ -253,7 +351,7 @@ async function executeRenderRequest(
 				'x-summaly-sig': sig,
 				'x-summaly-ts': String(ts),
 			},
-			timeout: { request: cfg.timeoutMs },
+			timeout: { request: remainingForHttp },
 			retry: { limit: 0 },
 			followRedirect: false,
 			throwHttpErrors: false,
@@ -271,10 +369,18 @@ async function executeRenderRequest(
 
 		response = await req;
 	} catch {
+		const failNow = nowFn();
+		markBrowserRenderHostNegative(parsedTarget.hostname, failNow, DEFAULT_BROWSER_RENDER_FAILURE_NEGATIVE_TTL_MS);
+		logFailure({ reason: 'request_error' }, logHook);
 		return null;
+	} finally {
+		clearTimeout(deadlineTimer);
 	}
 
+	const afterNow = nowFn();
 	if (response.rawBody.byteLength > DEFAULT_BROWSER_RENDER_MAX_RESPONSE_BYTES) {
+		markBrowserRenderHostNegative(parsedTarget.hostname, afterNow, DEFAULT_BROWSER_RENDER_FAILURE_NEGATIVE_TTL_MS);
+		logFailure({ reason: 'response_too_large', status: response.statusCode }, logHook);
 		return null;
 	}
 
@@ -284,7 +390,6 @@ async function executeRenderRequest(
 		response.rawBody.byteLength,
 	).toString('utf8');
 
-	const afterNow = nowFn();
 	const usage = ensureDailyUsageCurrent(afterNow);
 
 	if (response.statusCode === 429) {
@@ -301,15 +406,20 @@ async function executeRenderRequest(
 		}
 		if (errorKind === 'daily_limit_exceeded') {
 			usage.dailyExhausted = true;
+			logFailure({ reason: 'daily_limit_exceeded', status: 429, error: errorKind }, logHook);
 		} else {
 			const rawCooldown = retryAfterSec !== undefined ? retryAfterSec * 1000 : DEFAULT_RATE_LIMIT_COOLDOWN_MS;
 			const clamped = Math.min(MAX_RATE_LIMIT_COOLDOWN_MS, Math.max(MIN_RATE_LIMIT_COOLDOWN_MS, rawCooldown));
 			rateLimitedUntil = afterNow + clamped;
+			logFailure({ reason: 'rate_limited', status: 429, error: errorKind || undefined }, logHook);
 		}
 		return null;
 	}
 
 	if (response.statusCode !== 200) {
+		const errorKind = extractErrorField(rawText);
+		markBrowserRenderHostNegative(parsedTarget.hostname, afterNow, DEFAULT_BROWSER_RENDER_FAILURE_NEGATIVE_TTL_MS);
+		logFailure({ reason: 'http_error', status: response.statusCode, error: errorKind }, logHook);
 		return null;
 	}
 
@@ -322,11 +432,27 @@ async function executeRenderRequest(
 			browser_ms?: unknown;
 		};
 	} catch {
+		markBrowserRenderHostNegative(parsedTarget.hostname, afterNow, DEFAULT_BROWSER_RENDER_FAILURE_NEGATIVE_TTL_MS);
+		logFailure({ reason: 'invalid_json', status: response.statusCode }, logHook);
 		return null;
 	}
 
 	if (typeof payload.head_html !== 'string') {
+		markBrowserRenderHostNegative(parsedTarget.hostname, afterNow, DEFAULT_BROWSER_RENDER_FAILURE_NEGATIVE_TTL_MS);
+		logFailure({ reason: 'missing_head_html', status: response.statusCode }, logHook);
 		return null;
+	}
+
+	// Worker が返した final_url が非空で検証に失敗した場合、本文ごと破棄する
+	let finalUrl = parsedTarget.href;
+	if (typeof payload.final_url === 'string' && payload.final_url.trim() !== '') {
+		const validatedFinal = validateBrowserRenderTargetUrl(payload.final_url);
+		if (validatedFinal === null) {
+			markBrowserRenderHostNegative(parsedTarget.hostname, afterNow, DEFAULT_BROWSER_RENDER_FAILURE_NEGATIVE_TTL_MS);
+			logFailure({ reason: 'final_url_rejected', status: response.statusCode }, logHook);
+			return null;
+		}
+		finalUrl = validatedFinal.href;
 	}
 
 	const browserMs = typeof payload.browser_ms === 'number' && Number.isFinite(payload.browser_ms) && payload.browser_ms > 0
@@ -335,7 +461,6 @@ async function executeRenderRequest(
 	usage.usedMs += browserMs;
 
 	const status = typeof payload.status === 'number' && Number.isFinite(payload.status) ? payload.status : 200;
-	const finalUrl = pickSafeFinalUrl(payload.final_url, parsedTarget.href);
 
 	return {
 		status,
@@ -347,7 +472,7 @@ async function executeRenderRequest(
 
 /**
  * Browser Run Worker からメタデータ HTML を取得する。
- * Free プランのレート制限 (1 req/10s) を尊重して全リクエストを直列化し、同一 URL は in-flight 共有する。
+ * 全リクエストを直列化し、キュー待ち時間上限とジョブ全体タイムアウトを強制する。
  * 上限超過・429・通信失敗・URL ガード違反はすべて例外を投げず `null` で静かにスキップする。
  */
 export async function fetchBrowserRenderHead(
@@ -360,8 +485,8 @@ export async function fetchBrowserRenderHead(
 	if (parsedTarget === null) return null;
 
 	const nowFn = options?.now ?? Date.now;
-	const skipDnsCheck = options?.skipDnsCheck ?? false;
-	if (!canAttemptRender(parsedTarget.hostname, cfg, nowFn())) return null;
+	const enqueuedAt = nowFn();
+	if (!canAttemptRender(parsedTarget.hostname, cfg, enqueuedAt)) return null;
 
 	const key = parsedTarget.href;
 	const existing = inFlightByUrl.get(key);
@@ -369,26 +494,68 @@ export async function fetchBrowserRenderHead(
 		return await existing;
 	}
 
-	if (queuedCount >= MAX_QUEUE_DEPTH) {
+	if (queuedCount >= MAX_BROWSER_RENDER_QUEUE_DEPTH) {
+		logFailure({ reason: 'queue_full' }, options?.onFailureLog);
 		return null;
 	}
 	queuedCount++;
 
+	const maxQueueWaitMs = Math.min(
+		options?.maxQueueWaitMs ?? DEFAULT_BROWSER_RENDER_MAX_QUEUE_WAIT_MS,
+		cfg.timeoutMs,
+	);
+	const jobDeadline = enqueuedAt + cfg.timeoutMs;
+
+	let settled = false;
+	let cancelled = false;
+	let released = false;
+	let waitTimer: ReturnType<typeof setTimeout> | undefined;
 	let resolveTask!: (val: BrowserRenderResult | null) => void;
+
 	const taskPromise = new Promise<BrowserRenderResult | null>((resolve) => {
 		resolveTask = resolve;
 	});
 	inFlightByUrl.set(key, taskPromise);
 
-	serialQueue = serialQueue.then(async () => {
-		try {
-			const res = await executeRenderRequest(parsedTarget, cfg, nowFn, skipDnsCheck);
-			resolveTask(res);
-		} catch {
-			resolveTask(null);
-		} finally {
+	const cleanupSlot = (): void => {
+		if (waitTimer !== undefined) {
+			clearTimeout(waitTimer);
+			waitTimer = undefined;
+		}
+		if (!released) {
+			released = true;
 			queuedCount = Math.max(0, queuedCount - 1);
 			inFlightByUrl.delete(key);
+		}
+	};
+
+	const finish = (val: BrowserRenderResult | null): void => {
+		if (settled) return;
+		settled = true;
+		cleanupSlot();
+		resolveTask(val);
+	};
+
+	waitTimer = setTimeout(() => {
+		if (settled) return;
+		cancelled = true;
+		logFailure({ reason: 'queue_wait_timeout' }, options?.onFailureLog);
+		finish(null);
+	}, maxQueueWaitMs);
+
+	serialQueue = serialQueue.then(async () => {
+		if (cancelled || settled) return;
+		// 実行開始時点では待ち時間タイマーを解除し、以後はジョブ全体締切で制御する
+		if (waitTimer !== undefined) {
+			clearTimeout(waitTimer);
+			waitTimer = undefined;
+		}
+		try {
+			const res = await executeRenderRequest(parsedTarget, cfg, jobDeadline, nowFn, options);
+			finish(res);
+		} catch {
+			logFailure({ reason: 'unexpected_error' }, options?.onFailureLog);
+			finish(null);
 		}
 	});
 

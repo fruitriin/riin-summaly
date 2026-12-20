@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'vitest';
 import { summaly } from '@/index.js';
 import {
+	DEFAULT_BROWSER_RENDER_FAILURE_NEGATIVE_TTL_MS,
 	DEFAULT_BROWSER_RENDER_MAX_RESPONSE_BYTES,
 	DEFAULT_BROWSER_RENDER_NEGATIVE_TTL_MS,
 	fetchBrowserRenderHead,
@@ -21,6 +22,7 @@ import {
 	resolveBrowserRenderSecret,
 	validateBrowserRenderTargetUrl,
 	type BrowserRenderConfig,
+	type BrowserRenderFailureLog,
 } from '@/utils/browser-render-fallback.js';
 
 const SECRET = 'browser-render-test-secret';
@@ -100,7 +102,12 @@ describe('browser-render-fallback helpers', () => {
 		expect(isPublicIpAddress('100.64.0.1')).toBe(false);
 		expect(isPublicIpAddress('192.168.1.1')).toBe(false);
 		expect(isPublicIpAddress('::1')).toBe(false);
+		expect(isPublicIpAddress('::7f00:1')).toBe(false);
 		expect(isPublicIpAddress('fc00::1')).toBe(false);
+		expect(isPublicIpAddress('fec0::1')).toBe(false);
+		expect(isPublicIpAddress('2001:10::1')).toBe(false);
+		expect(isPublicIpAddress('2001:20::1')).toBe(false);
+		expect(isPublicIpAddress('192.88.99.1')).toBe(false);
 		expect(isPublicIpAddress('::ffff:127.0.0.1')).toBe(false);
 		expect(isPublicIpAddress('64:ff9b::c0a8:101')).toBe(false);
 		expect(isPublicIpAddress('64:ff9b:1::1')).toBe(false);
@@ -340,6 +347,109 @@ describe('fetchBrowserRenderHead & summaly integration', () => {
 		});
 		const cfg = makeConfig(workerUrl);
 		expect(await fetchBrowserRenderHead('https://example.com/huge', cfg, { skipDnsCheck: true })).toBeNull();
+	});
+
+	test('キュー待ち上限・キュー深さ上限・DNS タイムアウトで全体待ち時間を制限する', async () => {
+		let hits = 0;
+		const workerUrl = await listenHttp((req, res) => {
+			hits++;
+			const parsed = new URL(req.url ?? '/', 'http://127.0.0.1');
+			setTimeout(() => {
+				res.writeHead(200, { 'content-type': 'application/json' });
+				res.end(JSON.stringify({
+					status: 200,
+					final_url: parsed.searchParams.get('url'),
+					head_html: '<head><title>Slow</title></head>',
+					browser_ms: 100,
+				}));
+			}, 120);
+		});
+
+		const logs: BrowserRenderFailureLog[] = [];
+		const cfg = makeConfig(workerUrl, { timeoutMs: 2000 });
+		const [r1, r2, r3, r4] = await Promise.all([
+			fetchBrowserRenderHead('https://a.example.com/1', cfg, { skipDnsCheck: true, maxQueueWaitMs: 50, onFailureLog: l => logs.push(l) }),
+			fetchBrowserRenderHead('https://b.example.com/2', cfg, { skipDnsCheck: true, maxQueueWaitMs: 50, onFailureLog: l => logs.push(l) }),
+			fetchBrowserRenderHead('https://c.example.com/3', cfg, { skipDnsCheck: true, maxQueueWaitMs: 50, onFailureLog: l => logs.push(l) }),
+			fetchBrowserRenderHead('https://d.example.com/4', cfg, { skipDnsCheck: true, maxQueueWaitMs: 50, onFailureLog: l => logs.push(l) }),
+		]);
+		expect(r1?.headHtml).toContain('Slow');
+		expect(r2).toBeNull();
+		expect(r3).toBeNull();
+		expect(r4).toBeNull();
+		expect(hits).toBe(1);
+		expect(logs.some(l => l.reason === 'queue_wait_timeout')).toBe(true);
+		expect(logs.some(l => l.reason === 'queue_full')).toBe(true);
+
+		// DNS 解決がタイムアウトした場合は Worker を呼ばず null
+		delete process.env.SUMMALY_ALLOW_PRIVATE_IP;
+		const dnsLogs: BrowserRenderFailureLog[] = [];
+		const start = Date.now();
+		const dnsRes = await fetchBrowserRenderHead('https://dns-slow.example.com/', makeConfig(workerUrl, { timeoutMs: 1000 }), {
+			dnsTimeoutMs: 60,
+			dnsLookup: () => new Promise(() => {}),
+			onFailureLog: l => dnsLogs.push(l),
+		});
+		expect(dnsRes).toBeNull();
+		expect(Date.now() - start).toBeLessThan(500);
+		expect(dnsLogs.some(l => l.reason === 'dns_timeout')).toBe(true);
+		expect(hits).toBe(1);
+	});
+
+	test('502/403/不正 final_url は 10 分ネガティブキャッシュし、429 rate_limited は host キャッシュしない（ログに secret を含まない）', async () => {
+		let mode: '502' | '403' | 'bad-final' | '429' = '502';
+		let hits = 0;
+		const logs: BrowserRenderFailureLog[] = [];
+		const workerUrl = await listenHttp((_req, res) => {
+			hits++;
+			if (mode === '502') {
+				res.writeHead(502, { 'content-type': 'application/json' });
+				res.end(JSON.stringify({ error: 'browser_render_failed' }));
+				return;
+			}
+			if (mode === '403') {
+				res.writeHead(403, { 'content-type': 'text/plain' });
+				res.end('forbidden');
+				return;
+			}
+			if (mode === 'bad-final') {
+				res.writeHead(200, { 'content-type': 'application/json' });
+				res.end(JSON.stringify({
+					status: 200,
+					final_url: 'http://internal.example/',
+					head_html: '<head><title>Bad</title></head>',
+					browser_ms: 100,
+				}));
+				return;
+			}
+			res.writeHead(429, { 'content-type': 'application/json' });
+			res.end(JSON.stringify({ error: 'rate_limited', retry_after_sec: 10 }));
+		});
+
+		const cfg = makeConfig(workerUrl);
+		const t0 = Date.parse('2026-05-10T10:00:00Z');
+
+		expect(await fetchBrowserRenderHead('https://fail502.example.com/', cfg, { now: () => t0, skipDnsCheck: true, onFailureLog: l => logs.push(l) })).toBeNull();
+		expect(isBrowserRenderHostNegative('fail502.example.com', t0 + DEFAULT_BROWSER_RENDER_FAILURE_NEGATIVE_TTL_MS - 1)).toBe(true);
+		expect(isBrowserRenderHostNegative('fail502.example.com', t0 + DEFAULT_BROWSER_RENDER_FAILURE_NEGATIVE_TTL_MS)).toBe(false);
+
+		mode = '403';
+		expect(await fetchBrowserRenderHead('https://fail403.example.com/', cfg, { now: () => t0, skipDnsCheck: true, onFailureLog: l => logs.push(l) })).toBeNull();
+		expect(isBrowserRenderHostNegative('fail403.example.com', t0 + 1000)).toBe(true);
+
+		mode = 'bad-final';
+		expect(await fetchBrowserRenderHead('https://badfinal.example.com/', cfg, { now: () => t0, skipDnsCheck: true, onFailureLog: l => logs.push(l) })).toBeNull();
+		expect(isBrowserRenderHostNegative('badfinal.example.com', t0 + 1000)).toBe(true);
+
+		mode = '429';
+		expect(await fetchBrowserRenderHead('https://rl429.example.com/', cfg, { now: () => t0, skipDnsCheck: true, onFailureLog: l => logs.push(l) })).toBeNull();
+		expect(isBrowserRenderHostNegative('rl429.example.com', t0 + 1000)).toBe(false);
+
+		expect(hits).toBe(4);
+		expect(logs.some(l => l.status === 502 && l.error === 'browser_render_failed')).toBe(true);
+		expect(logs.some(l => l.status === 403)).toBe(true);
+		expect(logs.some(l => l.reason === 'final_url_rejected')).toBe(true);
+		expect(JSON.stringify(logs)).not.toContain(SECRET);
 	});
 
 	test('summaly() 統合: enabled=false 無影響・薄口のみ発火・parseGeneral 経由サニタイズ・プラグイン除外・再薄口でネガティブキャッシュ', async () => {

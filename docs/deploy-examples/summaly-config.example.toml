@@ -64,7 +64,7 @@ secret = "..."                          # 推奨: env SUMMALY_HOME_RELAY_SECRET 
 # 薄口 (thin) 判定後のみ Cloudflare Browser Run Worker 経由で再抽出するオプトイン経路。
 # デプロイ手順は tools/cf-browser-worker/README.md 参照。
 enabled = false
-url = "https://summaly-browser.<your>.workers.dev"
+url = "https://summaly-browser.<your>.workers.dev"  # オリジンのみ（https: 必須、パス・クエリ不可）
 secret = "..."                          # 推奨: env SUMMALY_BROWSER_RENDER_SECRET 経由
 # timeoutMs = 15000
 # dailyBrowserSeconds = 480             # UTC 日ごとのブラウザ時間上限 (Free 枠 600 秒の 80%)

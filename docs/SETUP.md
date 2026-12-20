@@ -498,17 +498,18 @@ dailyBrowserSeconds = 480
 | 設定キー | 説明 | デフォルト |
 |:--|:--|:--|
 | `enabled` | Browser Run フォールバックを有効化 | `false` |
-| `url` | Worker エンドポイント URL（`https:` 必須、userinfo / プライベート IP 不可） | 必須 |
+| `url` | Worker のオリジン URL（`https:` 必須、パス・クエリ・フラグメント・userinfo・プライベート IP 不可） | 必須 |
 | `secret` | HMAC 共有シークレット（環境変数 `SUMMALY_BROWSER_RENDER_SECRET` 優先） | 必須 |
-| `timeoutMs` | Worker リクエストのタイムアウト（ミリ秒、正整数） | `15000` |
+| `timeoutMs` | ジョブ全体（DNS 解決 + Worker 通信）のタイムアウト（ミリ秒、正整数） | `15000` |
 | `dailyBrowserSeconds` | UTC 日ごとのブラウザ実行時間上限（秒、正整数。Free 枠 600 秒の 80%） | `480` |
 
 ### 発火条件・保護機構
 
 - **薄口限定**: 汎用パスが `isThinSummary()` と判定した後だけ発火します。プラグイン一致 URL や通常ページでは一切呼びません。
-- **直列化 + in-flight 共有**: Free プランのレート制限（1 req/10s）に合わせ、全呼び出しを直列化し、同一 URL の並列リクエストを 1 本化します。
-- **24 時間ネガティブキャッシュ**: レンダリング後も薄口のままだった host は 24 時間スキップします。
-- **429 の静かなスキップ**: Worker は `daily_limit_exceeded`（当日 UTC 終了まで停止）と `rate_limited`（短時間クールダウン）を応答本文で区別して返し、summaly 側は元の結果を維持します。
+- **直列化 + 待ち上限 + in-flight 共有**: Free プランのレート制限（1 req/10s）に合わせ、全呼び出しを直列化（最大待機 `3` 件・キュー待ち上限 `3` 秒）し、同一 URL の並列リクエストを 1 本化します。ジョブ全体（DNS タイムアウト `2` 秒を含む）は `timeoutMs` を超えません。
+- **ネガティブキャッシュ**: レンダリング後も薄口のままだった host は `24` 時間、Worker 側の失敗（`502`・`403`・タイムアウト・不正 `final_url` 等）が発生した host は `10` 分間スキップします（`429 rate_limited` は除外）。
+- **429 の静かなスキップ**: Worker は `daily_limit_exceeded`（当日 UTC 終了まで停止）と `rate_limited`（短時間クールダウン。分類に迷う上流 `429` は安全にこちらへ倒す）を応答本文で区別して返し、summaly 側は元の結果を維持します。
+- **デバッグログ**: `NODE_DEBUG=summaly:browser-render` を設定すると、失敗理由・HTTP ステータス・`error` 種別（secret や署名は含まない）が出力されます。
 - **Worker のデプロイ手順**: [tools/cf-browser-worker/README.md](../tools/cf-browser-worker/README.md) を参照してください。
 
 経路学習キャッシュ

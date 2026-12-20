@@ -534,6 +534,9 @@ function parseBrowserRenderSection(rawBrowserRender: Toml, out: SummalyOptions):
 	if (parsedUrl.username !== '' || parsedUrl.password !== '') {
 		throw new RangeError('config: `scraping.browser_render.url` must not contain userinfo');
 	}
+	if ((parsedUrl.pathname !== '' && parsedUrl.pathname !== '/') || parsedUrl.search !== '' || parsedUrl.hash !== '') {
+		throw new RangeError('config: `scraping.browser_render.url` must be origin only (no path, query, or fragment)');
+	}
 	if (!isPlaceholder) {
 		const rawHost = parsedUrl.hostname.toLowerCase().replace(/\.+$/, '');
 		const host = rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost;
