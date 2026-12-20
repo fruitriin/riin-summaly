@@ -49,3 +49,13 @@
 ## 運用者の作業
 
 summaly 本体の更新と再起動だけ。Worker・設定・SQLite の変更はない。phase24.5 と一緒に反映してよい（phase24.5 のデプロイがまだなら、Worker → summaly の順は phase24.5 のとおり）。
+
+## 完了状況（2026-12-20）
+
+- 実装: Antigravity（80a55a9・6ccba88・3c1ae98）、レビューとマージ: Claude
+- ホスト単位の排他 withBrowserRenderHostLock（FIFO、待ちのタイムアウトは host_lock_wait_timeout をログに出して描画しない、finally で解放）を src/utils/browser-render-fallback.ts に置き、src/index.ts の tryBrowserRenderFallback の判定から記録までをその中で行う
+- r1 のデグレ確認で、URL 単位の重複排除が排他の後ろに回って効かなくなっていたことが分かった（同じ URL の 2 件目が排他で待ち、Worker を 2 回呼ぶか救済されない）。r2 で、tryBrowserRenderFallback の単位で trigger と URL をキーに進行中の結果を排他より前で共有する形にした。共有側には結果を複製して返す
+- 実行直前の canAttemptRender の判定は serialQueue の実行直前の 1 か所にまとめた（skipped_before_execute）
+- 既存の race テストの j2 は fetchBrowserRenderHead を直接呼ぶ形に変えた。summaly() 同士では排他で割り込めなくなったため、phase24.3 の多層防御を下位の関数で確かめる位置づけになった
+- 対応しなかったこと: 排他待ちのタイムアウトで取得エラーの 1 回目の記録が抜けるケース（まれで、影響は 2 回目からの描画が 1 回分遅れるだけ）
+- レビュー記録: .claude/logs/review-phase24.6-r1.md（REQUEST_CHANGES）、r2.md（APPROVE）

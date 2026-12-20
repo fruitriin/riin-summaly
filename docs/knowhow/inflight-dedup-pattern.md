@@ -113,6 +113,13 @@ test('5 並列リクエストで origin ヒットは 1 件、4 件は HIT-COALES
 
 `inFlightDedup` デフォルト true により X-Cache ヘッダがデフォルトで付与されるため、既存の「inMemoryCache 未指定で X-Cache が付かない」テストは `inMemoryCache: false, inFlightDedup: false` を両方明示する形に書き換えが必要。CHANGELOG に「X-Cache ヘッダの追加が純粋な互換性影響だが改善方向」と明記して Breaking Change と見做さない判断を残しておく。
 
+## キー単位の排他と組み合わせるときは、重複排除を排他より前に置く（phase24.6）
+
+- Browser Run で「同じホストの描画は、前の判定が終わるまで待つ」排他（withBrowserRenderHostLock）を足したとき、URL 単位の重複排除（inFlightByUrl）が排他の内側に残っていたため、同じ URL の 2 件目が排他で待ち、1 件目の結果を共有できなくなった。Worker が速いと 2 回呼んで予算を二重に使い、遅いと 2 件目が排他待ちのタイムアウトで救済されなかった
+- 粒度の細かいキー（URL）の重複排除は、粒度の粗いキー（ホスト）の排他より前で合流させる。tryBrowserRenderFallback の単位で `${trigger}\n${url}` をキーに進行中の Promise を共有し、finally で参照が一致するときだけ Map から消す
+- 共有した結果のオブジェクトを呼び出し元が書き換えると互いに響くので、共有側には配列（player.allow・medias）を複製した結果を返す
+- このデグレはコードレビューでは見つからず、計画書の「変えない」項目を一時テストで確かめるデグレ確認で見つかった。排他や直列化を足す変更では、既存の重複排除のテスト（同じキーで並行 2 件、応答が速い場合と待ち上限より遅い場合）を必ず通す
+
 ## 参考
 
 - [docs/plans/phase4.2-inflight-dedup.md](../plans/phase4.2-inflight-dedup.md) — 設計プラン
