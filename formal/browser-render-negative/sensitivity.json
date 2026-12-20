@@ -1,0 +1,33 @@
+{
+  "baseline": {
+    "cmd": "fm-tlc spec/NegCache.tla -c spec/fixed.cfg --expect ok"
+  },
+  "classes": [
+    {
+      "class": "O1: 救えなかった事象の長い窓喪失",
+      "mutants": [
+        {
+          "name": "buggy-shared-ttl",
+          "cmd": "fm-tlc spec/NegCache.tla -c spec/buggy.cfg --expect ok",
+          "detectWhen": {
+            "exit": [1],
+            "output": "O1_UnrescuableKeepsLongWindow"
+          }
+        }
+      ]
+    },
+    {
+      "class": "O2: 同じ長い窓内の二重カウント",
+      "mutants": [
+        {
+          "name": "mutant-no-dedup",
+          "cmd": "fm-tlc spec/NegCache.tla -c spec/mutant-no-dedup.cfg --expect ok",
+          "detectWhen": {
+            "exit": [1],
+            "output": "O2_NoDoubleBump"
+          }
+        }
+      ]
+    }
+  ]
+}

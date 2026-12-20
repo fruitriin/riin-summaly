@@ -1,0 +1,148 @@
+{
+  "spec": "spec/NegCache.tla",
+  "config": "spec/buggy.cfg",
+  "result": "violation",
+  "kind": "invariant",
+  "violated": "O1_UnrescuableKeepsLongWindow",
+  "distinctStates": 538,
+  "states": [
+    {
+      "trigger": {
+        "j1": "none",
+        "j2": "none"
+      },
+      "longActive": false,
+      "action": [
+        "Init"
+      ],
+      "strikes": 1,
+      "res": {
+        "j1": "none",
+        "j2": "none"
+      },
+      "bumpsThisLongWindow": 0,
+      "pc": {
+        "j1": "idle",
+        "j2": "idle"
+      },
+      "tempActive": false
+    },
+    {
+      "trigger": {
+        "j1": "thin",
+        "j2": "none"
+      },
+      "longActive": false,
+      "action": [
+        "Start",
+        "j1",
+        "thin",
+        "render"
+      ],
+      "strikes": 1,
+      "res": {
+        "j1": "none",
+        "j2": "none"
+      },
+      "bumpsThisLongWindow": 0,
+      "pc": {
+        "j1": "rendering",
+        "j2": "idle"
+      },
+      "tempActive": false
+    },
+    {
+      "trigger": {
+        "j1": "thin",
+        "j2": "none"
+      },
+      "longActive": false,
+      "action": [
+        "FinishOk",
+        "j1",
+        "thin"
+      ],
+      "strikes": 1,
+      "res": {
+        "j1": "thin",
+        "j2": "none"
+      },
+      "bumpsThisLongWindow": 0,
+      "pc": {
+        "j1": "toMark",
+        "j2": "idle"
+      },
+      "tempActive": false
+    },
+    {
+      "trigger": {
+        "j1": "thin",
+        "j2": "thin"
+      },
+      "longActive": false,
+      "action": [
+        "Start",
+        "j2",
+        "thin",
+        "render"
+      ],
+      "strikes": 1,
+      "res": {
+        "j1": "thin",
+        "j2": "none"
+      },
+      "bumpsThisLongWindow": 0,
+      "pc": {
+        "j1": "toMark",
+        "j2": "rendering"
+      },
+      "tempActive": false
+    },
+    {
+      "trigger": {
+        "j1": "thin",
+        "j2": "thin"
+      },
+      "longActive": false,
+      "action": [
+        "FinishFailTemp",
+        "j2",
+        "worker_fail"
+      ],
+      "strikes": 1,
+      "res": {
+        "j1": "thin",
+        "j2": "none"
+      },
+      "bumpsThisLongWindow": 0,
+      "pc": {
+        "j1": "toMark",
+        "j2": "done"
+      },
+      "tempActive": true
+    },
+    {
+      "trigger": {
+        "j1": "thin",
+        "j2": "thin"
+      },
+      "longActive": false,
+      "action": [
+        "MarkUnrescuable",
+        "j1",
+        false
+      ],
+      "strikes": 1,
+      "res": {
+        "j1": "thin",
+        "j2": "none"
+      },
+      "bumpsThisLongWindow": 0,
+      "pc": {
+        "j1": "done",
+        "j2": "done"
+      },
+      "tempActive": true
+    }
+  ]
+}

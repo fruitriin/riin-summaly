@@ -93,11 +93,16 @@ let rateLimitedUntil = 0;
 let queuedCount = 0;
 let serialQueue: Promise<void> = Promise.resolve();
 const inFlightByUrl = new Map<string, Promise<BrowserRenderResult | null>>();
+interface CachedBrowserRenderNegativeRecord extends BrowserRenderNegativeRecord {
+	tempExpiresAt: number;
+}
+
 /**
  * ホストごとのネガティブキャッシュ。期限が切れても `strikes` (救えなかった回数) は残し、
- * 次に救えなかったときの TTL の段階に使う。件数は `MAX_NEGATIVE_CACHE_ENTRIES` で抑える。
+ * 次に救えなかったときの TTL の段階に使う。一時的な失敗の期限 (`tempExpiresAt`) はメモリ上だけ持ち、
+ * 段階的 TTL (`expiresAt`) と分ける。件数は `MAX_NEGATIVE_CACHE_ENTRIES` で抑える。
  */
-const negativeHostCache = new Map<string, Readonly<BrowserRenderNegativeRecord>>();
+const negativeHostCache = new Map<string, Readonly<CachedBrowserRenderNegativeRecord>>();
 let negativeStore: BrowserRenderNegativeStore | null = null;
 
 function logFailure(info: BrowserRenderFailureLog, hook?: (info: BrowserRenderFailureLog) => void): void {
@@ -294,7 +299,7 @@ export function clearBrowserRenderNegativeStore(store: BrowserRenderNegativeStor
 	if (negativeStore === store) negativeStore = null;
 }
 
-function lookupNegativeRecord(key: string): Readonly<BrowserRenderNegativeRecord> | undefined {
+function lookupNegativeRecord(key: string): Readonly<CachedBrowserRenderNegativeRecord> | undefined {
 	const cached = negativeHostCache.get(key);
 	if (cached !== undefined) {
 		// 参照のたびに末尾へ移し、よく当たる記録を追い出しにくくする
@@ -304,11 +309,12 @@ function lookupNegativeRecord(key: string): Readonly<BrowserRenderNegativeRecord
 	}
 	const stored = negativeStore?.get(key) ?? null;
 	if (stored == null) return undefined;
-	rememberNegativeRecord(key, stored);
-	return stored;
+	const hydrated: Readonly<CachedBrowserRenderNegativeRecord> = { ...stored, tempExpiresAt: 0 };
+	rememberNegativeRecord(key, hydrated);
+	return hydrated;
 }
 
-function rememberNegativeRecord(key: string, record: Readonly<BrowserRenderNegativeRecord>): void {
+function rememberNegativeRecord(key: string, record: Readonly<CachedBrowserRenderNegativeRecord>): void {
 	if (negativeHostCache.has(key)) {
 		negativeHostCache.delete(key);
 	} else if (negativeHostCache.size >= MAX_NEGATIVE_CACHE_ENTRIES) {
@@ -318,9 +324,12 @@ function rememberNegativeRecord(key: string, record: Readonly<BrowserRenderNegat
 	negativeHostCache.set(key, record);
 }
 
+function isRecordNegative(record: Readonly<CachedBrowserRenderNegativeRecord> | undefined, nowMs: number): boolean {
+	return record !== undefined && (nowMs < record.expiresAt || nowMs < record.tempExpiresAt);
+}
+
 export function isBrowserRenderHostNegative(hostname: string, nowMs = Date.now()): boolean {
-	const record = lookupNegativeRecord(normalizeHost(hostname));
-	return record !== undefined && nowMs < record.expiresAt;
+	return isRecordNegative(lookupNegativeRecord(normalizeHost(hostname)), nowMs);
 }
 
 /**
@@ -335,7 +344,8 @@ export function markBrowserRenderHostNegative(
 	if (key === '') return;
 	const existing = lookupNegativeRecord(key);
 	rememberNegativeRecord(key, {
-		expiresAt: Math.max(existing?.expiresAt ?? 0, nowMs + ttlMs),
+		expiresAt: existing?.expiresAt ?? 0,
+		tempExpiresAt: Math.max(existing?.tempExpiresAt ?? 0, nowMs + ttlMs),
 		strikes: existing?.strikes ?? 0,
 		firstErrorAt: existing?.firstErrorAt ?? null,
 		rescuedAt: existing?.rescuedAt ?? null,
@@ -346,7 +356,7 @@ export function markBrowserRenderHostNegative(
  * 描画しても中身が取れなかったホストを外す。救えなかった回数に応じて TTL を伸ばし、ストアにも書く。
  * 戻り値は設定した TTL (ミリ秒)。
  *
- * 回数を増やすのは、前の記録の期限が切れているときだけにする。同じホストの URL がキューに並んで
+ * 回数を増やすのは、前の段階的 TTL の期限が切れているときだけにする。同じホストの URL がキューに並んで
  * 続けて描画されたとき、1 回の事象で TTL の段階が 2 段進まないようにするため。
  */
 export function markBrowserRenderHostUnrescuable(hostname: string, nowMs = Date.now()): number {
@@ -354,20 +364,32 @@ export function markBrowserRenderHostUnrescuable(hostname: string, nowMs = Date.
 	if (key === '') return 0;
 	const existing = lookupNegativeRecord(key);
 	const stillActive = existing !== undefined && existing.strikes > 0 && nowMs < existing.expiresAt;
-	if (stillActive) return existing.expiresAt - nowMs;
+	if (stillActive) {
+		if (existing.firstErrorAt !== null) {
+			const persisted: BrowserRenderNegativeRecord = {
+				expiresAt: existing.expiresAt,
+				strikes: existing.strikes,
+				firstErrorAt: null,
+				rescuedAt: existing.rescuedAt,
+			};
+			rememberNegativeRecord(key, { ...persisted, tempExpiresAt: existing.tempExpiresAt });
+			negativeStore?.put(key, persisted, nowMs);
+		}
+		return existing.expiresAt - nowMs;
+	}
 	const strikes = (existing?.strikes ?? 0) + 1;
 	const ttlMs = Math.min(
 		DEFAULT_BROWSER_RENDER_NEGATIVE_TTL_MS * BROWSER_RENDER_UNRESCUABLE_TTL_FACTOR ** (strikes - 1),
 		MAX_BROWSER_RENDER_UNRESCUABLE_TTL_MS,
 	);
-	const record: BrowserRenderNegativeRecord = {
+	const persisted: BrowserRenderNegativeRecord = {
 		expiresAt: Math.max(existing?.expiresAt ?? 0, nowMs + ttlMs),
 		strikes,
 		firstErrorAt: null,
 		rescuedAt: existing?.rescuedAt ?? null,
 	};
-	rememberNegativeRecord(key, record);
-	negativeStore?.put(key, record, nowMs);
+	rememberNegativeRecord(key, { ...persisted, tempExpiresAt: existing?.tempExpiresAt ?? 0 });
+	negativeStore?.put(key, persisted, nowMs);
 	debugLog('unrescuable host strikes=%d ttl_ms=%d', strikes, ttlMs);
 	return ttlMs;
 }
@@ -381,14 +403,15 @@ export function clearBrowserRenderHostStrikes(hostname: string, nowMs = Date.now
 	if (key === '') return;
 	const existing = lookupNegativeRecord(key);
 	const expiresAt = existing !== undefined && nowMs < existing.expiresAt ? existing.expiresAt : 0;
-	const record: BrowserRenderNegativeRecord = {
+	const tempExpiresAt = existing !== undefined && nowMs < existing.tempExpiresAt ? existing.tempExpiresAt : 0;
+	const persisted: BrowserRenderNegativeRecord = {
 		expiresAt,
 		strikes: 0,
 		firstErrorAt: null,
 		rescuedAt: nowMs,
 	};
-	rememberNegativeRecord(key, record);
-	negativeStore?.put(key, record, nowMs);
+	rememberNegativeRecord(key, { ...persisted, tempExpiresAt });
+	negativeStore?.put(key, persisted, nowMs);
 }
 
 /**
@@ -399,19 +422,19 @@ export function recordBrowserRenderFetchError(hostname: string, nowMs = Date.now
 	const key = normalizeHost(hostname);
 	if (key === '') return false;
 	const existing = lookupNegativeRecord(key);
-	if (existing !== undefined && nowMs < existing.expiresAt) return false;
+	if (isRecordNegative(existing, nowMs)) return false;
 	if (existing?.rescuedAt != null) return true;
 
 	const firstErrorAt = existing?.firstErrorAt ?? null;
 	if (firstErrorAt === null || nowMs - firstErrorAt >= BROWSER_RENDER_FETCH_ERROR_WINDOW_MS) {
-		const record: BrowserRenderNegativeRecord = {
+		const persisted: BrowserRenderNegativeRecord = {
 			expiresAt: existing?.expiresAt ?? 0,
 			strikes: existing?.strikes ?? 0,
 			firstErrorAt: nowMs,
 			rescuedAt: null,
 		};
-		rememberNegativeRecord(key, record);
-		negativeStore?.put(key, record, nowMs);
+		rememberNegativeRecord(key, { ...persisted, tempExpiresAt: existing?.tempExpiresAt ?? 0 });
+		negativeStore?.put(key, persisted, nowMs);
 		return false;
 	}
 	// 10 分未満の連続失敗で firstErrorAt を上書きすると、毎分失敗するホストが永遠に 2 回目へ到達しない
