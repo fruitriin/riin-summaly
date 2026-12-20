@@ -49,6 +49,7 @@ const BLOCKED_IPV4_CIDRS: ReadonlyArray<readonly [string, number]> = [
 	['172.16.0.0', 12],
 	['192.0.0.0', 24],
 	['192.0.2.0', 24],
+	['192.88.99.0', 24],
 	['192.168.0.0', 16],
 	['198.18.0.0', 15],
 	['198.51.100.0', 24],
@@ -117,8 +118,8 @@ function isPublicIpv6(groups: number[]): boolean {
 	const g6 = groups[6];
 	const g7 = groups[7];
 
-	// ::/128, ::1/128
-	if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0 && (g7 === 0 || g7 === 1)) {
+	// ::/96 (unspecified / loopback / deprecated IPv4-compatible IPv6 含む)
+	if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
 		return false;
 	}
 	// ::ffff:0:0/96 (IPv4-mapped IPv6)
@@ -136,6 +137,10 @@ function isPublicIpv6(groups: number[]): boolean {
 	}
 	// 100::/64 (discard-only)
 	if (g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0) return false;
+	// 2001:10::/28 (ORCHID)
+	if (g0 === 0x2001 && (g1 & 0xfff0) === 0x0010) return false;
+	// 2001:20::/28 (ORCHIDv2)
+	if (g0 === 0x2001 && (g1 & 0xfff0) === 0x0020) return false;
 	// 2001:db8::/32 (documentation)
 	if (g0 === 0x2001 && g1 === 0x0db8) return false;
 	// 2001::/32 (Teredo)
@@ -146,6 +151,8 @@ function isPublicIpv6(groups: number[]): boolean {
 	if ((g0 & 0xfe00) === 0xfc00) return false;
 	// fe80::/10 (link-local)
 	if ((g0 & 0xffc0) === 0xfe80) return false;
+	// fec0::/10 (deprecated site-local)
+	if ((g0 & 0xffc0) === 0xfec0) return false;
 	// ff00::/8 (multicast)
 	if ((g0 & 0xff00) === 0xff00) return false;
 

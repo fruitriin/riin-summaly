@@ -19,7 +19,7 @@
     "build": "tsdown",
     "eslint": "eslint",
     "test": "vitest run",
-    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.test.json && tsc --noEmit -p tsconfig.dev.json",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.test.json && tsc --noEmit -p tsconfig.dev.json && tsc --noEmit -p tools/cf-browser-worker/tsconfig.json",
     "serve": "tsx bin/summaly-server.ts",
     "dev": "tsx dev/server.ts"
   },

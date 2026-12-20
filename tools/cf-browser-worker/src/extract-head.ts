@@ -167,6 +167,7 @@ export function extractHeadMetadata(html: string, maxBytes = DEFAULT_MAX_HEAD_BY
 	const primaryParts: string[] = [];
 	const jsonLdParts: string[] = [];
 	let hasTitle = false;
+	let hasBase = false;
 
 	let pos = 0;
 	const len = source.length;
@@ -235,6 +236,19 @@ export function extractHeadMetadata(html: string, maxBytes = DEFAULT_MAX_HEAD_BY
 			}
 			const close = findClosingTag(source, afterOpen, tagName);
 			pos = close !== null ? close.end : len;
+			continue;
+		}
+
+		if (tagName === 'base') {
+			if (!hasBase) {
+				const attrs = parseAttributes(rawAttrs);
+				const href = attrs.get('href');
+				if (href !== undefined && href.trim() !== '') {
+					hasBase = true;
+					primaryParts.push(source.slice(lt, afterOpen));
+				}
+			}
+			pos = afterOpen;
 			continue;
 		}
 

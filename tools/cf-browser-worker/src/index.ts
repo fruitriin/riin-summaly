@@ -2,45 +2,46 @@
  * summaly Browser Run フォールバック Worker。
  *
  * 1. GET /health: 無認証・最小固定応答で疎通確認に応答
- * 2. GET /render?url=<encoded>: HMAC-SHA256 + ±5 分時刻窓 + URL ガード + Durable Objects 日次上限を検証し、
+ * 2. GET /render?url=<encoded>: HMAC-SHA256 + ±5 分時刻窓 + URL ガード + Durable Objects 予約制日次上限を検証し、
  *    Cloudflare Browser Run quickAction("content") で取得した HTML からメタデータタグのみを抽出して返す。
  *
  * waitForSelector は使わない（OGP 不在ページで 422 code 6002 になり HTML が返らないため）。
  */
 
 import { extractHeadMetadata } from './extract-head';
-import { BrowserQuotaDO, type QuotaCheckResult } from './quota-do';
+import { BrowserQuotaDO, type QuotaReserveResult } from './quota-do';
+import type {
+	BrowserBinding,
+	BrowserQuickActionPayload,
+	DurableObjectNamespaceLike,
+	DurableObjectStubLike,
+	WorkerExportedHandler,
+} from './types';
 import { validateTargetUrl } from './url-guard';
 
 export { BrowserQuotaDO };
-
-export interface BrowserQuickActionPayload {
-	url: string;
-	rejectResourceTypes?: string[];
-	gotoOptions?: {
-		waitUntil?: 'load' | 'domcontentloaded' | 'networkidle0' | 'networkidle2';
-		timeout?: number;
-	};
-}
-
-export interface BrowserBinding {
-	quickAction(action: 'content', payload: BrowserQuickActionPayload): Promise<Response>;
-}
+export type { BrowserBinding, BrowserQuickActionPayload };
 
 export interface Env {
 	SHARED_SECRET: string;
 	BROWSER: BrowserBinding;
-	BROWSER_QUOTA: DurableObjectNamespace;
+	BROWSER_QUOTA: DurableObjectNamespaceLike;
 	TIMESTAMP_WINDOW_MS?: string;
 	DAILY_BROWSER_SECONDS?: string;
 	MAX_HEAD_BYTES?: string;
+	GOTO_TIMEOUT_MS?: string;
+	MAX_CONCURRENCY?: string;
 }
 
 const DEFAULT_TIMESTAMP_WINDOW_MS = 300_000;
 const DEFAULT_DAILY_BROWSER_SECONDS = 480;
 const DEFAULT_MAX_HEAD_BYTES = 131_072;
+const DEFAULT_GOTO_TIMEOUT_MS = 10_000;
+const DEFAULT_MAX_CONCURRENCY = 2;
 const DEFAULT_RATE_LIMIT_RETRY_AFTER_SEC = 10;
-const DAILY_QUOTA_PATTERN = /daily|monthly|allowance|quota/i;
+const CONCURRENCY_RETRY_AFTER_SEC = 5;
+const EXPLICIT_DAILY_LIMIT_PATTERN = /browser time limit exceeded|daily browser time/i;
+const RATE_LIMIT_TEXT_PATTERN = /rate limit exceeded/i;
 const TEXT_ENCODER = new TextEncoder();
 
 let cachedHmacSecret: string | undefined;
@@ -128,10 +129,54 @@ function parseRetryAfterSeconds(res: Response): number {
 	return DEFAULT_RATE_LIMIT_RETRY_AFTER_SEC;
 }
 
-function pickSafeFinalUrl(candidate: unknown, fallback: string): string {
-	if (typeof candidate !== 'string' || candidate === '') return fallback;
+/**
+ * 上流 429 は誤って当日中停止させないよう保守的に分類する。
+ * Cloudflare の日次時間上限が明確に読み取れる場合のみ `true` を返し、迷うものは `rate_limited` に倒す。
+ */
+function isExplicitUpstreamDailyLimit(errBody: string): boolean {
+	if (errBody.trim() === '') return false;
+	if (RATE_LIMIT_TEXT_PATTERN.test(errBody)) return false;
+	try {
+		const parsed = JSON.parse(errBody) as { errors?: Array<{ code?: unknown; message?: unknown }> };
+		if (Array.isArray(parsed.errors)) {
+			// code 2001 は Cloudflare Quick Actions / REST API のレート制限
+			if (parsed.errors.some(e => e?.code === 2001)) return false;
+		}
+	} catch {
+		// プレーンテキスト応答はそのまま文言判定へ進む
+	}
+	return EXPLICIT_DAILY_LIMIT_PATTERN.test(errBody);
+}
+
+async function finalizeQuotaBestEffort(
+	quotaStub: DurableObjectStubLike,
+	params: { reservationId: string; date: string; actualMs: number; limitMs: number },
+): Promise<void> {
+	try {
+		const res = await quotaStub.fetch('https://quota/finalize', {
+			method: 'POST',
+			headers: { 'content-type': 'application/json' },
+			body: JSON.stringify(params),
+		});
+		if (!res.ok) {
+			console.error('[quota-finalize-error]', `HTTP ${res.status}`);
+		}
+	} catch (e) {
+		console.error('[quota-finalize-error]', e instanceof Error ? e.message : String(e));
+	}
+}
+
+function validateFinalUrlCandidate(
+	candidate: unknown,
+): { present: false } | { present: true; ok: true; href: string } | { present: true; ok: false; reason: string } {
+	if (typeof candidate !== 'string' || candidate.trim() === '') {
+		return { present: false };
+	}
 	const check = validateTargetUrl(candidate);
-	return check.ok ? check.url.href : fallback;
+	if (!check.ok) {
+		return { present: true, ok: false, reason: check.reason };
+	}
+	return { present: true, ok: true, href: check.url.href };
 }
 
 export default {
@@ -188,21 +233,50 @@ export default {
 
 		const utcDate = new Date(now).toISOString().slice(0, 10);
 		const dailyLimitMs = parsePositiveInt(env.DAILY_BROWSER_SECONDS, DEFAULT_DAILY_BROWSER_SECONDS) * 1000;
+		const gotoTimeoutMs = parsePositiveInt(env.GOTO_TIMEOUT_MS, DEFAULT_GOTO_TIMEOUT_MS);
+		const maxConcurrency = parsePositiveInt(env.MAX_CONCURRENCY, DEFAULT_MAX_CONCURRENCY);
+		const reserveMs = Math.min(gotoTimeoutMs, dailyLimitMs);
+		const staleAfterMs = Math.max(gotoTimeoutMs * 3, 60_000);
+		const reservationId = crypto.randomUUID();
 		const quotaId = env.BROWSER_QUOTA.idFromName('global');
 		const quotaStub = env.BROWSER_QUOTA.get(quotaId);
 
-		const checkRes = await quotaStub.fetch('https://quota/check', {
-			method: 'POST',
-			headers: { 'content-type': 'application/json' },
-			body: JSON.stringify({ date: utcDate, limitMs: dailyLimitMs }),
-		});
-		const checkData = await checkRes.json() as QuotaCheckResult;
-		if (!checkData.allowed) {
+		let reserveData: QuotaReserveResult;
+		try {
+			const reserveRes = await quotaStub.fetch('https://quota/reserve', {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({
+					reservationId,
+					date: utcDate,
+					reserveMs,
+					limitMs: dailyLimitMs,
+					maxConcurrency,
+					nowMs: now,
+					staleAfterMs,
+				}),
+			});
+			if (!reserveRes.ok) {
+				throw new Error(`HTTP ${reserveRes.status}`);
+			}
+			reserveData = await reserveRes.json() as QuotaReserveResult;
+		} catch (e) {
+			console.error('[quota-reserve-error]', e instanceof Error ? e.message : String(e));
+			return jsonResponse({ error: 'quota_unavailable' }, 503);
+		}
+
+		if (!reserveData.allowed) {
+			if (reserveData.reason === 'concurrency_limit') {
+				return jsonResponse({
+					error: 'rate_limited',
+					retry_after_sec: CONCURRENCY_RETRY_AFTER_SEC,
+				}, 429);
+			}
 			return jsonResponse({
 				error: 'daily_limit_exceeded',
-				used_ms: checkData.used_ms,
-				limit_ms: checkData.limit_ms,
-				utc_date: checkData.utc_date,
+				used_ms: reserveData.used_ms,
+				limit_ms: reserveData.limit_ms,
+				utc_date: reserveData.utc_date,
 			}, 429);
 		}
 
@@ -212,17 +286,16 @@ export default {
 			browserRes = await env.BROWSER.quickAction('content', {
 				url: target.href,
 				rejectResourceTypes: ['image', 'font', 'media'],
-				gotoOptions: { waitUntil: 'domcontentloaded' },
+				gotoOptions: { waitUntil: 'domcontentloaded', timeout: gotoTimeoutMs },
 			});
 		} catch (e) {
 			const elapsed = Math.max(0, Date.now() - startedAt);
-			if (elapsed > 0) {
-				await quotaStub.fetch('https://quota/record', {
-					method: 'POST',
-					headers: { 'content-type': 'application/json' },
-					body: JSON.stringify({ date: utcDate, addMs: elapsed, limitMs: dailyLimitMs }),
-				});
-			}
+			await finalizeQuotaBestEffort(quotaStub, {
+				reservationId,
+				date: new Date().toISOString().slice(0, 10),
+				actualMs: elapsed,
+				limitMs: dailyLimitMs,
+			});
 			const message = e instanceof Error ? e.message : 'browser render exception';
 			return jsonResponse({
 				error: 'browser_render_failed',
@@ -232,20 +305,19 @@ export default {
 		}
 
 		const browserMs = parseBrowserMsUsed(browserRes, Date.now() - startedAt);
-		if (browserMs > 0) {
-			await quotaStub.fetch('https://quota/record', {
-				method: 'POST',
-				headers: { 'content-type': 'application/json' },
-				body: JSON.stringify({ date: utcDate, addMs: browserMs, limitMs: dailyLimitMs }),
-			});
-		}
+		await finalizeQuotaBestEffort(quotaStub, {
+			reservationId,
+			date: new Date().toISOString().slice(0, 10),
+			actualMs: browserMs,
+			limitMs: dailyLimitMs,
+		});
 
 		if (browserRes.status === 429) {
 			const errBody = await browserRes.text().catch(() => '');
-			if (DAILY_QUOTA_PATTERN.test(errBody)) {
+			if (isExplicitUpstreamDailyLimit(errBody)) {
 				return jsonResponse({
 					error: 'daily_limit_exceeded',
-					used_ms: checkData.used_ms + browserMs,
+					used_ms: reserveData.used_ms - (reserveData.reserved_ms ?? 0) + browserMs,
 					limit_ms: dailyLimitMs,
 					utc_date: utcDate,
 				}, 429);
@@ -264,9 +336,18 @@ export default {
 			}, 502);
 		}
 
+		const headerFinalCheck = validateFinalUrlCandidate(browserRes.headers.get('x-browser-final-url'));
+		if (headerFinalCheck.present && !headerFinalCheck.ok) {
+			return jsonResponse({
+				error: 'final_url_rejected',
+				reason: headerFinalCheck.reason,
+				browser_ms: browserMs,
+			}, 502);
+		}
+
 		const contentType = (browserRes.headers.get('content-type') ?? '').toLowerCase();
 		let rawHtml = '';
-		let finalUrl = pickSafeFinalUrl(browserRes.headers.get('x-browser-final-url'), target.href);
+		let finalUrl = headerFinalCheck.present ? headerFinalCheck.href : target.href;
 
 		if (contentType.includes('application/json')) {
 			let payload: { success?: unknown; result?: unknown; meta?: { finalUrl?: unknown } };
@@ -286,8 +367,18 @@ export default {
 					browser_ms: browserMs,
 				}, 502);
 			}
+			const metaFinalCheck = validateFinalUrlCandidate(payload.meta?.finalUrl);
+			if (metaFinalCheck.present && !metaFinalCheck.ok) {
+				return jsonResponse({
+					error: 'final_url_rejected',
+					reason: metaFinalCheck.reason,
+					browser_ms: browserMs,
+				}, 502);
+			}
 			rawHtml = payload.result;
-			finalUrl = pickSafeFinalUrl(payload.meta?.finalUrl, finalUrl);
+			if (metaFinalCheck.present) {
+				finalUrl = metaFinalCheck.href;
+			}
 		} else {
 			rawHtml = await browserRes.text();
 		}
@@ -302,4 +393,4 @@ export default {
 			browser_ms: browserMs,
 		}, 200);
 	},
-} satisfies ExportedHandler<Env>;
+} satisfies WorkerExportedHandler<Env>;
