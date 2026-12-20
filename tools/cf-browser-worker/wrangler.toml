@@ -1,0 +1,19 @@
+name = "summaly-browser"
+main = "src/index.ts"
+compatibility_date = "2026-04-01"
+
+[browser]
+binding = "BROWSER"
+
+[[durable_objects.bindings]]
+name = "BROWSER_QUOTA"
+class_name = "BrowserQuotaDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["BrowserQuotaDO"]
+
+[vars]
+TIMESTAMP_WINDOW_MS = "300000"
+DAILY_BROWSER_SECONDS = "480"
+MAX_HEAD_BYTES = "131072"
