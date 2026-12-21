@@ -12,6 +12,13 @@
 
 ## 問題の記録
 
+- **2026-12-21 phase24.1〜24.7（形式検証と本番検証のバグ修正、Antigravity とペア）**:
+  - **デグレはコードレビューではなくデグレ確認で見つかった**: phase24.6 r1 で、ホスト単位の排他を足したことで URL 単位の重複排除が排他の後ろに回り効かなくなった。コードレビュー担当は排他の正しさを確かめて問題なしとし、見つけたのは「計画書の『変えない』項目を一時テストで確かめる」デグレ確認担当だった。**改善アクション**: 排他・直列化・キャッシュの順序を変える変更では、コードレビューとは別にデグレ確認を必ず並べる（担当には守るべき設計の計画書を名指しで渡す）。knowhow の inflight-dedup-pattern.md に記録済み
+  - **サブエージェント 2 体が同じ worktree を同時に書き換えた**: phase24.6 で、レビュー担当とデグレ確認担当がどちらも対象の worktree で mutant テストを行い、互いの一時的な変更を消すおそれがあった（実害なし）。**改善アクション（phase24.7 から実施済み）**: 並べて起動するときは、一時的な変更は scratchpad に `git worktree add` した別の worktree で行い、終わったら削除するようプロンプトに書く
+  - **本番の確認項目に、本番では取れないログを頼んだ**: phase24.6 の反映後の確認で、debuglog にしか出ない見送りの理由の件数を honban-ops に頼み、「取れない」と返ってきた（それが phase24.7 の起点になった）。**改善アクション**: 本番の確認項目を書くときは、その値がどのログ（info の pino / Workers Logs / debuglog）に出るかをコードで確かめてから頼む
+  - **Antigravity がレート制限で止まった**: phase24.5 の途中で止まり、未コミットの変更を Claude が検証して引き継いだ。**改善アクション（phase24.6 から実施済み）**: タスク依頼に「途中でもこまめにコミットしてよい」と書く。依頼のたびに 25 分後の確認を予約する
+  - **Workers Logs に対象 URL が残った（phase24.5 の起点）**: `invocation_logs = false` にしても、console.log の各行にリクエスト URL とクエリが付いて保存される。拒否理由のログにも付く。**教訓**: Cloudflare Workers で秘密や個人に関わる値をクエリに載せない。knowhow の spa-dynamic-ogp-unfixable.md に記録済み
+
 - **2026-07-29 phase19.2**: `pnpm test` に **外から `SUMMALY_ALLOW_PRIVATE_IP=true` を注入すると「Should block localhost by default」テストが fail する** (プライベート IP ガードのデフォルト挙動を検証するテストのため)。各テストは `process.env` を describe 単位で自己管理しており、素の `pnpm test` が正解。CLAUDE.repo.md の旧記述「`SUMMALY_ALLOW_PRIVATE_IP=true` が必要」が誤誘導だったため修正済み
 
 - **2026-06-01 phase19.1**: `got` の `res.rawBody` は **`Uint8Array` であって `Buffer` ではない**。`Buffer.isBuffer(rawBody)` は false を返し、`rawBody.readUInt16BE` 等の Buffer ヘルパも無いため、画像ヘッダ寸法パーサに直接渡すと `TypeError: buf.readUInt16BE is not a function` で落ちる (E2E で発覚、typecheck/unit はすり抜けた)。対策: パーサ側で `Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength)` (コピーなし view 共有、byteOffset 考慮必須) で wrap。同種の「`rawBody` をバイナリとして読む」新規コードで再発しうる。`docs/knowhow/embed-endpoint-design.md` に落とし穴として記録済
