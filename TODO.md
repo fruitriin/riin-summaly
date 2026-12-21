@@ -5,7 +5,7 @@
 
 phase 番号は **着手順**（数値が小さいほど先）。同じ大番号内（例: 2.1 と 2.2）は並列着手可能。
 
-## 現在のフェーズ: phase24.1〜24.6 完了（形式検証と本番検証で見つかったバグの修正）
+## 現在のフェーズ: phase24.7 着手（Browser Run の結果と見送りの理由を、本番の info ログに出す）
 
 > **次サイクル候補消化状況** (`docs/knowhow/addf-dev-operation-patterns.md` 「auto-run 可能タスクが尽きたときの運用」参照):
 > 1. **Plan の半自動 Step を切り分けて API 部分だけ実装** — 候補なし (phase14 Step 5 API は実装済)
@@ -70,6 +70,7 @@ phase 番号は **着手順**（数値が小さいほど先）。同じ大番号
 | — | 24.4 | [docs/plans/phase24.4-browser-worker-ip-guard-parity.md](docs/plans/phase24.4-browser-worker-ip-guard-parity.md) — Browser Run Worker の予約 IP 判定を summaly 側とそろえる（形式検証で発見。Worker の再デプロイは運用者の作業） | S | 完了 (2026-12-20、Antigravity とペア。SpecialRanges から突き合わせテストを自動生成。1057 件 pass。Worker の再デプロイは運用者の作業) |
 | — | 24.5 | [docs/plans/phase24.5-browser-worker-url-in-body.md](docs/plans/phase24.5-browser-worker-url-in-body.md) — Browser Run Worker に対象 URL を POST のボディで渡す（本番検証で Workers Logs に対象 URL が残ることが分かった。Worker と summaly を続けてデプロイ） | S | 完了 (2026-12-20、Antigravity とペア。拒否理由のログが URL を記録させる穴もレビューで修正。1060 件 pass。本番への反映は運用者の作業) |
 | — | 24.6 | [docs/plans/phase24.6-browser-render-same-host-serialize.md](docs/plans/phase24.6-browser-render-same-host-serialize.md) — Browser Run で同じホストへの描画を、前の判定が終わるまで待たせる（本番検証で同じホストを 1 秒違いで 2 回描画していた） | S | 完了 (2026-12-20、Antigravity とペア) |
+| — | 24.7 | [docs/plans/phase24.7-browser-render-outcome-log.md](docs/plans/phase24.7-browser-render-outcome-log.md) — Browser Run の結果と見送りの理由を、本番の info ログに出す（見送りの理由が debuglog にしか出ず、本番で数えられなかった） | S | 着手 (2026-12-21、Antigravity とペア) |
 
 ### 将来検討メモ (Plan は未起票)
 
