@@ -46,7 +46,7 @@
 ## 範囲と限界
 
 - モデルは 1 ホスト・ジョブ 2 つ。期限は時刻でなく「有効な窓」に抽象化した（10 分の窓と長い窓のどちらが先に切れてもよい）
-- 長い窓を 1 bit で抽象化しているため、実際の TTL 値（1 日 → 4 日 → 16 日 → 30 日）の計算はユニットテスト（`test/browser-render-negative-race.test.ts`）で補っている
+- 長い窓を 1 bit で抽象化しているため、実際の TTL 値（1 日 → 4 日 → 16 日 → 30 日。取得エラー側は最初だけ 1 時間、phase24.8）の計算はユニットテスト（`test/browser-render-negative-race.test.ts`）で補っている
 - `clearBrowserRenderHostStrikes` との順序（救えた URL と救えなかった URL が同じ期間に混ざる）は、JSDoc の「期限は残す」の意図どおりとみなしてオラクルに入れていない
 - LRU（2,000 件）からの追い出しと SQLite からの読み戻し、複数プロセスでの共有、日次上限・429 のクールダウンはモデルに入れていない
 - `recordBrowserRenderFetchError`（`firstErrorAt` と 2 回目から描画の判定）はモデルに入れていない

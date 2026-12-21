@@ -175,3 +175,13 @@
 - 原因: `categorizeError` の timeout 判定（`/timeout|timed out|aborted/`）が、curl 28 の低速打ち切りの文に当たらず `unknown` になり、許可リスト（bot_blocked / timeout / connection_dropped）から外れていた。Step 0 で curl 28 を確かめたときは「Operation timed out」の文しか見ていなかった
 - 修正: `Operation too slow` と `curl: (28)` を timeout に加えた。分類は Browser Run 以外（ログの level、hedge の抑制、迂回候補ログ）にも使われるが、どれも timeout として扱うのが正しい
 
+### ニトリの描画で救えなかった件（2026-12-21）
+
+- 00b1275 の反映後、本番で商品 B を描画すると Worker は 200 を返したが、ブラウザ時間 343 ms で og のない head が返り `unrescuable` になった。ニトリは 12/22 14:59 まで 1 日見送りになった
+- 手元から本番の Worker を直接呼んで同じ商品を描画すると、2 件とも 1.8〜2.5 秒で og のそろった head が返り、`parseGeneral` も title・description・サムネイルを取れた。Cloudflare の IP が恒常的に弾かれているわけではなく、本番の 1 回だけニトリ側が別のページ（チャレンジ画面など）を返したと見ている。head をログに出していなかったので確かめられない
+- 同じ調査で、救済の `parseGeneral` が弾かれたニトリに favicon の HEAD を送り、20 秒のタイムアウトを待っていた（本番の要求全体が 41.9 秒かかった主因）
+- 対応（b8be323）:
+  - `unrescuable` の行に理由と head の手がかり（バイト数・title の先頭 80 文字・og タグの有無）を出す
+  - 取得エラー側の救済では `parseGeneral` の `skipOriginAuxRequests` で favicon の HEAD と oEmbed の取得を送らない（宣言された favicon は未検証で使う）。thin は元のホストが 200 を返しているので従来どおり送る
+  - 取得エラー側で初めて救えなかったときの見送りを 1 時間にする（1 時間 → 1 日 → 4 日 → 16 日 → 30 日）。thin は 1 日からのまま
+
