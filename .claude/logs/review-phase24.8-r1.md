@@ -20,3 +20,6 @@ phase24.3・24.6・24.7・23.2 の約束、無効時の挙動、宣言しない�
 
 ## r2（Antigravity）
 VERDICT: APPROVE。Info として「store.get の一時的な読み取りエラーも absentHostCache に入りうる」との指摘 → ストアに `lookup`（読み取り失敗で `'error'`）を足し、失敗時は覚えないよう修正。テストを追加
+
+## r3（Antigravity、00b1275..b8be323: 救えなかったときのログ・補助の要求の停止・最初の見送り 1 時間）
+VERDICT: APPROVE。title のログは自サーバーの診断ログとして許容（検索・エラーページのタイトル先頭 80 文字が残りうる点は承知）。skipOriginAuxRequests の漏れなし、strikes の共有に破綻なし。Low: Worker の失敗では最初の見送りが 1 日のまま → 意図どおりなので注記を追加

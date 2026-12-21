@@ -294,6 +294,7 @@ function recordWorkerFailureNegative(
 	isQuotaUnavailable = false,
 ): void {
 	if (!isQuotaUnavailable && isFetchErrorSideTrigger(trigger)) {
+		// trigger を渡さず 1 日から伸ばす: Worker の失敗はブラウザ時間を使いきることがあり、描画できた結果の見送り (1 時間から) より重く扱う
 		markBrowserRenderHostUnrescuable(hostname, nowMs);
 		return;
 	}
