@@ -8,13 +8,16 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from 'vitest';
+import fastify, { type FastifyBaseLogger } from 'fastify';
 import { parseGeneral } from '@/general.js';
-import { shouldRenderAfterFetchError, summaly } from '@/index.js';
+import summalyPlugin, { shouldRenderAfterFetchError, summaly } from '@/index.js';
+import type { CacheRecordingState } from '@/utils/domain-strategy-cache.js';
 import {
 	BROWSER_RENDER_FETCH_ERROR_MIN_INTERVAL_MS,
 	BROWSER_RENDER_FETCH_ERROR_WINDOW_MS,
 	DEFAULT_BROWSER_RENDER_FAILURE_NEGATIVE_TTL_MS,
 	DEFAULT_BROWSER_RENDER_MAX_RESPONSE_BYTES,
+	MAX_BROWSER_RENDER_QUEUE_DEPTH,
 	clearBrowserRenderHostStrikes,
 	fetchBrowserRenderHead,
 	getBrowserRenderDailyUsage,
@@ -226,25 +229,25 @@ describe('browser-render-fallback helpers', () => {
 		const DAY = 24 * 60 * 60 * 1000;
 		const t0 = Date.parse('2026-05-01T00:00:00Z');
 
-		// 1 回目は false。10 分未満の連続失敗で firstErrorAt は上書きされない
-		expect(recordBrowserRenderFetchError('new.example.com', t0)).toBe(false);
-		expect(recordBrowserRenderFetchError('new.example.com', t0 + 5 * 60 * 1000)).toBe(false);
-		expect(recordBrowserRenderFetchError('new.example.com', t0 + BROWSER_RENDER_FETCH_ERROR_MIN_INTERVAL_MS - 1)).toBe(false);
-		// 最初の失敗から 10 分経過していれば true (5 分時点から 5 分しか経っていなくても許可)
-		expect(recordBrowserRenderFetchError('new.example.com', t0 + BROWSER_RENDER_FETCH_ERROR_MIN_INTERVAL_MS)).toBe(true);
+		// 1 回目は fetch_error_first。10 分未満の連続失敗で firstErrorAt は上書きされない
+		expect(recordBrowserRenderFetchError('new.example.com', t0)).toEqual({ allow: false, reason: 'fetch_error_first' });
+		expect(recordBrowserRenderFetchError('new.example.com', t0 + 5 * 60 * 1000)).toEqual({ allow: false, reason: 'fetch_error_interval' });
+		expect(recordBrowserRenderFetchError('new.example.com', t0 + BROWSER_RENDER_FETCH_ERROR_MIN_INTERVAL_MS - 1)).toEqual({ allow: false, reason: 'fetch_error_interval' });
+		// 最初の失敗から 10 分経過していれば許可 (5 分時点から 5 分しか経っていなくても許可)
+		expect(recordBrowserRenderFetchError('new.example.com', t0 + BROWSER_RENDER_FETCH_ERROR_MIN_INTERVAL_MS)).toEqual({ allow: true });
 
 		// 7 日で失効して新しい 1 回目として数え直す
 		const tExpired = t0 + BROWSER_RENDER_FETCH_ERROR_WINDOW_MS;
-		expect(recordBrowserRenderFetchError('new.example.com', tExpired)).toBe(false);
-		expect(recordBrowserRenderFetchError('new.example.com', tExpired + BROWSER_RENDER_FETCH_ERROR_MIN_INTERVAL_MS - 1)).toBe(false);
-		expect(recordBrowserRenderFetchError('new.example.com', tExpired + BROWSER_RENDER_FETCH_ERROR_MIN_INTERVAL_MS)).toBe(true);
+		expect(recordBrowserRenderFetchError('new.example.com', tExpired)).toEqual({ allow: false, reason: 'fetch_error_first' });
+		expect(recordBrowserRenderFetchError('new.example.com', tExpired + BROWSER_RENDER_FETCH_ERROR_MIN_INTERVAL_MS - 1)).toEqual({ allow: false, reason: 'fetch_error_interval' });
+		expect(recordBrowserRenderFetchError('new.example.com', tExpired + BROWSER_RENDER_FETCH_ERROR_MIN_INTERVAL_MS)).toEqual({ allow: true });
 
-		// 救済済みホストは 1 回目から true。後から救えなくなったら段階的 TTL (1d → 4d) が効く
+		// 救済済みホストは 1 回目から許可。後から救えなくなったら段階的 TTL (1d → 4d) が効く
 		clearBrowserRenderHostStrikes('saved.example.com', t0);
-		expect(recordBrowserRenderFetchError('saved.example.com', t0 + 1000)).toBe(true);
+		expect(recordBrowserRenderFetchError('saved.example.com', t0 + 1000)).toEqual({ allow: true });
 		expect(markBrowserRenderHostUnrescuable('saved.example.com', t0 + 1000)).toBe(DAY);
-		expect(recordBrowserRenderFetchError('saved.example.com', t0 + 2000)).toBe(false);
-		expect(recordBrowserRenderFetchError('saved.example.com', t0 + 1000 + DAY)).toBe(true);
+		expect(recordBrowserRenderFetchError('saved.example.com', t0 + 2000)).toEqual({ allow: false, reason: 'negative_host' });
+		expect(recordBrowserRenderFetchError('saved.example.com', t0 + 1000 + DAY)).toEqual({ allow: true });
 		expect(markBrowserRenderHostUnrescuable('saved.example.com', t0 + 1000 + DAY)).toBe(4 * DAY);
 	});
 
@@ -1041,7 +1044,7 @@ describe('fetchBrowserRenderHead & summaly integration', () => {
 		expect(r2).toBeNull();
 		expect(hits).toBe(1);
 		expect(getBrowserRenderDailyUsage(fakeNow).usedMs).toBe(5000);
-		expect(logs.some(l => l.reason === 'skipped_before_execute')).toBe(true);
+		expect(logs.some(l => l.reason === 'skipped_before_execute' && l.error === 'daily_budget')).toBe(true);
 	});
 
 	test('summaly() 統合: 同ホストの並行描画は前の判定完了を待ち、救えなかったら 2 件目は Worker を呼ばない（thin / fetch_error）', async () => {
@@ -1231,4 +1234,450 @@ describe('fetchBrowserRenderHead & summaly integration', () => {
 		expect(slow2.title).toBe('Rescued');
 		expect(slow2.description).toBe('Loaded by browser');
 	}, 15_000);
+
+	test('fetchBrowserRenderHead: 事前見送り理由を onFailureLog で通知する', async () => {
+		let mode: '429' | 'ok' = '429';
+		const workerUrl = await listenHttp((req, res) => {
+			void readRequestBody(req).then((rawBody) => {
+				if (mode === '429') {
+					res.writeHead(429, { 'content-type': 'application/json' });
+					res.end(JSON.stringify({ error: 'rate_limited', retry_after_sec: 10 }));
+					return;
+				}
+				res.writeHead(200, { 'content-type': 'application/json' });
+				res.end(JSON.stringify({
+					status: 200,
+					final_url: readTargetUrlFromBody(rawBody),
+					head_html: '<head><title>OK</title></head>',
+					browser_ms: 5000,
+				}));
+			});
+		});
+
+		const logs: BrowserRenderFailureLog[] = [];
+		const onFailureLog = (info: BrowserRenderFailureLog) => { logs.push(info); };
+		const t0 = Date.parse('2026-05-10T10:00:00Z');
+		const cfg = makeConfig(workerUrl, { dailyBrowserSeconds: 5, fetchErrorDailyBrowserSeconds: 0 });
+
+		// invalid_target_url
+		expect(await fetchBrowserRenderHead('http://insecure.example.com/', cfg, { now: () => t0, skipDnsCheck: true, onFailureLog })).toBeNull();
+		expect(logs.at(-1)).toEqual({ reason: 'invalid_target_url' });
+
+		// negative_host
+		markBrowserRenderHostNegative('neg.example.com', t0);
+		expect(await fetchBrowserRenderHead('https://neg.example.com/', cfg, { now: () => t0, skipDnsCheck: true, onFailureLog })).toBeNull();
+		expect(logs.at(-1)).toEqual({ reason: 'negative_host' });
+
+		// rate_limited (Worker 429 後にクールダウン判定)
+		expect(await fetchBrowserRenderHead('https://rl.example.com/', cfg, { now: () => t0, skipDnsCheck: true, onFailureLog })).toBeNull();
+		expect(logs.at(-1)?.reason).toBe('rate_limited');
+		expect(await fetchBrowserRenderHead('https://rl2.example.com/', cfg, { now: () => t0 + 1000, skipDnsCheck: true, onFailureLog })).toBeNull();
+		expect(logs.at(-1)).toEqual({ reason: 'rate_limited' });
+
+		// fetch_error_budget (fetchErrorDailyBrowserSeconds = 0)
+		expect(await fetchBrowserRenderHead('https://feb.example.com/', cfg, {
+			now: () => t0 + 20_000,
+			skipDnsCheck: true,
+			trigger: 'fetch_error',
+			onFailureLog,
+		})).toBeNull();
+		expect(logs.at(-1)).toEqual({ reason: 'fetch_error_budget' });
+
+		// daily_budget
+		mode = 'ok';
+		expect(await fetchBrowserRenderHead('https://budget1.example.com/', cfg, {
+			now: () => t0 + 20_000,
+			skipDnsCheck: true,
+			onFailureLog,
+		})).not.toBeNull();
+		expect(await fetchBrowserRenderHead('https://budget2.example.com/', cfg, {
+			now: () => t0 + 20_000,
+			skipDnsCheck: true,
+			onFailureLog,
+		})).toBeNull();
+		expect(logs.at(-1)).toEqual({ reason: 'daily_budget' });
+	});
+
+	test('summaly() + _cacheRecording: 救済・救済不可・各見送り理由・共有フラグが記録される', async () => {
+		process.env.SUMMALY_ALLOW_PRIVATE_IP = 'true';
+
+		let originMode: 'thin' | 'error' = 'thin';
+		let activeIconPath = '/outcome-icon-default.png';
+		let iconRequested: (() => void) | null = null;
+		let releaseIconP: Promise<void> | null = null;
+		const originUrl = await listenHttps((req, res) => {
+			if (req.url === activeIconPath) {
+				iconRequested?.();
+				const p = releaseIconP ?? Promise.resolve();
+				void p.then(() => {
+					res.writeHead(404);
+					res.end();
+				});
+				return;
+			}
+			if (originMode === 'error') {
+				res.writeHead(403, { 'content-type': 'text/html; charset=utf-8' });
+				res.end('<html><head><title>Forbidden</title></head></html>');
+				return;
+			}
+			res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+			res.end('<html><head><title>127.0.0.1</title></head></html>');
+		});
+
+		let workerMode: 'rich' | 'thin' | '502' | 'hold' = 'rich';
+		let releaseHold!: () => void;
+		let holdP = Promise.resolve();
+		let workerHits = 0;
+		const workerUrl = await listenHttp((req, res) => {
+			workerHits++;
+			void readRequestBody(req).then((rawBody) => {
+				const respond = (): void => {
+					if (workerMode === '502') {
+						res.writeHead(502, { 'content-type': 'application/json' });
+						res.end(JSON.stringify({ error: 'browser_render_failed', browser_ms: 120 }));
+						return;
+					}
+					const target = readTargetUrlFromBody(rawBody);
+					const headHtml = workerMode === 'thin'
+						? '<head><title>127.0.0.1</title></head>'
+						: `<head><meta property="og:title" content="Rescued"><meta property="og:description" content="Loaded"><link rel="icon" href="${activeIconPath}"></head>`;
+					res.writeHead(200, { 'content-type': 'application/json' });
+					res.end(JSON.stringify({
+						status: 200,
+						final_url: target,
+						head_html: headHtml,
+						browser_ms: workerMode === 'rich' ? 321 : 111,
+					}));
+				};
+				if (workerMode === 'hold') {
+					void holdP.then(respond);
+					return;
+				}
+				respond();
+			});
+		});
+
+		const cfg = makeConfig(workerUrl, { dailyBrowserSeconds: 480 });
+
+		// 1) rescued
+		const recRescued: CacheRecordingState = {};
+		await summaly(`${originUrl}/oc-rescued`, { followRedirects: false, browserRender: cfg, _cacheRecording: recRescued });
+		expect(recRescued.browserRender).toEqual({
+			trigger: 'thin',
+			outcome: 'rescued',
+			status: 200,
+			browserMs: 321,
+		});
+
+		// 2) unrescuable
+		resetBrowserRenderState();
+		workerMode = 'thin';
+		const recUnrescuable: CacheRecordingState = {};
+		await summaly(`${originUrl}/oc-unrescuable`, { followRedirects: false, browserRender: cfg, _cacheRecording: recUnrescuable });
+		expect(recUnrescuable.browserRender).toEqual({
+			trigger: 'thin',
+			outcome: 'unrescuable',
+			status: 200,
+			browserMs: 111,
+		});
+
+		// 3) negative_host (直前の unrescuable で外れている)
+		const recNeg: CacheRecordingState = {};
+		await summaly(`${originUrl}/oc-neg`, { followRedirects: false, browserRender: cfg, _cacheRecording: recNeg });
+		expect(recNeg.browserRender).toEqual({
+			trigger: 'thin',
+			outcome: 'skipped',
+			reason: 'negative_host',
+		});
+
+		// 4) daily_budget (先に予算を使い切る)
+		resetBrowserRenderState();
+		workerMode = 'rich';
+		const tinyBudgetCfg = makeConfig(workerUrl, { dailyBrowserSeconds: 1 });
+		await fetchBrowserRenderHead('https://burn-a.example.com/', tinyBudgetCfg, { skipDnsCheck: true });
+		await fetchBrowserRenderHead('https://burn-b.example.com/', tinyBudgetCfg, { skipDnsCheck: true });
+		await fetchBrowserRenderHead('https://burn-c.example.com/', tinyBudgetCfg, { skipDnsCheck: true });
+		await fetchBrowserRenderHead('https://burn-d.example.com/', tinyBudgetCfg, { skipDnsCheck: true });
+		const recBudget: CacheRecordingState = {};
+		await summaly(`${originUrl}/oc-budget`, { followRedirects: false, browserRender: tinyBudgetCfg, _cacheRecording: recBudget });
+		expect(recBudget.browserRender).toEqual({
+			trigger: 'thin',
+			outcome: 'skipped',
+			reason: 'daily_budget',
+		});
+
+		// 5) fetch_error_first と fetch_error_interval
+		resetBrowserRenderState();
+		originMode = 'error';
+		const recErrFirst: CacheRecordingState = {};
+		await expect(summaly(`${originUrl}/oc-err-1`, { followRedirects: false, browserRender: cfg, _cacheRecording: recErrFirst })).rejects.toThrow();
+		expect(recErrFirst.browserRender).toEqual({
+			trigger: 'fetch_error',
+			outcome: 'skipped',
+			reason: 'fetch_error_first',
+		});
+		const recErrInterval: CacheRecordingState = {};
+		await expect(summaly(`${originUrl}/oc-err-2`, { followRedirects: false, browserRender: cfg, _cacheRecording: recErrInterval })).rejects.toThrow();
+		expect(recErrInterval.browserRender).toEqual({
+			trigger: 'fetch_error',
+			outcome: 'skipped',
+			reason: 'fetch_error_interval',
+		});
+
+		// 6) Worker 失敗 (502 browser_render_failed)
+		resetBrowserRenderState();
+		originMode = 'thin';
+		workerMode = '502';
+		const rec502: CacheRecordingState = {};
+		await summaly(`${originUrl}/oc-502`, { followRedirects: false, browserRender: cfg, _cacheRecording: rec502 });
+		expect(rec502.browserRender).toEqual({
+			trigger: 'thin',
+			outcome: 'skipped',
+			reason: 'http_error',
+			status: 502,
+			error: 'browser_render_failed',
+		});
+
+		// 7) host_lock_wait_timeout
+		resetBrowserRenderState();
+		workerMode = 'rich';
+		activeIconPath = '/outcome-icon-lock-timeout.png';
+		const iconWait = new Promise<void>((r) => { iconRequested = r; });
+		releaseIconP = new Promise<void>((r) => {
+			setTimeout(r, 120);
+		});
+		const recHolder: CacheRecordingState = {};
+		const recLockTimeout: CacheRecordingState = {};
+		const pHolder = summaly(`${originUrl}/oc-lock-a`, { followRedirects: false, browserRender: cfg, _cacheRecording: recHolder });
+		await iconWait;
+		await summaly(`${originUrl}/oc-lock-b`, {
+			followRedirects: false,
+			browserRender: makeConfig(workerUrl, { timeoutMs: 40 }),
+			_cacheRecording: recLockTimeout,
+		});
+		await pHolder;
+		expect(recLockTimeout.browserRender).toEqual({
+			trigger: 'thin',
+			outcome: 'skipped',
+			reason: 'host_lock_wait_timeout',
+		});
+		iconRequested = null;
+		releaseIconP = null;
+
+		// 8) queue_full (別ホストでキュー上限を埋めてから summaly() を呼ぶ)
+		resetBrowserRenderState();
+		workerMode = 'hold';
+		holdP = new Promise<void>((r) => { releaseHold = r; });
+		const fillers = Array.from({ length: MAX_BROWSER_RENDER_QUEUE_DEPTH }, (_, i) => (
+			fetchBrowserRenderHead(`https://queue-fill-${i}.example.com/`, cfg, { skipDnsCheck: true, maxQueueWaitMs: 5000 })
+		));
+		const recQueueFull: CacheRecordingState = {};
+		try {
+			await summaly(`${originUrl}/oc-queue-full`, { followRedirects: false, browserRender: cfg, _cacheRecording: recQueueFull });
+		} finally {
+			releaseHold();
+			await Promise.all(fillers);
+		}
+		expect(recQueueFull.browserRender).toEqual({
+			trigger: 'thin',
+			outcome: 'skipped',
+			reason: 'queue_full',
+		});
+
+		// 9) 同一 URL 重複排除: 共有側のみ shared: true、Worker 呼び出しは 1 回
+		resetBrowserRenderState();
+		workerMode = 'rich';
+		workerHits = 0;
+		activeIconPath = '/outcome-icon-shared.png';
+		const sharedIconWait = new Promise<void>((r) => { iconRequested = r; });
+		let releaseSharedIcon!: () => void;
+		releaseIconP = new Promise<void>((r) => { releaseSharedIcon = r; });
+		const recLead: CacheRecordingState = {};
+		const recFollow: CacheRecordingState = {};
+		const pLead = summaly(`${originUrl}/oc-shared`, { followRedirects: false, browserRender: cfg, _cacheRecording: recLead });
+		await sharedIconWait;
+		const pFollow = summaly(`${originUrl}/oc-shared`, { followRedirects: false, browserRender: cfg, _cacheRecording: recFollow });
+		// pFollow がオリジン取得を終えて tryBrowserRenderFallback の進行中共有へ入るまで待つ
+		await new Promise(resolve => setTimeout(resolve, 30));
+		releaseSharedIcon();
+		await Promise.all([pLead, pFollow]);
+		expect(workerHits).toBe(1);
+		expect(recLead.browserRender).toEqual({
+			trigger: 'thin',
+			outcome: 'rescued',
+			status: 200,
+			browserMs: 321,
+		});
+		expect(recFollow.browserRender).toEqual({
+			trigger: 'thin',
+			outcome: 'rescued',
+			status: 200,
+			browserMs: 321,
+			shared: true,
+		});
+	});
+
+	test('Fastify モード: browser render info ログに結果・サニタイズ済み URL・shared が出力され秘密情報は出ない', async () => {
+		process.env.SUMMALY_ALLOW_PRIVATE_IP = 'true';
+
+		const logCalls: Array<{ level: string; data: Record<string, unknown>; msg?: string }> = [];
+		const buildMockLogger = (): FastifyBaseLogger => {
+			const recorder = (level: string) => (dataOrMsg: unknown, msg?: string) => {
+				const data = typeof dataOrMsg === 'object' && dataOrMsg !== null
+					? dataOrMsg as Record<string, unknown>
+					: {};
+				logCalls.push({ level, data, msg });
+			};
+			const inst = {
+				level: 'info',
+				fatal: recorder('fatal'),
+				error: recorder('error'),
+				warn: recorder('warn'),
+				info: recorder('info'),
+				debug: recorder('debug'),
+				trace: recorder('trace'),
+				silent: () => {},
+				child: () => inst,
+			};
+			return inst as unknown as FastifyBaseLogger;
+		};
+
+		let originMode: 'thin' | 'rich' | 'error' = 'thin';
+		const originUrl = await listenHttps((_req, res) => {
+			if (originMode === 'error') {
+				res.writeHead(403, { 'content-type': 'text/html; charset=utf-8' });
+				res.end('<html><head><title>Forbidden</title></head></html>');
+				return;
+			}
+			if (originMode === 'rich') {
+				res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+				res.end('<html><head><meta property="og:title" content="Rich"><meta property="og:description" content="Already rich"></head></html>');
+				return;
+			}
+			res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+			res.end('<html><head><title>127.0.0.1</title></head></html>');
+		});
+
+		const capturedSigs: string[] = [];
+		let workerHits = 0;
+		let workerDelayMs = 0;
+		const headHtmlPayload = '<head><meta property="og:title" content="Fastify Rescued"><meta property="og:description" content="Desc"></head>';
+		const workerUrl = await listenHttp((req, res) => {
+			workerHits++;
+			const sigHeader = req.headers['x-summaly-sig'];
+			if (typeof sigHeader === 'string') capturedSigs.push(sigHeader);
+			void readRequestBody(req).then((rawBody) => {
+				const target = readTargetUrlFromBody(rawBody);
+				setTimeout(() => {
+					res.writeHead(200, { 'content-type': 'application/json' });
+					res.end(JSON.stringify({
+						status: 200,
+						final_url: target,
+						head_html: headHtmlPayload,
+						browser_ms: 456,
+					}));
+				}, workerDelayMs);
+			});
+		});
+
+		const cfg = makeConfig(workerUrl);
+		const app = fastify({ loggerInstance: buildMockLogger() });
+		await app.register(summalyPlugin, {
+			inFlightDedup: false,
+			inMemoryCache: false,
+			browserRender: cfg,
+		});
+		const disabledApp = fastify({ loggerInstance: buildMockLogger() });
+		await disabledApp.register(summalyPlugin, {
+			inFlightDedup: false,
+			inMemoryCache: false,
+			browserRender: { ...cfg, enabled: false },
+		});
+
+		try {
+			// 1) thin -> rescued: info ログ 1 行、クエリ・secret・署名・head_html を含まない
+			const res1 = await app.inject({
+				method: 'GET',
+				url: '/',
+				query: { url: `${originUrl}/fastify-thin?token=secret-query-value` },
+			});
+			expect(res1.statusCode).toBe(200);
+			const brLogs1 = logCalls.filter(c => c.msg === 'browser render');
+			expect(brLogs1).toHaveLength(1);
+			expect(brLogs1[0].level).toBe('info');
+			expect(brLogs1[0].data.browser_render).toEqual({
+				trigger: 'thin',
+				outcome: 'rescued',
+				status: 200,
+				browser_ms: 456,
+			});
+			expect(brLogs1[0].data.url).toBe(`${originUrl}/fastify-thin`);
+			const serialized1 = JSON.stringify(brLogs1[0]);
+			expect(serialized1).not.toContain('secret-query-value');
+			expect(serialized1).not.toContain(SECRET);
+			expect(serialized1).not.toContain('<meta');
+			for (const sig of capturedSigs) {
+				expect(serialized1).not.toContain(sig);
+			}
+
+			// 2) fetch_error catch 側でも info ログが 1 行出る
+			resetBrowserRenderState();
+			logCalls.length = 0;
+			originMode = 'error';
+			const resErr = await app.inject({
+				method: 'GET',
+				url: '/',
+				query: { url: `${originUrl}/fastify-err?token=err-secret` },
+			});
+			expect(resErr.statusCode).toBe(500);
+			const brLogsErr = logCalls.filter(c => c.msg === 'browser render');
+			expect(brLogsErr).toHaveLength(1);
+			expect(brLogsErr[0].level).toBe('info');
+			expect(brLogsErr[0].data.browser_render).toEqual({
+				trigger: 'fetch_error',
+				outcome: 'skipped',
+				reason: 'fetch_error_first',
+			});
+			expect(brLogsErr[0].data.url).toBe(`${originUrl}/fastify-err`);
+
+			// 3) 判定に入らなかった要求 (通常リッチ HTML・browserRender 無効) では何も出ない
+			resetBrowserRenderState();
+			logCalls.length = 0;
+			originMode = 'rich';
+			const resRich = await app.inject({
+				method: 'GET',
+				url: '/',
+				query: { url: `${originUrl}/fastify-rich` },
+			});
+			expect(resRich.statusCode).toBe(200);
+			originMode = 'thin';
+			const resDisabled = await disabledApp.inject({
+				method: 'GET',
+				url: '/',
+				query: { url: `${originUrl}/fastify-disabled` },
+			});
+			expect(resDisabled.statusCode).toBe(200);
+			expect(logCalls.filter(c => c.msg === 'browser render')).toHaveLength(0);
+
+			// 4) 同一 URL 並行要求 (inFlightDedup: false) で 2 行出て片方に shared: true、Worker は 1 回
+			resetBrowserRenderState();
+			logCalls.length = 0;
+			workerHits = 0;
+			workerDelayMs = 40;
+			const [p1, p2] = await Promise.all([
+				app.inject({ method: 'GET', url: '/', query: { url: `${originUrl}/fastify-shared` } }),
+				app.inject({ method: 'GET', url: '/', query: { url: `${originUrl}/fastify-shared` } }),
+			]);
+			expect(p1.statusCode).toBe(200);
+			expect(p2.statusCode).toBe(200);
+			expect(workerHits).toBe(1);
+			const brLogsShared = logCalls.filter(c => c.msg === 'browser render');
+			expect(brLogsShared).toHaveLength(2);
+			expect(brLogsShared.filter(l => (l.data.browser_render as Record<string, unknown>).shared === true)).toHaveLength(1);
+			expect(brLogsShared.filter(l => (l.data.browser_render as Record<string, unknown>).shared === undefined)).toHaveLength(1);
+		} finally {
+			await app.close();
+			await disabledApp.close();
+		}
+	});
 });

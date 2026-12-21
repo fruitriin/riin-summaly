@@ -225,7 +225,7 @@ describe('Browser Run のネガティブキャッシュ', () => {
 		setBrowserRenderNegativeStore(first);
 
 		// 1 回目の取得エラーを記録して開き直す
-		expect(recordBrowserRenderFetchError('retry.example.com', t0)).toBe(false);
+		expect(recordBrowserRenderFetchError('retry.example.com', t0)).toEqual({ allow: false, reason: 'fetch_error_first' });
 		clearBrowserRenderHostStrikes('rescued.example.com', t0);
 		clearBrowserRenderNegativeStore(first);
 		first.close();
@@ -235,9 +235,9 @@ describe('Browser Run のネガティブキャッシュ', () => {
 		setBrowserRenderNegativeStore(second);
 		expect(second.get('retry.example.com')?.firstErrorAt).toBe(t0);
 		expect(second.get('rescued.example.com')?.rescuedAt).toBe(t0);
-		expect(recordBrowserRenderFetchError('retry.example.com', t0 + BROWSER_RENDER_FETCH_ERROR_MIN_INTERVAL_MS - 1)).toBe(false);
-		expect(recordBrowserRenderFetchError('retry.example.com', t0 + BROWSER_RENDER_FETCH_ERROR_MIN_INTERVAL_MS)).toBe(true);
-		expect(recordBrowserRenderFetchError('rescued.example.com', t0 + 1000)).toBe(true);
+		expect(recordBrowserRenderFetchError('retry.example.com', t0 + BROWSER_RENDER_FETCH_ERROR_MIN_INTERVAL_MS - 1)).toEqual({ allow: false, reason: 'fetch_error_interval' });
+		expect(recordBrowserRenderFetchError('retry.example.com', t0 + BROWSER_RENDER_FETCH_ERROR_MIN_INTERVAL_MS)).toEqual({ allow: true });
+		expect(recordBrowserRenderFetchError('rescued.example.com', t0 + 1000)).toEqual({ allow: true });
 	});
 
 	test('prune は first_error_at (7 日以内) や rescued_at (90 日以内) を持つ行を残し、すべて古い行だけ消す', async () => {

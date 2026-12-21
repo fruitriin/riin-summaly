@@ -228,7 +228,7 @@ describe('一時的な期限と段階的 TTL の分離（SQLite 永続化・fetc
 		// 期限切れの strikes=1 を作り、firstErrorAt を記録しておく
 		markBrowserRenderHostUnrescuable(host, t0);
 		const t1 = t0 + DAY + 1;
-		expect(recordBrowserRenderFetchError(host, t1)).toBe(false);
+		expect(recordBrowserRenderFetchError(host, t1)).toEqual({ allow: false, reason: 'fetch_error_first' });
 		expect(store.get(host)?.firstErrorAt).toBe(t1);
 
 		// quota_unavailable で 10 分の一時期限が付く（SQLite の expiresAt は増えない）
@@ -305,21 +305,21 @@ describe('一時的な期限と段階的 TTL の分離（SQLite 永続化・fetc
 		expect(isBrowserRenderHostNegative(longHost, t0 + DAY - 1)).toBe(true);
 	});
 
-	test('recordBrowserRenderFetchError は 10 分の一時期限内は false を返して firstErrorAt を記録・永続化しない', async () => {
+	test('recordBrowserRenderFetchError は 10 分の一時期限内は negative_host を返して firstErrorAt を記録・永続化しない', async () => {
 		const store = await openTempStore();
 		const host = 'fetch-err-temp-block.example.com';
 		const t0 = 1_000_000_000_000;
 
 		markBrowserRenderHostNegative(host, t0, DEFAULT_BROWSER_RENDER_FAILURE_NEGATIVE_TTL_MS);
-		expect(recordBrowserRenderFetchError(host, t0 + 1000)).toBe(false);
+		expect(recordBrowserRenderFetchError(host, t0 + 1000)).toEqual({ allow: false, reason: 'negative_host' });
 		expect(store.get(host)).toBeNull();
 
 		// 10 分経過後は通常どおり初回失敗として記録し、最小間隔後に許可される
 		const tAfter = t0 + DEFAULT_BROWSER_RENDER_FAILURE_NEGATIVE_TTL_MS;
-		expect(recordBrowserRenderFetchError(host, tAfter)).toBe(false);
+		expect(recordBrowserRenderFetchError(host, tAfter)).toEqual({ allow: false, reason: 'fetch_error_first' });
 		expect(store.get(host)?.firstErrorAt).toBe(tAfter);
 		expect(store.get(host)?.expiresAt).toBe(0);
-		expect(recordBrowserRenderFetchError(host, tAfter + BROWSER_RENDER_FETCH_ERROR_MIN_INTERVAL_MS)).toBe(true);
+		expect(recordBrowserRenderFetchError(host, tAfter + BROWSER_RENDER_FETCH_ERROR_MIN_INTERVAL_MS)).toEqual({ allow: true });
 	});
 
 	test('markBrowserRenderHostUnrescuable が段階的 TTL 有効中で早期 return しても firstErrorAt は null にクリアされる', async () => {
