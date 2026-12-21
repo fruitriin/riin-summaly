@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { afterEach, describe, expect, test } from 'vitest';
+import { afterEach, describe, expect, test, vi } from 'vitest';
 import Fastify from 'fastify';
 import summalyPlugin from '@/index.js';
 import { SqliteSummaryCache } from '@/utils/sqlite-cache.js';
@@ -326,5 +326,19 @@ describe('Browser Run のネガティブキャッシュ', () => {
 		expect(reopened.get('direct.example.com')?.normalProbeAt).toBe(probeAt);
 		resetBrowserRenderState();
 		expect(shouldRenderDirect('direct.example.com', probeAt + 1)).toBe('direct');
+	});
+
+	test('ストアの読み取りに失敗したときは「行なし」と覚えず、次の要求で読み直す', async () => {
+		const store = await openStore(tempDbPath());
+		setBrowserRenderNegativeStore(store);
+		const t0 = Date.now();
+		recordBrowserRenderRescue('flaky.example.com', 'fetch_error', t0);
+		recordBrowserRenderRescue('flaky.example.com', 'fetch_error', t0);
+		resetBrowserRenderState();
+
+		const spy = vi.spyOn(store, 'lookup').mockReturnValueOnce('error');
+		expect(shouldRenderDirect('flaky.example.com', t0 + 1)).toBe('none');
+		expect(shouldRenderDirect('flaky.example.com', t0 + 2)).toBe('direct');
+		expect(spy).toHaveBeenCalledTimes(2);
 	});
 });

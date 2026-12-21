@@ -146,6 +146,12 @@ export class BrowserRenderNegativeStore {
 	}
 
 	get(host: string): BrowserRenderNegativeRecord | null {
+		const found = this.lookup(host);
+		return found === 'error' ? null : found;
+	}
+
+	/** `get` と同じだが、読み取りに失敗したときは `'error'` を返す (行がないことと区別するため) */
+	lookup(host: string): BrowserRenderNegativeRecord | null | 'error' {
 		if (this.stmts == null) return null;
 		try {
 			const row = this.stmts.get.get(host);
@@ -161,7 +167,7 @@ export class BrowserRenderNegativeStore {
 			};
 		} catch (e) {
 			this.warnOnce('read failed', e);
-			return null;
+			return 'error';
 		}
 	}
 

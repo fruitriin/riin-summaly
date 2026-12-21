@@ -2266,7 +2266,7 @@ describe('fetchBrowserRenderHead & summaly integration', () => {
 			try {
 				setBrowserRenderNegativeStore(store);
 				enterDirect();
-				const getSpy = vi.spyOn(store, 'get');
+				const getSpy = vi.spyOn(store, 'lookup');
 				const putSpy = vi.spyOn(store, 'put');
 				state.pluginMode = 'ok';
 

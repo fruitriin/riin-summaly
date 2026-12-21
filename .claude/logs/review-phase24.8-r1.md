@@ -17,3 +17,6 @@ VERDICT: REQUEST_CHANGES
 
 ## デグレ確認の結論
 phase24.3・24.6・24.7・23.2 の約束、無効時の挙動、宣言しないプラグインの挙動、v1・v2 → v3 の移行にデグレはなし（fc67fec のテストを新しい src に当てて確認）。
+
+## r2（Antigravity）
+VERDICT: APPROVE。Info として「store.get の一時的な読み取りエラーも absentHostCache に入りうる」との指摘 → ストアに `lookup`（読み取り失敗で `'error'`）を足し、失敗時は覚えないよう修正。テストを追加

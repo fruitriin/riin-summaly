@@ -408,7 +408,8 @@ function lookupNegativeRecord(key: string): Readonly<CachedBrowserRenderNegative
 		return cached;
 	}
 	if (absentHostCache.has(key)) return undefined;
-	const stored = negativeStore?.get(key) ?? null;
+	const stored = negativeStore?.lookup(key) ?? null;
+	if (stored === 'error') return undefined;
 	if (stored == null) {
 		if (negativeStore != null) {
 			if (absentHostCache.size >= MAX_NEGATIVE_CACHE_ENTRIES) {
