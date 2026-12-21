@@ -71,6 +71,10 @@ phase 番号は **着手順**（数値が小さいほど先）。同じ大番号
 | — | 24.5 | [docs/plans/phase24.5-browser-worker-url-in-body.md](docs/plans/phase24.5-browser-worker-url-in-body.md) — Browser Run Worker に対象 URL を POST のボディで渡す（本番検証で Workers Logs に対象 URL が残ることが分かった。Worker と summaly を続けてデプロイ） | S | 完了 (2026-12-20、Antigravity とペア。拒否理由のログが URL を記録させる穴もレビューで修正。1060 件 pass。本番への反映は運用者の作業) |
 | — | 24.6 | [docs/plans/phase24.6-browser-render-same-host-serialize.md](docs/plans/phase24.6-browser-render-same-host-serialize.md) — Browser Run で同じホストへの描画を、前の判定が終わるまで待たせる（本番検証で同じホストを 1 秒違いで 2 回描画していた） | S | 完了 (2026-12-20、Antigravity とペア) |
 | — | 24.7 | [docs/plans/phase24.7-browser-render-outcome-log.md](docs/plans/phase24.7-browser-render-outcome-log.md) — Browser Run の結果と見送りの理由を、本番の info ログに出す（見送りの理由が debuglog にしか出ず、本番で数えられなかった） | S | 完了 (2026-12-21、Antigravity とペア) |
+| 高 | 25.1 | [docs/plans/phase25.1-observability-log-analyzer.md](docs/plans/phase25.1-observability-log-analyzer.md) — 観測ログ集計 CLI（`bin/analyze-logs.ts` / `pnpm analyze-logs`）。Browser Run・hedged race・error・`parse-failures*.jsonl` を横断集計して Markdown / JSON レポートを出力 | S〜M | 未着手 |
+| 高 | 25.2 | [docs/plans/phase25.2-proxy-worker-hardening-and-privacy.md](docs/plans/phase25.2-proxy-worker-hardening-and-privacy.md) — `cf-proxy-worker` の `POST /fetch` JSON ボディ署名移行・クエリ非ログ 403・予約 IP 域パリティ（`ipaddr.js` 突合）・`pnpm typecheck` 統合・単体テスト追加（反映時は Worker 先行） | M | 未着手 |
+| 中 | 25.3 | [docs/plans/phase25.3-browser-render-efficiency-and-spa-wait.md](docs/plans/phase25.3-browser-render-efficiency-and-spa-wait.md) — Browser Run の救済率と無料枠コストの両立。Step 0 本番ログ実測を GO/NO-GO ゲートに、条件付き短待機と軽量 SPA シェル判定（shadow mode 先行）を検討 | M（Step 0 のみ S） | 未着手 |
+| 中 | 25.4 | [docs/plans/phase25.4-core-module-and-dedup-refactor.md](docs/plans/phase25.4-core-module-and-dedup-refactor.md) — `src/utils/browser-render-fallback.ts`・`src/index.ts` の責務分割と 3 層重複排除＋ホスト排他の図解（外部挙動・公開 API 不変） | M | 未着手 |
 
 ### 将来検討メモ (Plan は未起票)
 
@@ -163,6 +167,15 @@ phase23.2 完了（CF Browser Run フォールバック、既定 off。取得エ
    ↓
 phase24.1〜24.4 完了（形式検証で見つかったバグの修正。Antigravity とペアで実装）
 phase24.5 完了（Browser Run Worker に対象 URL を POST のボディで渡す。本番検証で発見）
+phase24.6 完了（Browser Run の同一ホスト排他と同一 URL 共有復活。本番検証で発見）
+phase24.7 完了（Browser Run の判定結果と見送り理由を info ログに出力。本番検証で発見）
+   ↓
+phase25.1 未着手（観測ログ集計 CLI）             ┐─ 並列着手可
+phase25.2 未着手（cf-proxy-worker 強化・URL 非残存）┘
+   ↓
+phase25.4 未着手（コアモジュール分割・3 層重複排除整理 — 単独ブランチ）
+   ↓
+phase25.3 未着手（Browser Run 効率・短待機 — Step 0 実測ゲート付き）
 ```
 
 ---
