@@ -7,6 +7,8 @@
 
 - [`summaly.nginx.conf.example`](summaly.nginx.conf.example) — nginx の reverse proxy 設定例
 - [`summaly.service.example`](summaly.service.example) — systemd unit 例（TOML 設定 + `bin/summaly-server.ts`）
+- [`summaly-curl-cffi.service.example`](summaly-curl-cffi.service.example) — `curl_cffi` 常駐デーモン（UDS）向け systemd unit 例
+- [`summaly-home-relay.service.example`](summaly-home-relay.service.example) — 自宅マシン側 `fetch-daemon --home-relay` 向け systemd unit 例
 - [`summaly-config.example.toml`](summaly-config.example.toml) — **推奨**: TOML 設定例
 - [`summaly-config.example.json`](summaly-config.example.json) — DEPRECATED: 旧 fastify-cli `--options` 用 JSON。リリース 1 サイクル後に削除予定
 

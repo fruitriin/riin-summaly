@@ -17,6 +17,8 @@
 #   - `SUMMALY_ENABLE_PDF=true`        : PDF 有効化 ([summaly.pdf].enabled を明示すれば TOML が優先)
 #   - `SUMMALY_PROXY_SECRET`           : proxy 経路の HMAC シークレット (TOML 直書きより推奨)
 #   - `SUMMALY_CURL_CFFI_SECRET`       : curl_cffi 常駐デーモンの v2 HMAC シークレット (TOML 直書きより推奨)
+#   - `SUMMALY_HOME_RELAY_SECRET`      : home_relay 経路の v2 HMAC シークレット (TOML 直書きより推奨)
+#   - `SUMMALY_BROWSER_RENDER_SECRET`  : browser_render 経路の HMAC シークレット (TOML 直書きより推奨)
 
 [server]
 # Fastify の bind 設定。SSRF を防ぐためデフォルトはループバックに留める。
@@ -51,7 +53,7 @@ enabled = false
 
 [scraping.strategy_cache]
 # 経路学習キャッシュ。host + path prefix 単位で「成功した取得経路」(default / fallback_ua /
-# proxy / curl_cffi) を学習し、JSONL で永続化する。bootstrap (`data/domain-strategy-bootstrap.jsonl`、
+# proxy / curl_cffi / home_relay) を学習し、JSONL で永続化する。bootstrap (`data/domain-strategy-bootstrap.jsonl`、
 # yodobashi → curl_cffi、sqex → proxy 等) を npm 同梱しているので、新規環境でも初日から最適経路で動く。
 # リンクごとにパスが変わるサイト (redd.it 等の短縮 URL 型) は、異なるパスで同じ経路が
 # 3 回勝った時点で host 全体に自動一般化される (host レベル昇格)。
@@ -77,7 +79,7 @@ secret = "..."                          # 推奨: env SUMMALY_PROXY_SECRET 経�
 [scraping.curl_cffi]
 # curl_cffi (libcurl-impersonate) を使った TLS layer bot block 救援フォールバック。
 # proxy fallback でも救えない TLS フィンガープリント切断 (yodobashi 級の HTTP/2 INTERNAL_ERROR /
-# 即時切断) に対し、`tools/curl-cffi-fetcher/` の Python CLI を spawn して
+# 即時切断) に対し、`tools/curl-cffi-fetcher/` の Python CLI (`spawn`) または常駐デーモン (`fetch-daemon`) で
 # Chrome / Firefox / Safari の TLS フィンガープリントを偽装してリトライする。
 # hedged race の challenger として全 https: URL に対して並列発火する (`domains` 設定は不要)。
 #
@@ -104,7 +106,7 @@ secret = "..."                                               # 推奨: env SUMMA
 # onlyOnFallback = true                                      # true: 他経路全滅時 (非確定エラー) のみ Stage 2 で発火し学習記録しない
 
 [scraping.browser_render]
-# 薄口 (thin) 判定後のみ Cloudflare Browser Run Worker 経由で再抽出するオプトイン経路。
+# 薄口 (thin) 判定後、または条件を満たす取得エラー後のみ Cloudflare Browser Run Worker 経由で再抽出するオプトイン経路。
 # デプロイ手順は tools/cf-browser-worker/README.md 参照。
 # 既定 enabled = false（未設定環境の起動・実行に一切影響しない）。
 enabled = false
@@ -159,8 +161,8 @@ allowed = [
   "speakerdeck",
   "reddit",
   "flickr",
-  # nitori プラグインは fail mode J (datacenter IP 全般 block) で本番では救援不可。
-  # 家庭用 IP / 一般 ISP からの利用なら有効化する余地あり。Playwright 統合 (phase15.1) 完了後に再評価。
+  # nitori プラグインは fail mode J (datacenter IP 全般 block) で VPS 単体では救援不可。
+  # [scraping.home_relay] 有効時は本番 VPS からも home_relay 優先で利用可 (家庭用 IP なら curl_cffi 単独も可)。
   # "nitori",
   # 性的コンテンツを含むサイトの組み込みプラグイン。除外したい場合はコメントアウトのまま:
   # "dlsite",

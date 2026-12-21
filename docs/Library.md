@@ -89,9 +89,11 @@ opts (`SummalyOptions`) — ライブラリ利用時に効くオプション
 | **enablePdf** | *boolean* | PDF レスポンスのタイトル取得を有効化（5 層のハング対策付き）。`false` を明示すると環境変数 `SUMMALY_ENABLE_PDF=true` を上書きする | `undefined` |
 | **fallbackUserAgent** | *string* | hedged race の `fallback_ua` 経路で使う UA。`undefined` または空文字列なら `fallback_ua` 経路は無効。`SummalyBot` 文字列を WAF が弾くサイトを `facebookexternalhit/1.1` 等で救援する用途 | `undefined` |
 | **fallbackRetryCategories** | *SummalyErrorCategory[]* | 旧カスケード時代の後方互換フィールド（hedged race ではすべてのリトライ可能エラーで並列発火するため機能上は不使用） | `undefined` |
-| **proxyFallback** | *ProxyFallbackConfig* | Cloudflare Workers proxy 経由の救援経路。`{ enabled, url, secret, timeoutMs }`。Fastify モードでは `[scraping.proxy]` から自動注入され、hedged race の challenger として全 `https:` URL に並列発火する | `undefined` |
-| **curlCffiFallback** | *CurlCffiFallbackConfig* | curl_cffi (libcurl-impersonate) 経由の TLS フィンガープリント偽装経路。`{ enabled, uvPath, projectDir, impersonate, timeoutMs }`。Fastify モードでは `[scraping.curl_cffi]` から自動注入され、hedged race の challenger として全 `https:` URL に並列発火する（SSRF 防御は Python 側 `assert_public_ip`）。production server には `uv` + `cd tools/curl-cffi-fetcher && uv sync` 必須 | `undefined` |
-| **domainStrategyCache** | *DomainStrategyCacheOptions* | 経路学習キャッシュ設定。host + path prefix 1〜2 段ごとに「成功した取得経路」(`default` / `fallback_ua` / `proxy` / `curl_cffi`) を学習・JSONL 永続化し、次回以降のリクエストで champion（第一候補）として使う。`{ enabled, bootstrapPath?, runtimePath?, maxEntries?, consecutiveFailureThreshold?, compactionThreshold? }`。Fastify モードでは `[scraping.strategy_cache]` から自動インスタンス化され、npm 同梱の `data/domain-strategy-bootstrap.jsonl` が自動ロードされる。異なる pathKey で同じ非 default 経路が 3 回成功すると host レベルエントリへ自動昇格する | `undefined` |
+| **proxyFallback** | *ProxyFallbackConfig* | Cloudflare Workers proxy 経由の救援経路。`{ enabled, url, secret, timeoutMs, startupCheck? }`。Fastify モードでは `[scraping.proxy]` から自動注入され、hedged race の challenger として全 `https:` URL に並列発火する | `undefined` |
+| **curlCffiFallback** | *CurlCffiFallbackConfig* | curl_cffi (libcurl-impersonate) 経由の TLS フィンガープリント偽装経路。`{ enabled, uvPath, projectDir, impersonate, timeoutMs, daemonUrl?, socketPath?, daemonSecret? }`。Fastify モードでは `[scraping.curl_cffi]` から自動注入され、hedged race の challenger として全 `https:` URL に並列発火する（SSRF 防御は Python 側 `assert_public_ip` + `CURLOPT_RESOLVE`）。production server には `uv` + `cd tools/curl-cffi-fetcher && uv sync` 必須 | `undefined` |
+| **homeRelay** | *HomeRelayConfig* | 自宅回線上の `fetch-daemon --home-relay` を経由するオプトイン経路。`{ enabled, url, secret, timeoutMs, impersonate?, onlyOnFallback? }`。Fastify モードでは `[scraping.home_relay]` から自動注入され、既定（`onlyOnFallback: true`）では他経路全滅時のみ Stage 2 で発火する。`https:` または Tailscale（`100.64.0.0/10` / `*.ts.net`）の `http:` のみ許可 | `undefined` |
+| **browserRender** | *BrowserRenderConfig* | Cloudflare Browser Run Worker 経由の後段フォールバック（オプトイン）。`{ enabled, url, secret, timeoutMs, dailyBrowserSeconds, fetchErrorDailyBrowserSeconds? }`。Fastify モードでは `[scraping.browser_render]` から自動注入され、薄口 (`isThinSummary`) または条件を満たす取得エラー時のみ発火する | `undefined` |
+| **domainStrategyCache** | *DomainStrategyCacheOptions* | 経路学習キャッシュ設定。host + path prefix 1〜2 段ごとに「成功した取得経路」(`default` / `fallback_ua` / `proxy` / `curl_cffi` / `home_relay`) を学習・JSONL 永続化し、次回以降のリクエストで champion（第一候補）として使う。`{ enabled, bootstrapPath?, runtimePath?, maxEntries?, consecutiveFailureThreshold?, compactionThreshold? }`。Fastify モードでは `[scraping.strategy_cache]` から自動インスタンス化され、npm 同梱の `data/domain-strategy-bootstrap.jsonl` が自動ロードされる。異なる pathKey で同じ非 default 経路が 3 回成功すると host レベルエントリへ自動昇格する | `undefined` |
 | **hedgedThresholdMs** | *number* | Hedged race の champion 単独猶予期間 ms。champion がこの時間内に valid を返さなければ challenger (残り全 strategy) を並列発火。0 で即時並列発火 (debug 用) | `5000` |
 | **hedgeSuppressTtlMs** | *number* | hedge 負の学習の抑制 TTL ms。全経路失敗した host はこの期間 challenger 並列発火を抑制し champion のみ発火する (rate limit サイトへの多重リクエスト防止)。champion 成功で即解除 | `3600000` (1h) |
 | **embedBaseUrl** | *string* | Fastify モード専用。`/embed?url=...` を経由したプレイヤー iframe 用 HTML を返す自身の公開 URL ベース。設定すると `renderEmbed` 実装プラグイン（`syosetu` / `kakuyomu` / `google-drive` / `dmm` / `dlsite` / `iwara` / `komiflo` / `nijie`）が Summary の `player.url` を `<embedBaseUrl>/embed?url=<encoded>` で組み立てる。`[embed].publicUrl` から自動投入 | `undefined` |
@@ -104,6 +106,10 @@ opts (`SummalyOptions`) — ライブラリ利用時に効くオプション
 | `SUMMALY_ALLOW_PRIVATE_IP=true` | プライベート IP 宛のリクエストを許可（テスト用） |
 | `SUMMALY_FAMILY=4` / `=6` | IP family を強制 |
 | `SUMMALY_ENABLE_PDF=true` | `enablePdf` 未指定時のフォールバック |
+| `SUMMALY_PROXY_SECRET` | `[scraping.proxy].secret` より優先される HMAC シークレット |
+| `SUMMALY_CURL_CFFI_SECRET` | `[scraping.curl_cffi].daemonSecret` より優先される v2 HMAC シークレット |
+| `SUMMALY_HOME_RELAY_SECRET` | `[scraping.home_relay].secret` より優先される v2 HMAC シークレット |
+| `SUMMALY_BROWSER_RENDER_SECRET` | `[scraping.browser_render].secret` より優先される HMAC シークレット |
 
 ### Fastify モード専用オプション
 
@@ -113,6 +119,7 @@ opts (`SummalyOptions`) — ライブラリ利用時に効くオプション
 |:--|:--|
 | `cacheMaxAge` / `cacheErrorMaxAge` | レスポンスの `Cache-Control` ヘッダ |
 | `inMemoryCache` / `inMemoryCacheMaxEntries` | プロセス内 LRU キャッシュ |
+| `sqliteCachePath` / `sqliteCacheMaxEntries` | `node:sqlite` によるオプトイン L2 永続キャッシュ（Node.js 22.5+、`inMemoryCache: true` 併用推奨） |
 | `inFlightDedup` | 同一 URL の並列リクエストを 1 本化 |
 | `parseFailureLog` / `parseFailureLogMaxGroups` / `parseFailureLogSamplesPerGroup` / `parseFailureLogJsonlPath` / `parseFailureLogJsonlMaxBytes` | パース失敗ドメインのログ集約 + JSONL 永続化 |
 | `parseFailureLogBlockedJsonlPath` / `parseFailureLogBlockedJsonlMaxBytes` | 迂回候補ログ JSONL (phase11.6)。4xx/5xx・timeout・SSRF block 等の「フィルタ対象」失敗を別ファイルに集約。「公開 HTML はブロックだが別 API で同等情報が取れる」パターン発見用 |

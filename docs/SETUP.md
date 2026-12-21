@@ -16,6 +16,8 @@ summaly を Misskey 等のフロントエンドから利用するために、**�
 - [Bot block フォールバック UA / hedged race 設定](#bot-block-フォールバック-ua--hedged-race-設定)
 - [Outbound proxy (Cloudflare Workers)](#outbound-proxy-cloudflare-workers)
 - [curl_cffi (TLS layer bot block 対策)](#curl_cffi-tls-layer-bot-block-対策)
+- [自宅回線リレー (`home_relay`、オプトイン)](#自宅回線リレー-home_relayオプトイン)
+- [Cloudflare Browser Run フォールバック (`browser_render`、オプトイン)](#cloudflare-browser-run-フォールバック-browser_renderオプトイン)
 - [経路学習キャッシュ](#経路学習キャッシュ)
 - [`/embed` エンドポイント](#embed-エンドポイント)
 - [パース失敗ドメインのログ蓄積](#パース失敗ドメインのログ蓄積)
@@ -198,9 +200,9 @@ Node.js 22.5+ 標準の `node:sqlite` (`DatabaseSync`) を使った軽量なデ�
 経路優先システム俯瞰
 ----------------------------------------------------------------
 
-URL 取得は **4 種類の経路** に整理され、サイト固有の bot 排除レイヤーに応じて **hedged race (champion / challenger 並列発火) + 経路学習キャッシュ** で適切な経路を自動選択します。各経路の詳細設定は後続の独立セクション ([UA / hedged race](#bot-block-フォールバック-ua--hedged-race-設定) / [Proxy](#outbound-proxy-cloudflare-workers) / [curl_cffi](#curl_cffi-tls-layer-bot-block-対策) / [経路学習キャッシュ](#経路学習キャッシュ)) を参照してください。
+URL 取得は **基本 4 種類 + オプトインの `home_relay`（計 5 経路）** に整理され、サイト固有の bot 排除レイヤーに応じて **hedged race (champion / challenger 並列発火) + 経路学習キャッシュ** で適切な経路を自動選択します。さらに薄口 (`thin`) や条件を満たす取得エラー時には、後段フォールバックとして **Cloudflare Browser Run (`browser_render`、オプトイン)** も利用できます。各経路の詳細設定は後続の独立セクション ([UA / hedged race](#bot-block-フォールバック-ua--hedged-race-設定) / [Proxy](#outbound-proxy-cloudflare-workers) / [curl_cffi](#curl_cffi-tls-layer-bot-block-対策) / [自宅回線リレー](#自宅回線リレー-home_relayオプトイン) / [Browser Run](#cloudflare-browser-run-フォールバック-browser_renderオプトイン) / [経路学習キャッシュ](#経路学習キャッシュ)) を参照してください。
 
-### 4 経路の責務分担
+### 5 経路の責務分担
 
 | 経路 | 内部キー | 突破対象 | 設定セクション |
 |:--|:--|:--|:--|
@@ -208,6 +210,7 @@ URL 取得は **4 種類の経路** に整理され、サイト固有の bot 排
 | **SNS Preview Bot UA** | `fallback_ua` | `SummalyBot` 文字列を弾く WAF (`socket hang up` 等) | `[scraping.fallback]` |
 | **Proxy 経由** | `proxy` | datacenter IP block (Vultr Tokyo IP の amazon.co.jp 500 等) | `[scraping.proxy]` |
 | **curl_cffi** | `curl_cffi` | TLS / HTTP/2 layer の bot block (yodobashi 級 INTERNAL_ERROR) | `[scraping.curl_cffi]` |
+| **自宅回線リレー（オプトイン）** | `home_relay` | datacenter IP 全般 block (fail mode J: `nitori-net.jp` 等)。既定は Stage 2 フォールバック | `[scraping.home_relay]` |
 
 ### Hedged race (champion / challenger 並列発火)
 
@@ -479,12 +482,19 @@ onlyOnFallback = true
    - `--deny-local-nic`: 外部サービスへ問い合わせず OS 情報から自ホストのグローバル IPv4 / IPv6 プレフィックス（既定 `/64`）を非ブロッキングで定期検出し、失敗や 0 件低下時は前回値を保持して警告
    - 同時実行上限 `4`（上限 `16`）・レート制限 `60 req/min`（`1` 以上必須、超過時 HTTP `429`）
 4. `--wan-ip-url`（既定無効、5 分ごとに環境変数プロキシ無効で再検出）と静的 `--deny-cidrs`（環境変数 `SUMMALY_DENY_CIDRS` も可）は併用できます。
-5. `nitori` プラグインは `home_relay` が有効な場合、`onlyOnFallback` の設定にかかわらず**毎回 `home_relay` 経由で** OCC API を呼び出します（`curl_cffi` と両方有効時は `home_relay` を優先）。
+5. **閉域接続のつなぎ込み例**:
+   - **Cloudflare Tunnel（`https:`）**: デーモンは `--host 127.0.0.1 --port 8788` のまま待ち受け、`cloudflared` の ingress で `https://home-relay.<your-domain>.com` → `http://127.0.0.1:8788` に転送します。
+   - **Tailscale（`100.64.0.0/10` / `*.ts.net`）**: 自宅マシンの Tailscale IP に bind（例: `--host 100.64.x.y --port 8788`）するか、`tailscale serve` で `http://127.0.0.1:8788` を公開し、summaly 側 `url` に `http://100.64.x.y:8788` または `http://<host>.ts.net:8788`（MagicDNS 前提）を指定します。
+6. **疎通確認と常駐化**:
+   - 起動時に stderr へ出る `active deny networks` に、自宅 WAN IP・委譲 IPv6 プレフィックスが含まれていることを確認します。
+   - 疎通確認: `curl -sS http://127.0.0.1:8788/health`（またはトンネル経由の URL + `/health`）で `200` が返ること、および summaly 起動時ヘルスチェックが通ることを確認します。
+   - systemd 常駐ユニットの参考例: [docs/deploy-examples/summaly-home-relay.service.example](deploy-examples/summaly-home-relay.service.example)
+7. `nitori` プラグインは `home_relay` が有効な場合、`onlyOnFallback` の設定にかかわらず**毎回 `home_relay` 経由で** OCC API を呼び出します（`curl_cffi` と両方有効時は `home_relay` を優先）。
 
 Cloudflare Browser Run フォールバック (`browser_render`、オプトイン)
 ----------------------------------------------------------------
 
-SPA のように初期 HTML へ OGP を含めないページ（汎用パスで `isThinSummary()` 判定になった URL）に対してのみ、独立 Worker (`tools/cf-browser-worker/`) の Cloudflare Browser Run `quickAction("content")` でメタデータ HTML を取得し、`parseGeneral()` に再投入するオプトイン経路です。既定は `enabled = false` で、未設定環境の挙動に一切影響しません。
+SPA のように初期 HTML へ OGP を含めないページ（汎用パスで `isThinSummary()` 判定になった URL）および条件を満たす取得エラーで終わった URL に対してのみ、独立 Worker (`tools/cf-browser-worker/`) の Cloudflare Browser Run `quickAction("content")` でメタデータ HTML を取得し、`parseGeneral()` に再投入するオプトイン経路です。既定は `enabled = false` で、未設定環境の挙動に一切影響しません。
 
 ```toml
 [scraping.browser_render]
@@ -511,9 +521,10 @@ fetchErrorDailyBrowserSeconds = 180
   - 汎用パスの結果を `isThinSummary()` が薄口と判定したとき（1 回目から発火）
   - 全経路が取得エラーで終わり、確定的な失敗（`404`・`410`・SSRF 拒否・非対応の型など）が含まれず、最頻値の種別（同数はすべて）が許可リスト（`bot_blocked`・`timeout`・`connection_dropped`、`429` は除外）に一致したとき。未救済ホストは 1 回目の失敗時刻（`first_error_at`、7 日失効）から 10 分以上空いた 2 回目以降のみ描画し、一度救済できたホストは次から 1 回目でも描画します。description・サムネイル・player のどれかが取れた場合だけ救援結果とし、title だけの結果（bot block のページなど）は採用しません
 - **予算の分離**: 取得エラー起因の描画は `fetchErrorDailyBrowserSeconds` に達したら止まり、`thin` 起因は全体上限 `dailyBrowserSeconds` まで引き続き使えます。
-- **直列化 + 待ち上限 + in-flight 共有**: Free プランのレート制限（1 req/10s）に合わせ、全呼び出しを直列化（最大待機 `3` 件・キュー待ち上限 `3` 秒）し、同一 URL の並列リクエストを 1 本化します。ジョブ全体（DNS タイムアウト `2` 秒を含む）は `timeoutMs` を超えません。
+- **直列化 + 同一ホスト排他 + 待ち上限 + in-flight 共有**: Free プランのレート制限（1 req/10s）に合わせ、全呼び出しを直列化（最大待機 `3` 件・キュー待ち上限 `3` 秒）し、同一ホストの別 URL は先行描画の解析・判定完了まで待機させます（救えなかったホストへの連続描画を防止）。同一 URL の並列リクエストは排他より前で 1 本化します。ジョブ全体（DNS タイムアウト `2` 秒を含む）は `timeoutMs` を超えません。
 - **ネガティブキャッシュ**: 描画しても救えなかった host は、救えなかった回数に応じて `1` 日 → `4` 日 → `16` 日 → `30` 日（上限）スキップします。救えたら回数を消して救済済み時刻（`rescued_at`）を残します。Worker 側の失敗（`502`・`403`・タイムアウト・不正 `final_url` 等）が発生した host は `10` 分間スキップします（`429 rate_limited` は除外）。
-- **ネガティブキャッシュの永続化**: `[summaly.cache].sqlitePath` を設定していると、救えなかった host と回数・`first_error_at`・`rescued_at` を同じ SQLite ファイル（テーブル `browser_render_negative_v2`）に保存し、再起動後も引き継ぎます（旧 `v1` テーブルは起動時に自動移行して削除します）。未設定ならメモリ上だけで、再起動で消えます。Paid プランで使うときは設定を推奨します。Worker の失敗による `10` 分のスキップは保存しません
+- **ネガティブキャッシュの永続化**: `[summaly.cache].sqlitePath` を設定していると、救えなかった host と回数・`first_error_at`・`rescued_at` を同じ SQLite ファイル（テーブル `browser_render_negative_v2`）に保存し、再起動後も引き継ぎます（旧 `v1` テーブルは起動時に自動移行して削除します）。未設定ならメモリ上だけで、再起動で消えます。Worker の失敗による `10` 分のスキップは保存しません。
+- **コストの目安**: Free プランは 10 分/日（UTC 0 時リセット）、Paid プランは月 10 時間込み・超過 `$0.09`/時間です（2026-12 時点）。Paid プランで使うときは再起動後も除外が効くよう SQLite 設定を推奨します。
 - **429 の静かなスキップ**: Worker は `daily_limit_exceeded`（当日 UTC 終了まで停止）と `rate_limited`（短時間クールダウン。分類に迷う上流 `429` は安全にこちらへ倒す）を応答本文で区別して返し、summaly 側は元の結果を維持します。
 - **デバッグログ**: `NODE_DEBUG=summaly:browser-render` を設定すると、失敗理由・HTTP ステータス・`error` 種別（secret や署名は含まない）が出力されます。
 - **本番の info ログ（Fastify モード）**: Browser Run の判定に入った要求（`thin`、または取得エラーで描画対象になった要求）ごとに、`msg: "browser render"` の info ログが 1 行出ます（判定に入らなかった要求や無効時は出ません）。
@@ -1001,6 +1012,8 @@ setAgent({ https: new HttpsProxyAgent('http://proxy:8080') });
 
 - [summaly.nginx.conf.example](deploy-examples/summaly.nginx.conf.example) — nginx reverse proxy 設定
 - [summaly.service.example](deploy-examples/summaly.service.example) — systemd unit（TOML 設定 + `bin/summaly-server.ts`）
+- [summaly-curl-cffi.service.example](deploy-examples/summaly-curl-cffi.service.example) — `curl_cffi` 常駐デーモン（UDS）向け systemd unit
+- [summaly-home-relay.service.example](deploy-examples/summaly-home-relay.service.example) — 自宅マシン側 `fetch-daemon --home-relay` 向け systemd unit
 - [summaly-config.example.toml](deploy-examples/summaly-config.example.toml) — **推奨**: TOML 設定例
 - [summaly-config.example.json](deploy-examples/summaly-config.example.json) — DEPRECATED: 旧 fastify-cli `--options` 用 JSON。リリース 1 サイクル後に削除予定
 

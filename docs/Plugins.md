@@ -324,7 +324,7 @@ interface SummalyPlugin {
 | `/preview` の汎用性 | Google の `/preview` は動画・PDF・画像・Google Docs すべてをレンダリングするため、URL から file 種別を判定する必要がない (Drive は URL に種別を露出しない)。同一コードで全種別をカバー |
 | `skipRedirectResolution` の必要性 | `/view` URL は `summaly()` 冒頭の HEAD probe (`SummalyBot` UA) でログインゲートにリダイレクトされうる。本プラグインは scrape せず URL から player を組み立てるだけなので probe 先は無関係だが、probe が別ホストへ飛んで `test()` が外れ汎用パスに落ちるのを防ぐため `skipRedirectResolution = true` を宣言 (純損失なし) |
 | 非公開 file の扱い | summaly は file の公開状態を検証しない (匿名 API が無いため不可能)。非公開 file の player URL を返すと iframe 内で Google がログイン要求を表示する (Google 側の正常動作、情報漏洩リスクなし) |
-| Google フォト非対応 | `photos.google.com` は `X-Frame-Options: SAMEORIGIN` を返すため第三者サイト (Misskey) の iframe には**構造的に**表示できない (実機確認 2026-06-01)。本プラグインは Drive のみを扱う。将来 Playwright モード (phase15.1) 導入後に「`og:image` カバー画像を thumbnail に出す card 表示のみ (player なし)」で再検討する余地あり |
+| Google フォト非対応 | `photos.google.com` は `X-Frame-Options: SAMEORIGIN` を返すため第三者サイト (Misskey) の iframe には**構造的に**表示できない (実機確認 2026-06-01)。本プラグインは Drive のみを扱う（Playwright 計画 `phase15.1` は取り下げ済み） |
 | 運用要件 | 両 config example の `[plugins].allowed` に `"google-drive"` (アクティブ形式、NSFW ではない)。`[embed].enabled = true` + `publicUrl` 設定時は `renderEmbed` 経由の CSS scale ラッパーで描画され、未設定時は Drive `/preview` 直リンクへフォールバックする |
 
 ### vimeo / soundcloud / speakerdeck / reddit / flickr
@@ -397,14 +397,14 @@ oEmbed には NSFW 情報がないため、これらのプラグインでは `se
 |:--|:--|
 | **運用注意** | ⚠️ **datacenter IP 全般 block (fail mode J) のため Vultr 等の VPS で運用する Fastify モードでは機能しない**。家庭用 IP / library 直接利用者は引き続き使える。両 config example の `[plugins].allowed` からは既定で外す (コメントアウト形式)。詳細は [knowhow/spa-dynamic-ogp-unfixable.md](knowhow/spa-dynamic-ogp-unfixable.md) の fail mode J セクション |
 | マッチ | `(?:www\.)?nitori-net\.jp` (anchored) + path `/ec/product/<sku>/?` (商品詳細ページ固定形) |
-| 取得方法 | **公式 SAP Commerce OCC API** (`/occ/v2/nitorinet/nitori/products/<sku>?handleError=true&lang=ja&curr=JPY`) を **`viaCurlCffi` (libcurl-impersonate) 経由で直叩き**。HTML scraping ではない (商品 HTML は SPA shell でサーバ側 OGP が無い、いわゆる fail mode I) |
+| 取得方法 | **公式 SAP Commerce OCC API** (`/occ/v2/nitorinet/nitori/products/<sku>?handleError=true&lang=ja&curr=JPY`) を、`home_relay` 有効時は **`viaHomeRelay`（優先、毎回使用）**、無効時は **`viaCurlCffi`** 経由で直叩き。HTML scraping ではない (商品 HTML は SPA shell でサーバ側 OGP が無い、いわゆる fail mode I) |
 | 経路必須性 | ニトリは **TLS layer + UA layer + ASN layer の三重 bot block** + **JS 動的 OGP 注入** という四重壁。HTML / JSON API ともに `SummalyBot` / `facebookexternalhit` / `Twitterbot` どの UA でも HTTP/2 INTERNAL_ERROR で TLS 切断される。家庭用 IP で Chrome JA3 を curl_cffi で偽装すれば通るが、datacenter IP (Vultr / CF Workers AS13335 等) は ASN-based でも block される |
 | 抽出フィールド | API レスポンスの `skuData.name` (title) / `skuData.productDescription` (HTML strip → 300 文字 clip) / `skuData.mediasList[0]` (type=image) (thumbnail) / `brand.imageUrl` (icon) / `brand.name` (sitename, 通常 `"ニトリ"`) を採用 |
 | エラーハンドリング | `error.errorCode === 'INVALID_PRODUCT'` (存在しない SKU) は `StatusError(404)` を throw → `category: 'not_found'` に分類されて parse failure 集約から除外。`skuData.name` 欠如 (API 仕様変更) は `Error('failed summarize: ...')` で可視化 |
 | `skipRedirectResolution` | `true`。HEAD probe も TLS layer で切断されるため、`resolveRedirect` 段の 20 秒空回りを構造的に回避 (yodobashi と同じ理由) |
-| 運用要件 (家庭 IP / library) | `[plugins].allowed` で `"nitori"` を有効化 (両 config example では既定でコメントアウト) + `[scraping.curl_cffi]` で `enabled = true` + `tools/curl-cffi-fetcher/` の `uv sync` 完了 + bootstrap.jsonl に `nitori-net.jp → curl_cffi` を運用者が手動追加 (Followup #2 で削除済、必要時に手動復活)。Library 直接利用なら `opts.curlCffiFallback` を渡す。curl_cffi 設定不備時はプラグインが明示エラーを throw する設計 (silent fail を避ける) |
-| 設計判断 | yodobashi/sqex は `scpaping` 経由 + 経路学習キャッシュで cache hit fast path を使うが、ニトリは **JSON API のため `getJson` (経路学習キャッシュ非統合) しか選択肢が無く、経路が curl_cffi に一意確定する** ため `viaCurlCffi` 直接呼びの個別 hardcode 方式を採用。`getJson` 統合は phase15.5 (仮) で別途検討 |
-| Plan B (将来) | Playwright モード ([phase15.1](plans/phase15.1-playwright-fallback.md)) でブラウザフィンガープリントの完全再現を試みる、別 ASN datacenter VPS、residential proxy 商用サービス連携、のいずれか。Followup #1 で実装した curl_cffi CLI `--header` 機構は他の JSON API ケース用に資産として残る |
+| 運用要件 | `[plugins].allowed` で `"nitori"` を有効化 (両 config example では既定でコメントアウト)。本番 VPS からは `[scraping.home_relay]`（自宅回線リレー、詳細: [SETUP.md](SETUP.md#自宅回線リレー-home_relayオプトイン)）を有効化すると `onlyOnFallback` に関わらず毎回 `home_relay` を優先利用する。家庭用 IP / library 直接利用なら `[scraping.curl_cffi]`（`opts.curlCffiFallback`）のみでも可。設定不備時は明示エラーを throw する |
+| 設計判断 | yodobashi/sqex は `scpaping` 経由 + 経路学習キャッシュで cache hit fast path を使うが、ニトリは **JSON API のため `getJson` (経路学習キャッシュ非統合) しか選択肢が無い** ため `viaHomeRelay` / `viaCurlCffi` を直接呼ぶ構成を採用 |
+| 代替経路 | Playwright 計画 ([phase15.1](plans/phase15.1-playwright-fallback.md)) は取り下げ済み。現在は自宅回線リレー (`home_relay`) と Cloudflare Browser Run (`browser_render`) で救援可能 |
 
 カスタムプラグインの書き方
 ----------------------------------------------------------------

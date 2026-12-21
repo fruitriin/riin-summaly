@@ -38,16 +38,21 @@ URL から `title` / `description` / `thumbnail` / `icon` / `sitename` / 埋め�
 
 | 機能 | 概要 | 関連 |
 |:--|:--|:--|
-| **インメモリ LRU キャッシュ** | `Cache-Control` を解釈しない HTTP クライアント（Misskey の Got 等）でも summaly サーバ単独で重複アクセスを抑える | `inMemoryCache` |
+| **インメモリ LRU + SQLite L2 キャッシュ** | `Cache-Control` を解釈しない HTTP クライアント（Misskey の Got 等）でも summaly サーバ単独で重複アクセスを抑える。オプトインの `node:sqlite` L2 で再起動後も保持 | `inMemoryCache`、`sqlitePath` |
 | **in-flight dedup** | Misskey ユーザーストリーミング由来の **thundering herd を 1 本化**。同 URL の並列リクエストは先頭リクエストの結果を共有し origin への同時アクセスを 1 件に絞る | `inFlightDedup`、`X-Cache: HIT-COALESCED` |
+| **キャッシュキー正規化・トラッキング除外** | `utm_*` / `fbclid` / `si` / `s` / `t` 等をキーと返却 `Summary.url` から除去し、ヒット率改善とユーザー間の追跡パラメータ漏洩を防止 | `buildCacheKey`、`stripTrackingParams` |
 | **TOML 設定ファイル** | `pnpm serve config.toml` で起動。コメント・セクション分割が書ける運用設定 | `config.example.toml` |
 | **dev サーバ UI** | `pnpm dev` で `http://127.0.0.1:3000`。URL を入れて JSON / Misskey 風カード / iframe プレーヤーを並列確認、サンプル URL ワンクリック、proxy / curl_cffi 経路の手元再現も対応 | tsx + Vanilla JS |
 | **パース失敗ログ集約** | 「OG/Twitter Card/`<title>` のいずれも取れず汎用パスでスカスカになった URL」を host + path 単位で集約。**プラグイン化候補のドメイン発見器**。集約データは JSONL ファイルに `cat \| jq` でアクセス | `[diagnostics] parseFailureLog`、`parseFailureLogJsonlPath` |
 | **短縮 URL の HEAD→GET fallback** | `amzn.asia` のように HEAD に 404 を返すサーバを GET fallback で正しく解決 | `KNOWN_SHORT_HOSTS` |
 | **twitter (X) プラグイン** | X 本体の OGP を `Twitterbot/1.0` UA で取得し、本文 + thumbnail を返す。センシティブな投稿は `sensitive: true`。**player は null**（Misskey 側「ポストを展開」と重複しないように） | `(twitter\|x).com/<user>/status/<id>` |
-| **経路学習キャッシュ + bootstrap** | host + path prefix 単位で 4 経路 (default / fallback_ua / proxy / curl_cffi) を学習・JSONL 永続化。bootstrap JSONL 同梱で初回コスト回避、N 連続失敗で entry 破棄 (phase14) | `[scraping.strategy_cache]` |
-| **CF Workers proxy fallback** | Vultr Tokyo IP block (`amazon.co.jp` 500 等) を Cloudflare Workers の AS13335 経由で救援。HMAC-SHA256 認証 + 8 層防御 (phase12.1) | `[scraping.proxy]` |
-| **curl_cffi TLS 偽装** | TLS / HTTP/2 layer の bot block (yodobashi 級 INTERNAL_ERROR) を Chrome JA3 完全再現で突破。Python CLI を `child_process.spawn` で呼ぶ (phase12.5) | `[scraping.curl_cffi]` |
+| **汎用パス抽出強化（JSON-LD / favicon キャッシュ）** | OGP 不足時に JSON-LD (`application/ld+json`) でタイトル・画像・サイト名を補完。favicon `HEAD` 検証結果も軽量 LRU でキャッシュ | `extractJsonLdFallback`、`icon-cache` |
+| **`/embed` エンドポイント** | `renderEmbed` 実装プラグイン向けに JS なし・厳格 CSP のプレーヤー iframe HTML を返却（NSFW 二層表示・Google Drive 縮小ラップなど） | `[embed]` |
+| **経路学習キャッシュ + bootstrap** | host + path prefix 単位で 5 経路 (`default` / `fallback_ua` / `proxy` / `curl_cffi` / `home_relay`) を学習・JSONL 永続化。bootstrap JSONL 同梱で初回コスト回避、N 連続失敗で破棄（compaction 後も tombstone 保持） | `[scraping.strategy_cache]` |
+| **CF Workers proxy fallback** | Vultr Tokyo IP block (`amazon.co.jp` 500 等) を Cloudflare Workers の AS13335 経由で救援。HMAC-SHA256 認証 + 起動時 `/health` 疎通確認 | `[scraping.proxy]` |
+| **curl_cffi TLS 偽装** | TLS / HTTP/2 layer の bot block (yodobashi 級 INTERNAL_ERROR) を Chrome JA3 完全再現で突破。Python CLI (`spawn`) および UDS / TCP 常駐デーモン (`fetch-daemon` + v2 HMAC) に対応 | `[scraping.curl_cffi]` |
+| **自宅回線リレー (`home_relay`、オプトイン)** | datacenter IP 全般 block (fail mode J) に対し、自宅マシンの `fetch-daemon --home-relay` を Tailscale / Cloudflare Tunnel 経由で利用。Stage 2 フォールバック + `nitori` 優先 | `[scraping.home_relay]` |
+| **CF Browser Run フォールバック (`browser_render`、オプトイン)** | 薄口 (`thin`) または条件を満たす取得エラー時のみ、Cloudflare Browser Run でメタデータ HTML を取得し再抽出。予算分離・段階的 TTL・同一ホスト排他・POST ボディ送信でログへの URL 残存を防止 | `[scraping.browser_render]` |
 
 ---
 
@@ -57,16 +62,20 @@ riin-summaly vs 本家 (misskey-dev) vs mei23-summaly
 | 項目 | riin-summaly | misskey-dev (本家) | mei23-summaly |
 |:--|:---:|:---:|:---:|
 | ベースバージョン | v5.3+ | v5.x | v3 |
-| インメモリ LRU キャッシュ | ✅ | 対応予定 | ✅ |
+| インメモリ LRU + SQLite L2 永続キャッシュ | ✅ | 対応予定（LRU） | ✅（LRU） |
 | in-flight dedup（並列リクエスト 1 本化） | ✅ | — | — |
+| キャッシュキー正規化・トラッキング除外 | ✅ | — | — |
 | TOML 設定ファイル | ✅ | (JSON) | (JSON) |
 | dev サーバ UI | ✅ | — | — |
 | パース失敗ログ集約 + JSONL 永続化 | ✅ | — | — |
 | 短縮 URL HEAD→GET fallback (`amzn.asia` 等) | ✅ | — | — |
 | 多文字コード（Shift_JIS / ISO-2022-JP） | ✅ | 対応予定 | ✅ |
-| 経路学習キャッシュ + bootstrap (default / fallback_ua / proxy / curl_cffi) | ✅ | — | — |
+| 経路学習キャッシュ + bootstrap (`default` / `fallback_ua` / `proxy` / `curl_cffi` / `home_relay`) | ✅ | — | — |
 | CF Workers proxy fallback (datacenter IP block 救援) | ✅ | — | — |
-| curl_cffi TLS フィンガープリント偽装 (TLS layer bot block 突破) | ✅ | — | — |
+| curl_cffi TLS 偽装 (CLI spawn / 常駐デーモン) | ✅ | — | — |
+| 自宅回線リレー (`home_relay`、オプトイン) | ✅ | — | — |
+| CF Browser Run フォールバック (`browser_render`、オプトイン) | ✅ | — | — |
+| `/embed` エンドポイント（JS なし・厳格 CSP iframe） | ✅ | — | — |
 | プラグインシステム | ✅ | ✅ | ✅ |
 | youtube / youtu.be | ✅ | プレビューなし | ✅ |
 | amazon | ✅ (`amzn.asia` 含む) | 基本対応 | 基本対応 |
@@ -111,18 +120,21 @@ allowed = ["amazon", "bluesky", "wikipedia", "branchio-deeplinks", "youtube", "s
 経路優先システム（取得経路の自動選択）
 ----------------------------------------------------------------
 
-riin-summaly の独自軸として、URL 取得を **4 種類の経路** に整理し、**ホスト + パス前 1〜2 段単位で第一選択肢を学習する経路学習キャッシュ + 同梱 bootstrap JSONL** によって自動最適化します。WAF / IP block / TLS フィンガープリント検査 / SNS bot UA allowlist 等、サイトごとに異なる bot 排除レイヤーに対し、**プラグインは extraction (DOM 直読み・公式 API 直叩き・URL 正規化) の自在性専用、経路選択は経路学習キャッシュ専用** という責務分離になっています。
+riin-summaly の独自軸として、URL 取得を **基本 4 経路 + オプトインの `home_relay`（計 5 経路）** に整理し、**ホスト + パス前 1〜2 段単位で第一選択肢を学習する経路学習キャッシュ + 同梱 bootstrap JSONL** によって自動最適化します。さらに薄口 (`thin`) や条件を満たす取得エラー時には後段フォールバックとして **Cloudflare Browser Run (`browser_render`、オプトイン)** も利用できます。**プラグインは extraction (DOM 直読み・公式 API 直叩き・URL 正規化) の自在性専用、経路選択は経路学習キャッシュ専用** という責務分離になっています。
 
-### 4 経路
+### 5 経路 + 後段 Browser Run
 
 | 経路 | 内部キー | 概要 | 採用例 |
 |:--|:--|:--|:--|
 | **Summaly UA** | `default` | デフォルト UA `Mozilla/5.0 (compatible; SummalyBot/<version>; +https://github.com/fruitriin/riin-summaly)` で got 経由スクレイプ。最初の選択肢 | 大多数のサイト |
 | **SNS Preview Bot UA** | `fallback_ua` | `facebookexternalhit/1.1` / `Twitterbot/1.0` 等の SNS bot UA に偽装。WAF allowlist 通過 / PV カウント除外狙い / `SummalyBot` 文字列で弾かれる WAF の救援 | `nintendo-store` (Akamai 突破), `twitter` (bot UA にだけ OGP を返す), `kakuyomu` (PV 除外), 汎用 fallback |
 | **Proxy 経由** | `proxy` | Cloudflare Workers Free を outbound proxy として経由。Vultr Tokyo IP 等の **datacenter IP block** を CF (AS13335) 経由で救援。HMAC-SHA256 認証 + タイムスタンプ窓 + 全ホップ HTTPS 限定 | `amazon` (`amazon.co.jp` 500 救援), `sqex` (DC IP block) |
-| **curl_cffi** | `curl_cffi` | `tools/curl-cffi-fetcher/` の Python CLI を spawn し、Chrome / Firefox / Safari の **TLS フィンガープリント (JA3) を完全再現**。`SummalyBot` どころか Mozilla UA でも HTTP/2 INTERNAL_ERROR を返す **TLS / HTTP/2 layer の bot block** を突破 | `yodobashi` (TLS block 救援)、`nitori` ※ (TLS block + datacenter IP 全般 block の fail mode J、家庭用 IP のみ救援可) |
+| **curl_cffi** | `curl_cffi` | `tools/curl-cffi-fetcher/` の Python CLI (`spawn`) または常駐デーモン (`fetch-daemon`、UDS / TCP + v2 HMAC) で Chrome / Firefox / Safari の **TLS フィンガープリント (JA3) を完全再現**。HTTP/2 INTERNAL_ERROR を返す **TLS / HTTP/2 layer の bot block** を突破 | `yodobashi` (TLS block 救援) |
+| **自宅回線リレー（オプトイン）** | `home_relay` | 運用者自身の自宅マシン上の `fetch-daemon --home-relay` を Tailscale / Cloudflare Tunnel 経由で利用。**datacenter IP 全般 block (fail mode J)** に対し、既定では他経路全滅時のみ Stage 2 で発火 | `nitori` (`home_relay` 有効時は毎回優先)、fail mode J 系 |
 
-これらと直交して、抽出 (extraction) 戦略は別軸です（**公式 JSON API / oEmbed 直叩き** で HTML スクレイプ自体を回避するもの: `wikipedia` / `npmjs` / `syosetu` / `youtube` / `nitori`、**HTML 内 state JSON parse**: `kakuyomu`、**DOM 直接抽出**: `amazon`）。経路と抽出戦略は組み合わせ可能で、例えば `kakuyomu` は「SNS Bot UA で取得した HTML」から `__NEXT_DATA__` の Apollo state を parse する複合戦略、`nitori` は「curl_cffi で TLS block を迂回 + 公式 JSON API 直叩き」を試みる戦略、`spotify` は「oEmbed 直叩き + SNS Bot UA でのページ本体並行取得 (アーティスト名補完)」の複合戦略です (ただし `nitori` は datacenter IP block で本番 VPS では機能しない、`docs/knowhow/spa-dynamic-ogp-unfixable.md` 参照)。
+これらに加え、プラグイン未一致 URL で結果が薄口 (`isThinSummary`) または条件を満たす取得エラーで終わったときだけ、オプトインの **Cloudflare Browser Run フォールバック**（`[scraping.browser_render]`）が JS 実行後のメタデータ HTML を取得して `parseGeneral()` に再投入します。
+
+これらと直交して、抽出 (extraction) 戦略は別軸です（**公式 JSON API / oEmbed 直叩き** で HTML スクレイプ自体を回避するもの: `wikipedia` / `npmjs` / `syosetu` / `youtube` / `nitori`、**HTML 内 state JSON parse**: `kakuyomu`、**DOM 直接抽出**: `amazon`）。経路と抽出戦略は組み合わせ可能で、例えば `kakuyomu` は「SNS Bot UA で取得した HTML」から `__NEXT_DATA__` の Apollo state を parse する複合戦略、`nitori` は「`home_relay`（有効時）または `curl_cffi` で TLS / IP block を迂回 + 公式 JSON API 直叩き」の複合戦略、`spotify` は「oEmbed 直叩き + SNS Bot UA でのページ本体並行取得 (アーティスト名補完)」の複合戦略です。
 
 ### Hedged race + 経路学習キャッシュ
 
@@ -162,13 +174,13 @@ riin-summaly の独自軸として、URL 取得を **4 種類の経路** に整�
 | `sqex` | `(www.)?store.jp.square-enix.com` (短縮 `sqex.to/<id>`) | Proxy | データセンター IP を CDN 段で広く弾く新パターン (HTTP 200 + 正規 404 ページボディ)。経路学習キャッシュ + bootstrap で proxy 直行 |
 | `syosetu` | `(ncode\|novel18).syosetu.com/n<id>/` | 公式 API | 小説家になろう公式 API 直叩き → 作品名 / 作者 / ジャンル / 連載状態 / あらすじを取得。`/embed` で iframe 用 HTML を返す (phase13.1)。R-18 ドメインで `sensitive: true` |
 | `kakuyomu` | `kakuyomu.jp/works/<id>(/episodes/<eid>)?` | SNS Bot UA | カクヨム公式 API が無いため `Twitterbot/1.0` UA で HTML を取得し `<script id="__NEXT_DATA__">` の Apollo state JSON から作品名 / 作者 / ジャンル / 連載状態 / あらすじ / 作品サムネを抽出。`/embed` で iframe 用 HTML を返す (phase15.2)。`isSexual: true` で `sensitive: true` |
-| `nitori` ※ | `(www.)?nitori-net.jp/ec/product/<sku>/` | 公式 API + curl_cffi | 商品詳細を SAP Commerce OCC API (`/occ/v2/nitorinet/nitori/products/<sku>`) を curl_cffi (Chrome JA3 偽装) で直叩き。**※ datacenter IP 全般 block (fail mode J) のため Vultr 等の VPS からは救援不可**、家庭用 IP / library 直接利用者のみ動作。`[plugins].allowed` 既定でコメントアウト (phase15.4) |
+| `nitori` ※ | `(www.)?nitori-net.jp/ec/product/<sku>/` | 公式 API + `home_relay` / `curl_cffi` | 商品詳細を SAP Commerce OCC API (`/occ/v2/nitorinet/nitori/products/<sku>`) で直叩き。datacenter IP 全般 block (fail mode J) のため、`home_relay` 未設定の VPS 単体では救援不可（`[scraping.home_relay]` 有効時は `home_relay` を優先利用、家庭用 IP では `curl_cffi` 単独でも可）。`[plugins].allowed` 既定でコメントアウト |
 | `dmm` ※ | `dmm.co.jp` 全サブドメイン (`/age_check` 除く) | SNS Bot UA | DMM / FANZA は全サブドメインで年齢認証ゲートが `Vary: User-Agent` で挟まる。`facebookexternalhit/1.1` UA は allowlist されゲート素通しで OGP を返すため UA を固定して取得。`skipRedirectResolution = true` で HEAD probe による gate 書き換えを回避、`sensitive: true` 固定。**card は title 「【サイト名】ページ名」 / description 「【R-18】 内容を伏せています」 / thumbnail null で NSFW 抑制、embed iframe (`renderEmbed`) で作品サムネ・あらすじをフル表示** (phase15.3 → phase15.5)。NSFW 慣例で `[plugins].allowed` 既定でコメントアウト |
 | `google-drive` | `drive.google.com/file/d/<id>/...` | URL 直接組み立て + thumbnail/OGP | 共有ファイルの動画 / PDF / 画像 / Docs をインライン表示。**embed 有効時は Drive `/preview` iframe を CSS `cqi` scale で縮小ラップ** (内部 900px 描画 → カード幅に追従縮小、JS なし) して**スマホ幅でもコントロールが崩れない**ようにする、embed 無効時は `/preview` iframe 直。公開 thumbnail の pixel 寸法から **実アスペクト比を判定** (縦動画は縦長)、`/view` OGP から file 名を title 補完。`skipRedirectResolution = true`。**Google フォト (`photos.google.com`) は `X-Frame-Options: SAMEORIGIN` で iframe 不可のため非対応** (phase19.1) |
 | `vimeo` | `(www.)?vimeo.com/<id>` 等 | 公式 API | oEmbed API 直叩きで動画 player (`player.vimeo.com` 許可限定) とサムネイルを 1 リクエスト取得 |
 | `soundcloud` | `(www\|m.)?soundcloud.com/<user>/<track>` | 公式 API | oEmbed API 直叩きでプレーヤー (`w.soundcloud.com` 許可限定、100% 幅固定高さ) とアートワークを取得 |
 | `speakerdeck` | `(www.)?speakerdeck.com/<user>/<deck>` | 公式 API | oEmbed API 直叩きでスライドプレーヤー (`speakerdeck.com` 許可限定) を取得 |
-| `reddit` | `(www\|old.)?reddit.com/r/<sub>/comments/<id>` | 公式 API | oEmbed API 直叩きでカード情報のみ取得（`blockquote` 型のため player なし。本番 IP 確認待ち） |
+| `reddit` | `(www\|old.)?reddit.com/r/<sub>/comments/<id>` | 公式 API | oEmbed API 直叩きでカード情報のみ取得（`blockquote` 型のため player なし） |
 | `flickr` | `(www.)?flickr.com/photos/<user>/<id>` | 公式 API | oEmbed API 直叩きで写真カード情報（高解像度 `url` を thumbnail に採用、player なし）を取得 |
 
 各プラグインの詳細仕様、カスタムプラグインの書き方、共通ユーティリティは **[docs/Plugins.md](docs/Plugins.md)** にあります。
@@ -194,9 +206,9 @@ console.log(summary.title, summary.description, summary.thumbnail);
 ```bash
 pnpm install
 pnpm build              # tsdown で ./built に出力
-pnpm test               # vitest（760+ ケース）
+pnpm test               # vitest（1,060+ ケース）
 pnpm eslint             # ESLint
-pnpm typecheck          # tsc --noEmit (src + test + dev/bin の 3 構成)
+pnpm typecheck          # tsc --noEmit (src + test + dev/bin + cf-browser-worker の 4 構成)
 pnpm serve config.toml  # Fastify サーバ起動（TOML 設定）
 pnpm dev                # 動作確認 UI（http://127.0.0.1:3000、tsx で src/ を直接実行）
 ```
@@ -250,10 +262,14 @@ pnpm dev
 
 ### 設計ドキュメント
 
-- **[docs/SETUP.md](docs/SETUP.md)**: 本番運用ガイド（TOML 設定・キャッシュ戦略・パース失敗ログ・nginx/systemd 例）
+- **[docs/SETUP.md](docs/SETUP.md)**: 本番運用ガイド（TOML 設定・キャッシュ戦略・`home_relay` / `browser_render`・パース失敗ログ・nginx/systemd 例）
+- **[tools/cf-browser-worker/README.md](tools/cf-browser-worker/README.md)**: Cloudflare Browser Run Worker の仕様・デプロイ手順
+- **[tools/curl-cffi-fetcher/README.md](tools/curl-cffi-fetcher/README.md)**: `curl_cffi` CLI・常駐デーモン・`--home-relay` 仕様
+- **[tools/cf-proxy-worker/README.md](tools/cf-proxy-worker/README.md)**: Cloudflare Workers outbound proxy の仕様・デプロイ手順
 - **[docs/Plugins.md](docs/Plugins.md)**: プラグイン詳細仕様・カスタムプラグインの書き方
 - **[docs/Library.md](docs/Library.md)**: `summaly()` 関数の API リファレンス
 - **[DEPRECATED.md](DEPRECATED.md)**: 廃止された機能と移行ガイド（旧 fastify-cli / 診断エンドポイント / forceX フラグ等）
+- **[formal/](formal/)**: TLA+ / Lean 4 形式検証モデルと台帳（hedge 抑制・compaction・Browser Run ネガティブキャッシュ・IP ガード）
 - **[docs/knowhow/](docs/knowhow/)**: 実装中に蓄積した設計知見（in-flight dedup・TOML loader・dev サーバ・パース失敗ログ等）
 - **[docs/plans/](docs/plans/)**: 各 phase の設計プラン（実装の意思決定の経緯）
 

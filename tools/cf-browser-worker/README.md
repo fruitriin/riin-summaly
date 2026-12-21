@@ -1,6 +1,6 @@
 # summaly Browser Run Fallback Worker (`tools/cf-browser-worker`)
 
-SPA のように初期 HTML へ OGP を含めないページ（thin summary）に対してのみ、Cloudflare Browser Run の `quickAction("content")` を使ってメタデータタグを抽出・返却する独立 Worker です。
+SPA のように初期 HTML へ OGP を含めないページ（thin summary）や条件を満たす取得エラーで終わったページに対してのみ、Cloudflare Browser Run の `quickAction("content")` を使ってメタデータタグを抽出・返却する独立 Worker です。
 
 ## 設計の要点
 
@@ -72,13 +72,16 @@ SPA のように初期 HTML へ OGP を含めないページ（thin summary）�
 
 ## デプロイ手順（参考）
 
-> 注意: Cloudflare Workers Free プランの Browser Run は **1 日 10 分 (600 秒)**、Quick Actions は **1 リクエスト / 10 秒** の制限があります。`wrangler.toml` の `compatibility_date` は `quickAction` 対応の `2026-03-24` 以降（既定 `2026-04-01`）を維持してください。
+> 注意: Cloudflare Workers Free プランの Browser Run は **1 日 10 分 (600 秒)**、Quick Actions は **1 リクエスト / 10 秒** の制限があります（Paid プランは月 10 時間込み・超過 `$0.09`/時間、2026-12 時点）。`wrangler.toml` の `compatibility_date` は `quickAction` 対応の `2026-03-24` 以降（既定 `2026-04-01`）を維持してください。初回デプロイ時は `wrangler.toml` の Durable Objects SQLite migration (`v1`, `new_sqlite_classes = ["BrowserQuotaDO"]`) が自動適用されます。
 
 ```bash
 cd tools/cf-browser-worker
 npm install
-npx wrangler secret put SHARED_SECRET
+npx wrangler login                          # 初回のみ
+SECRET=$(openssl rand -hex 32)
+echo "$SECRET" | npx wrangler secret put SHARED_SECRET
 npx wrangler deploy
+curl -sS "https://summaly-browser.<your>.workers.dev/health"
 ```
 
 summaly との間の呼び出し方（`POST /render` と JSON ボディ）を変えたときは、Worker を先にデプロイし、すぐあとに summaly を更新する。その間、古い summaly からの描画要求は 403 になる。切り戻すときは、summaly と Worker を両方そろえて戻す。`[observability.traces]` は有効にしない（fetch のスパンの属性に URL が入りうる）。

@@ -61,47 +61,25 @@ npx wrangler deploy
 
 成功すると `https://summaly-proxy.<your-account>.workers.dev` のような URL が出る。これを以降の検証で使う。
 
-## Step 1.3 — GO/NO-GO 実験手順
+## デプロイ後の疎通確認
 
-**目標**: CF Workers 経由で Amazon URL が 200 + HTML を返すか確認する。
+1. 無認証のヘルスチェック:
+   ```bash
+   WORKER_URL="https://summaly-proxy.<your>.workers.dev"
+   curl -sS "${WORKER_URL}/health"
+   # → {"ok":true,"service":"summaly-proxy"}
+   ```
+2. 署名付きリクエストでの取得確認:
+   ```bash
+   export SHARED_SECRET="<wrangler secret put した値>"
+   node sign.mjs "https://www.amazon.co.jp/dp/B0C4LRBFX6" "$WORKER_URL"
+   # 内容を目視確認した上で実行
+   node sign.mjs "https://www.amazon.co.jp/dp/B0C4LRBFX6" "$WORKER_URL" | bash | head -c 2000
+   ```
+   > ⚠️ `| bash` で実行する前に、必ず生成された curl コマンドの内容を確認すること。
 
-### 検証コマンド
-
-```bash
-export SHARED_SECRET="<wrangler secret put した値>"
-
-# 1. 署名済み curl コマンドを生成（出力を確認）
-WORKER_URL="https://summaly-proxy.<your>.workers.dev"
-node sign.mjs "https://www.amazon.co.jp/dp/B0C4LRBFX6" "$WORKER_URL"
-
-# 2. 内容を確認した上で実行
-node sign.mjs "https://www.amazon.co.jp/dp/B0C4LRBFX6" "$WORKER_URL" | bash | head -c 2000
-```
-
-> ⚠️ `| bash` で実行する前に、必ず生成された curl コマンドの内容を確認すること。`sign.mjs` は引数の URL 形式を検証しシェル危険文字を弾くが、防衛深度として目視確認を推奨する。
-
-### 結果別の判断
-
-| 結果 | 判断 |
-|---|---|
-| 200 + HTML（`<title>` や `<meta property="og:image">` を含む） | **GO** → Step 2 以降の summaly 側組み込みに進む |
-| 500 / 503 / Amazon の bot 検知ページが返る | **NO-GO** → 撤退、worker 削除 + knowhow に「CF Workers でも Amazon は通らない」を追記 |
-| 403 + `forbidden` のみ | Worker 内部のバリデーション失敗。`wrangler tail` でログ確認、HMAC やタイムスタンプを再確認 |
-| ネットワークエラー | デプロイ自体が失敗している。`wrangler deploy` のログを確認 |
-
-### NO-GO 時の撤退手順
-
-```bash
-npx wrangler delete
-cd ../../   # リポルートに戻る
-git rm -r tools/cf-proxy-worker/
-# docs/knowhow/outbound-ip-reputation.md に「CF Workers Free でも Amazon は通らなかった (実証 YYYY-MM-DD)」を追記
-# docs/plans/phase12.1-cf-workers-proxy-fallback.md に「撤退判定: <日付>」を明記
-```
-
-### GO 後の進捗 (履歴)
-
-phase12.1 GO 確定 (2026-05-05) 後、Step 2〜7 + followup #1〜#4 まですべて完了済み。詳細は [Plan](../../docs/plans/phase12.1-cf-workers-proxy-fallback.md) 参照。残るのは Step 5 (pino `proxyAttempted`/`proxySucceeded` フィールド) のみで、これは phase11.6 deferral と合流予定。
+- `403 + forbidden` のみ返る場合は `wrangler tail` でログを確認し、HMAC シークレットやタイムスタンプのズレを確認する。
+- 過去の GO/NO-GO 実験記録（phase12.1）は [docs/plans/phase12.1-cf-workers-proxy-fallback.md](../../docs/plans/phase12.1-cf-workers-proxy-fallback.md) を参照。
 
 ## 動作確認 (`wrangler dev` ローカル実行)
 

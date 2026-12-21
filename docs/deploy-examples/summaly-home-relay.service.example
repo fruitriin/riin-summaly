@@ -1,0 +1,41 @@
+# systemd unit example for home relay daemon (`uv run fetch-daemon --home-relay`).
+#
+# Run this on your always-on home machine and expose 127.0.0.1:8788 ONLY via
+# Cloudflare Tunnel (https:) or Tailscale (100.64.0.0/10 / *.ts.net).
+#
+# Replace placeholders:
+#   /opt/summaly/tools/curl-cffi-fetcher — fetcher directory (`uv sync` 済み)
+#   /home/relay/.local/bin/uv            — uv binary path
+#   relay                                — service user / group
+#
+# /etc/summaly/home-relay.env (chmod 600):
+#   SUMMALY_HOME_RELAY_SECRET=<same secret as summaly's SUMMALY_HOME_RELAY_SECRET>
+#   SUMMALY_DENY_CIDRS=<WAN_IP>/32,<DELEGATED_IPV6_PREFIX>/56
+#   (または ExecStart に --wan-ip-url https://<your-wan-ip-endpoint>/ を指定)
+#
+# Install: place at /etc/systemd/system/summaly-home-relay.service, then:
+#   systemctl daemon-reload && systemctl enable --now summaly-home-relay
+
+[Unit]
+Description=summaly home relay daemon (curl_cffi --home-relay)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=relay
+Group=relay
+WorkingDirectory=/opt/summaly/tools/curl-cffi-fetcher
+EnvironmentFile=/etc/summaly/home-relay.env
+ExecStart=/home/relay/.local/bin/uv run --no-sync fetch-daemon --home-relay --host 127.0.0.1 --port 8788
+Restart=on-failure
+RestartSec=3
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
