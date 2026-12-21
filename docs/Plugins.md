@@ -288,6 +288,7 @@ interface SummalyPlugin {
 |:--|:--|
 | マッチ | `(?:www\.)?yodobashi\.com` (anchored) |
 | 取得方法 | `scpaping()` → `parseGeneral()`。**経路学習キャッシュ + bootstrap で curl_cffi 直行**: `data/domain-strategy-bootstrap.jsonl` に `yodobashi.com → curl_cffi` エントリが入っているため Fastify モードで cache 有効なら scpaping 冒頭の cache hit fast path で curl_cffi が直接呼ばれる。さらに `skipRedirectResolution = true` で `summaly()` 冒頭の HEAD/GET probe をスキップ (TLS 切断する HEAD の空回り回避) |
+| 取得エラー時の Browser Run | `browserRenderOnFetchError = true`。curl_cffi でも弾かれたとき（タイムアウト・HTTP/2 の切断）は、`browserRender` が有効なら商品ページを Browser Run で描画する（phase24.8 Step 1 の実測で og:title・og:description・og:image が取れた。1 回 2〜3 秒）。救えた結果は汎用パスの結果で、title は「ヨドバシ.com - 商品名 通販」になる |
 | 抽出フィールド | `parseGeneral` 経由 (OG / Twitter Card 標準) |
 | 背景 | yodobashi は **TLS / HTTP/2 レイヤで bot を能動切断**する。Vultr Tokyo IP は `category: "timeout"`、ローカル MacOS は `HTTP/2 stream INTERNAL_ERROR` (即時 RST、time<0.05s) で SummalyBot / ブラウザ UA / 各種 SNS bot UA すべて弾かれる (skill `/url-preview-check` の Phase 3 fail mode H)。HEAD probe も同じく TLS 切断で空回りするため、URL が終端確定 (短縮 URL でない) であることを利用して `skipRedirectResolution = true` で probe 自体をスキップする (本番実証 21 秒 → 数秒に短縮、phase12.5 followup #2) |
 | なぜ curl_cffi なのか | **CF Workers fetch も TLS フィンガープリント固定**なので yodobashi 側で構造的に弾かれる。curl_cffi (libcurl-impersonate) で Chrome の TLS フィンガープリント (JA3) を偽装することだけが正解 (phase12.4 → phase12.5 で確認) |
@@ -416,6 +417,7 @@ oEmbed には NSFW 情報がないため、これらのプラグインでは `se
 | **運用注意** | ⚠️ **datacenter IP 全般 block (fail mode J) のため Vultr 等の VPS で運用する Fastify モードでは機能しない**。家庭用 IP / library 直接利用者は引き続き使える。両 config example の `[plugins].allowed` からは既定で外す (コメントアウト形式)。詳細は [knowhow/spa-dynamic-ogp-unfixable.md](knowhow/spa-dynamic-ogp-unfixable.md) の fail mode J セクション |
 | マッチ | `(?:www\.)?nitori-net\.jp` (anchored) + path `/ec/product/<sku>/?` (商品詳細ページ固定形) |
 | 取得方法 | **公式 SAP Commerce OCC API** (`/occ/v2/nitorinet/nitori/products/<sku>?handleError=true&lang=ja&curr=JPY`) を、`home_relay` 有効時は **`viaHomeRelay`（優先、毎回使用）**、無効時は **`viaCurlCffi`** 経由で直叩き。HTML scraping ではない (商品 HTML は SPA shell でサーバ側 OGP が無い、いわゆる fail mode I) |
+| 取得エラー時の Browser Run | `browserRenderOnFetchError = true`。商品 API が WAF に弾かれたとき（curl のタイムアウト・HTTP/2 の切断）は、`browserRender` が有効なら商品ページを Browser Run で描画する。商品ページは JS で OGP を入れる SPA だが、ブラウザで描画すれば og:title・og:description・og:image が取れる（phase24.8 Step 1 の実測、1 回 2〜3 秒）。救えた結果は汎用パスの結果になる。続けて救えると、API を試さずに Browser Run に直行する |
 | 経路必須性 | ニトリは **TLS layer + UA layer + ASN layer の三重 bot block** + **JS 動的 OGP 注入** という四重壁。HTML / JSON API ともに `SummalyBot` / `facebookexternalhit` / `Twitterbot` どの UA でも HTTP/2 INTERNAL_ERROR で TLS 切断される。家庭用 IP で Chrome JA3 を curl_cffi で偽装すれば通るが、datacenter IP (Vultr / CF Workers AS13335 等) は ASN-based でも block される |
 | 抽出フィールド | API レスポンスの `skuData.name` (title) / `skuData.productDescription` (HTML strip → 300 文字 clip) / `skuData.mediasList[0]` (type=image) (thumbnail) / `brand.imageUrl` (icon) / `brand.name` (sitename, 通常 `"ニトリ"`) を採用 |
 | エラーハンドリング | `error.errorCode === 'INVALID_PRODUCT'` (存在しない SKU) は `StatusError(404)` を throw → `category: 'not_found'` に分類されて parse failure 集約から除外。`skuData.name` 欠如 (API 仕様変更) は `Error('failed summarize: ...')` で可視化 |

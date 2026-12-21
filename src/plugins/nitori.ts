@@ -40,6 +40,9 @@ const DEFAULT_SITENAME = 'ニトリネット';
  */
 export const skipRedirectResolution = true;
 
+/** 商品 API が WAF に弾かれても、商品ページそのものには OGP があり Browser Run で救える (phase24.8 Step 1 で実測) */
+export const browserRenderOnFetchError = true;
+
 export function test(url: URL): boolean {
 	return NITORI_HOST.test(url.hostname) && PRODUCT_PATH.test(url.pathname);
 }

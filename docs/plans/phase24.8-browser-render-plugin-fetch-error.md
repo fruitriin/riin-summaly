@@ -98,6 +98,18 @@
 - honban-ops の集計で「other」にした curl 92 は、summaly の `categorizeError` では `connection_dropped` になり、許可リストを通る（実コードで確認）。nitori・yodobashi の失敗は描画の対象になる
 - 候補の見立て（Step 1 の前）: nitori・yodobashi は候補。youtube・spotify は oEmbed 専用なので対象外。amazon は件数が少なく、基準 4・5 の懸念があるので対象外。twitter は件数が多い（1 日 600 件前後、2 ホスト）ので、基準 3・4 と予算を Step 1 で確かめてから決める。kakuyomu は NSFW の制御を持つので対象外
 
+## Step 1 の結果（2026-12-21、honban-ops。本番の Worker で 7 回、ブラウザ時間は計 10.6 秒）
+
+| プラグイン | URL | status | browser_ms | 取れたもの | 判定 |
+|---|---|---|---|---|---|
+| nitori | 商品 1・2 | 200・200 | 1745・2422 | og:title・og:description・og:image・canonical | **true** |
+| yodobashi | 商品 1・2 | 200・200 | 1891・2965 | og:title・og:description・og:image（title は「ヨドバシ.com - 商品名 通販」） | **true** |
+| twitter | x.com の公開の投稿・404 の投稿 2 件 | 200 | 340〜746 | 3 件とも同じ 329 バイトで title「x.com」だけ。og・oEmbed のリンクなし | 対象外 |
+
+- final_url は 7 件とも元と同じホスト・パスだった
+- 宣言している組み込みプラグインは `test/browser-render-plugin-declarations.test.ts` で固定した
+- 予算: Step 0 の件数では nitori 1 日 1 件未満、yodobashi 1 日 6 件前後で、取得エラー側の 1 日 180 秒に収まる
+
 ## 実装の記録
 
 - Worker の 502 など、直行の描画が Worker に送ったあとで失敗したときは、取得エラー側と同じく段階的 TTL で外し、直行をやめる（`recordWorkerFailureNegative` を取得エラー側と共通にした）。429・予算切れ・待ち時間切れは直行を続ける
