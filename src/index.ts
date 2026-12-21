@@ -681,7 +681,7 @@ async function tryBrowserRenderFallback(
 	scrapingOptions: GeneralScrapingOptions,
 	trigger: BrowserRenderTrigger,
 	cacheRecording?: CacheRecordingState,
-	extras?: { pluginName?: string; probe?: boolean },
+	extras?: { pluginName?: string; probe?: boolean; firstErrorRenders?: boolean },
 ): Promise<SummalyResult | null> {
 	if (!cfg.enabled || cfg.secret === '' || cfg.url === '') return null;
 	// 直行も取得エラーの代わりに描画するので、取得エラー側の予算と救援の条件を使う
@@ -714,7 +714,9 @@ async function tryBrowserRenderFallback(
 				}
 
 				if (trigger === 'fetch_error') {
-					const decision = recordBrowserRenderFetchError(parsedUrl.hostname);
+					const decision = recordBrowserRenderFetchError(parsedUrl.hostname, Date.now(), {
+						firstErrorRenders: extras?.firstErrorRenders === true,
+					});
 					if (!decision.allow) {
 						logBrowserRenderFailure({ reason: decision.reason });
 						return { result: null, record: { trigger, outcome: 'skipped', reason: decision.reason } };
@@ -914,7 +916,9 @@ export const summaly = async (url: string, options?: SummalyOptions): Promise<Su
 		// 全経路が失敗したときも、確定的な失敗でなければ Browser Run で描画し直す (fail mode J の SPA を救うため)
 		if (fetchErrorRenderable && !directAttempted && shouldRenderAfterFetchError(err)) {
 			const rescued = await tryBrowserRenderFallback(
-				actualUrl, _url, browserRender, scrapingOptions, 'fetch_error', cacheRecording, { pluginName, probe },
+				actualUrl, _url, browserRender, scrapingOptions, 'fetch_error', cacheRecording,
+				// 宣言したプラグインは救えることを確かめてあるので、2 回目の取得エラーまで待たない
+				{ pluginName, probe, firstErrorRenders: match !== undefined },
 			);
 			if (rescued != null) {
 				return rescued;

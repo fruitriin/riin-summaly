@@ -1974,20 +1974,8 @@ describe('fetchBrowserRenderHead & summaly integration', () => {
 		expect(workerHits).toBe(0);
 		expect(offRec.browserRender).toBeUndefined();
 
-		// 宣言ありのプラグインは 1 回目では描画せず、2 回目 (10 分後) に描画して救う
+		// 宣言ありのプラグインは、記録のないホストでも 1 回目の取得エラーで描画して救う
 		resetBrowserRenderState();
-		const firstRec: CacheRecordingState = {};
-		await expect(run('/on/1', firstRec)).rejects.toThrow('403');
-		expect(workerHits).toBe(0);
-		expect(firstRec.browserRender).toEqual({
-			trigger: 'fetch_error',
-			outcome: 'skipped',
-			reason: 'fetch_error_first',
-			plugin: 'waf-plugin',
-		});
-
-		resetBrowserRenderState();
-		recordBrowserRenderFetchError('127.0.0.1', Date.now() - BROWSER_RENDER_FETCH_ERROR_MIN_INTERVAL_MS - 1000);
 		const rescuedRec: CacheRecordingState = {};
 		const rescued = await run('/on/2', rescuedRec);
 		expect(workerHits).toBe(1);

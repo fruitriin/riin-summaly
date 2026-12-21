@@ -639,13 +639,18 @@ export function shouldRenderDirect(hostname: string, nowMs = Date.now()): Browse
 /**
  * 取得エラーが起きたホストを記録し、今回の失敗で Browser Run を試行してよいか返す。
  * 単発ホストで枠を消費しないよう、未救済ホストは初回失敗から一定間隔以上空いた 2 回目以降のみ許可する。
+ * `firstErrorRenders` (`browserRenderOnFetchError` を宣言したプラグインの URL) は 1 回目から許可する。
  */
-export function recordBrowserRenderFetchError(hostname: string, nowMs = Date.now()): BrowserRenderFetchErrorDecision {
+export function recordBrowserRenderFetchError(
+	hostname: string,
+	nowMs = Date.now(),
+	options?: { firstErrorRenders?: boolean },
+): BrowserRenderFetchErrorDecision {
 	const key = normalizeHost(hostname);
 	if (key === '') return { allow: false, reason: 'invalid_host' };
 	const existing = lookupNegativeRecord(key);
 	if (isRecordNegative(existing, nowMs)) return { allow: false, reason: 'negative_host' };
-	if (existing?.rescuedAt != null) return { allow: true };
+	if (existing?.rescuedAt != null || options?.firstErrorRenders === true) return { allow: true };
 
 	const firstErrorAt = existing?.firstErrorAt ?? null;
 	if (firstErrorAt === null || nowMs - firstErrorAt >= BROWSER_RENDER_FETCH_ERROR_WINDOW_MS) {
