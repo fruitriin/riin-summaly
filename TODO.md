@@ -5,7 +5,7 @@
 
 phase 番号は **着手順**（数値が小さいほど先）。同じ大番号内（例: 2.1 と 2.2）は並列着手可能。
 
-## 現在のフェーズ: phase24.1〜24.7 完了（形式検証と本番検証で見つかったバグの修正）
+## 現在のフェーズ: phase24.8 着手（WAF に弾かれる URL で Browser Run を試し、安定して救えるホストは直行する）
 
 > **次サイクル候補消化状況** (`docs/knowhow/addf-dev-operation-patterns.md` 「auto-run 可能タスクが尽きたときの運用」参照):
 > 1. **Plan の半自動 Step を切り分けて API 部分だけ実装** — 候補なし (phase14 Step 5 API は実装済)
@@ -71,7 +71,7 @@ phase 番号は **着手順**（数値が小さいほど先）。同じ大番号
 | — | 24.5 | [docs/plans/phase24.5-browser-worker-url-in-body.md](docs/plans/phase24.5-browser-worker-url-in-body.md) — Browser Run Worker に対象 URL を POST のボディで渡す（本番検証で Workers Logs に対象 URL が残ることが分かった。Worker と summaly を続けてデプロイ） | S | 完了 (2026-12-20、Antigravity とペア。拒否理由のログが URL を記録させる穴もレビューで修正。1060 件 pass。本番への反映は運用者の作業) |
 | — | 24.6 | [docs/plans/phase24.6-browser-render-same-host-serialize.md](docs/plans/phase24.6-browser-render-same-host-serialize.md) — Browser Run で同じホストへの描画を、前の判定が終わるまで待たせる（本番検証で同じホストを 1 秒違いで 2 回描画していた） | S | 完了 (2026-12-20、Antigravity とペア) |
 | — | 24.7 | [docs/plans/phase24.7-browser-render-outcome-log.md](docs/plans/phase24.7-browser-render-outcome-log.md) — Browser Run の結果と見送りの理由を、本番の info ログに出す（見送りの理由が debuglog にしか出ず、本番で数えられなかった） | S | 完了 (2026-12-21、Antigravity とペア) |
-| — | 24.8 | [docs/plans/phase24.8-browser-render-plugin-fetch-error.md](docs/plans/phase24.8-browser-render-plugin-fetch-error.md) — WAF に弾かれたプラグインの URL にも Browser Run を試す（プラグインが `browserRenderOnFetchError` を宣言し、共通のコードパスで描画・ネガティブキャッシュ） | M | 未着手（Step 0・1 の本番実測から） |
+| — | 24.8 | [docs/plans/phase24.8-browser-render-plugin-fetch-error.md](docs/plans/phase24.8-browser-render-plugin-fetch-error.md) — WAF に弾かれる URL で Browser Run を試し（プラグインが `browserRenderOnFetchError` を宣言）、安定して救えるホストは直行する | L | 着手 (2026-12-21、実装 Claude・レビュー Antigravity) |
 | 高 | 25.1 | [docs/plans/phase25.1-observability-log-analyzer.md](docs/plans/phase25.1-observability-log-analyzer.md) — 観測ログ集計 CLI（`bin/analyze-logs.ts` / `pnpm analyze-logs`）。Browser Run・hedged race・error・`parse-failures*.jsonl` を横断集計して Markdown / JSON レポートを出力 | S〜M | 未着手 |
 | 高 | 25.2 | [docs/plans/phase25.2-proxy-worker-hardening-and-privacy.md](docs/plans/phase25.2-proxy-worker-hardening-and-privacy.md) — `cf-proxy-worker` の `POST /fetch` JSON ボディ署名移行・クエリ非ログ 403・予約 IP 域パリティ（`ipaddr.js` 突合）・`pnpm typecheck` 統合・単体テスト追加（反映時は Worker 先行） | M | 未着手 |
 | 中 | 25.3 | [docs/plans/phase25.3-browser-render-efficiency-and-spa-wait.md](docs/plans/phase25.3-browser-render-efficiency-and-spa-wait.md) — Browser Run の救済率と無料枠コストの両立。Step 0 本番ログ実測を GO/NO-GO ゲートに、条件付き短待機と軽量 SPA シェル判定（shadow mode 先行）を検討 | M（Step 0 のみ S） | 未着手 |
