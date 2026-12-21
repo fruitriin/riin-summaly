@@ -79,6 +79,31 @@
 - 許可リストを見直すかどうか
 - 予算の見積もりが 1 日 180 秒を超えそうな場合の扱い（対象を絞るか、オーナーに予算の引き上げを相談するか）
 
+## Step 0 の結果（2026-12-21、honban-ops の `logs/2026-12-21-summalyのphase24.8の実測.md`）
+
+12-18 00:00〜12-21 13:40 の summaly error（試験の要求を除く）:
+
+| プラグイン | 件数 | ホスト数 | 主な種別 |
+|---|---|---|---|
+| general（一致なし） | 2742 | 448 | bot_blocked 2126（193 ホスト）、not_found 245、timeout 74、rate_limited 49、connection_dropped 12 |
+| twitter | 2307 | 2 | bot_blocked 2274、not_found 23、origin_error 10（twitter.com の 520） |
+| youtube | 77 | 4 | bot_blocked 63、not_found 12 |
+| yodobashi | 22 | 1 | timeout 16、curl 92（HTTP/2 stream が閉じない）6 |
+| spotify | 8 | 1 | not_found 6、timeout 2 |
+| amazon | 5 | 1 | not_found 4、bot_blocked 1 |
+| nitori | 2 | 1 | curl 92 2 |
+| kakuyomu | 2 | 1 | not_found 2 |
+
+- parse_error は 0 件で、WAF のブロック画面を JSON として読んで失敗した例はなかった。origin_error も少ない。**許可リストは見直さない**
+- honban-ops の集計で「other」にした curl 92 は、summaly の `categorizeError` では `connection_dropped` になり、許可リストを通る（実コードで確認）。nitori・yodobashi の失敗は描画の対象になる
+- 候補の見立て（Step 1 の前）: nitori・yodobashi は候補。youtube・spotify は oEmbed 専用なので対象外。amazon は件数が少なく、基準 4・5 の懸念があるので対象外。twitter は件数が多い（1 日 600 件前後、2 ホスト）ので、基準 3・4 と予算を Step 1 で確かめてから決める。kakuyomu は NSFW の制御を持つので対象外
+
+## 実装の記録
+
+- Worker の 502 など、直行の描画が Worker に送ったあとで失敗したときは、取得エラー側と同じく段階的 TTL で外し、直行をやめる（`recordWorkerFailureNegative` を取得エラー側と共通にした）。429・予算切れ・待ち時間切れは直行を続ける
+- 直行中に通常の経路を試して成功した要求は、`trigger: "direct"`・`outcome: "skipped"`・`reason: "normal_path_recovered"`・`probe: true` の行を出す（本番の info ログで直行をやめた件数を数えられるようにするため）
+- SQLite の prune の条件は変えていない。直行中のホストは救えるたびに `rescued_at` が更新され、既存の 90 日の保持で残るため
+
 ## Part B: 安定して救えるホストは Browser Run に直行する
 
 オーナーの要望（2026-12-21）: 取得できないと分かっているものを毎回タイムアウトまで試してから Browser Run に行くのは無駄なので、最初から Browser Run に直行したい。Part A と同じフェーズで実装し、両方ができてから本番に反映する。
