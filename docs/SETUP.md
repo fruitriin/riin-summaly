@@ -516,6 +516,17 @@ fetchErrorDailyBrowserSeconds = 180
 - **ネガティブキャッシュの永続化**: `[summaly.cache].sqlitePath` を設定していると、救えなかった host と回数・`first_error_at`・`rescued_at` を同じ SQLite ファイル（テーブル `browser_render_negative_v2`）に保存し、再起動後も引き継ぎます（旧 `v1` テーブルは起動時に自動移行して削除します）。未設定ならメモリ上だけで、再起動で消えます。Paid プランで使うときは設定を推奨します。Worker の失敗による `10` 分のスキップは保存しません
 - **429 の静かなスキップ**: Worker は `daily_limit_exceeded`（当日 UTC 終了まで停止）と `rate_limited`（短時間クールダウン。分類に迷う上流 `429` は安全にこちらへ倒す）を応答本文で区別して返し、summaly 側は元の結果を維持します。
 - **デバッグログ**: `NODE_DEBUG=summaly:browser-render` を設定すると、失敗理由・HTTP ステータス・`error` 種別（secret や署名は含まない）が出力されます。
+- **本番の info ログ（Fastify モード）**: Browser Run の判定に入った要求（`thin`、または取得エラーで描画対象になった要求）ごとに、`msg: "browser render"` の info ログが 1 行出ます（判定に入らなかった要求や無効時は出ません）。
+  - フィールド: `url`（`sanitizeUrlForLog` でクエリ・fragment・認証情報を除去）、`browser_render`（`trigger`: `thin` / `fetch_error`、`outcome`: `rescued` / `unrescuable` / `skipped`、`reason`: 見送り時のみ、`status`・`browser_ms`: 描画時、`error`: Worker 失敗種別など、`shared: true`: 同一 URL の重複排除で結果を共有した要求のみ）。secret・署名・`head_html` は含みません。
+  - 主な見送り理由（`reason`）: `negative_host` / `rate_limited` / `daily_budget` / `fetch_error_budget` / `fetch_error_first` / `fetch_error_interval` / `host_lock_wait_timeout` / `queue_full` / `queue_wait_timeout` / `skipped_before_execute` / `job_timeout` / `dns_timeout` / `dns_rejected` / `http_error` / `request_error` / `daily_limit_exceeded` / `final_url_rejected` / `missing_head_html` / `invalid_json` / `response_too_large` / `invalid_target_url` / `unexpected_error`
+
+```bash
+# 結果別件数
+sudo journalctl -u summaly -o cat | jq -r 'select(.browser_render) | .browser_render.outcome' | sort | uniq -c | sort -rn
+
+# 見送り理由別件数
+sudo journalctl -u summaly -o cat | jq -r 'select(.browser_render) | .browser_render.reason // empty' | sort | uniq -c | sort -rn
+```
 - **Worker のデプロイ手順**: [tools/cf-browser-worker/README.md](../tools/cf-browser-worker/README.md) を参照してください。
 
 経路学習キャッシュ
