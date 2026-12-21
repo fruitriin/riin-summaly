@@ -176,7 +176,8 @@ export function categorizeError(
 		if (/Rejected by type filter(?:\s+undefined)?(?:\s+\(via [^)]+\))?\s*$/i.test(errorMessage)) return 'bot_blocked';
 		if (/Rejected by type filter/i.test(errorMessage)) return 'unsupported_type';
 		if (/maxSize exceeded/i.test(errorMessage)) return 'content_too_large';
-		if (/timeout|timed out|aborted/i.test(errorMessage)) return 'timeout';
+		// curl の 28 は、全体の時間切れ (`Operation timed out`) と低速打ち切り (`Operation too slow`) の 2 つの文を出す
+		if (/timeout|timed out|aborted|Operation too slow|curl: \(28\)/i.test(errorMessage)) return 'timeout';
 		// 証明書検証失敗は connection_dropped (EPROTO 等) より先に判定する。
 		// 「SSL routines ... certificate verify failed」のように両方にマッチしうるメッセージは
 		// 証明書問題 (= どの経路でも救えない決定的失敗) 側に寄せたい。

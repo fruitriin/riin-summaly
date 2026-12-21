@@ -168,3 +168,10 @@
 ## 計画書レビュー（2026-12-21、Antigravity）
 
 - 反映した指摘: NSFW の制御を持つプラグインを対象外にする（H-1）、twitter 固有の約束事（H-2）、ホスト単位で救えるかがそろうこと（H-3）、nitori の待ち時間と本計画の主目的の整理（M-1）、amazon の正規化とのずれ（M-2）、`parse_error`・`origin_error` の内訳（M-3）、共有した側のプラグイン名（L-1）、docs/Library.md（L-2）、救えたときのログのテスト（L-3）
+
+## 反映後の修正（2026-12-21）
+
+- 本番に反映した直後、ニトリの取得エラーで Browser Run の描画が一度も行われなかった。本番のログでは、エラーは 3 件とも `curl_cffi (network): Failed to perform, curl: (28) Operation too slow. Less than 1 bytes/sec transferred the last 20 seconds.` で、`browser render` の行も SQLite の記録もなかった
+- 原因: `categorizeError` の timeout 判定（`/timeout|timed out|aborted/`）が、curl 28 の低速打ち切りの文に当たらず `unknown` になり、許可リスト（bot_blocked / timeout / connection_dropped）から外れていた。Step 0 で curl 28 を確かめたときは「Operation timed out」の文しか見ていなかった
+- 修正: `Operation too slow` と `curl: (28)` を timeout に加えた。分類は Browser Run 以外（ログの level、hedge の抑制、迂回候補ログ）にも使われるが、どれも timeout として扱うのが正しい
+

@@ -185,6 +185,10 @@ describe('browser-render-fallback helpers', () => {
 		// 単体エラー
 		expect(shouldRenderAfterFetchError(new StatusError('403 Forbidden', 403, 'Forbidden'))).toBe(true);
 		expect(shouldRenderAfterFetchError(new Error('Request timed out after 5000ms'))).toBe(true);
+		// 本番のニトリで出た curl_cffi の低速打ち切り (curl 28)
+		expect(shouldRenderAfterFetchError(new Error(
+			'curl_cffi (network): Failed to perform, curl: (28) Operation too slow. Less than 1 bytes/sec transferred the last 20 seconds.',
+		))).toBe(true);
 		expect(shouldRenderAfterFetchError(new Error('socket hang up'))).toBe(true);
 
 		expect(shouldRenderAfterFetchError(new StatusError('429 Too Many Requests', 429, 'Too Many Requests'))).toBe(false);

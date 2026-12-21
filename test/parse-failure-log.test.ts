@@ -158,6 +158,11 @@ describe('categorizeError (phase11.2)', () => {
 		expect(categorizeError('503 Service Unavailable', 'StatusError', 503)).toBe('origin_error');
 	});
 
+	test('curl 28 の低速打ち切り (Operation too slow) → timeout', () => {
+		expect(categorizeError('curl_cffi (network): Failed to perform, curl: (28) Operation too slow. Less than 1 bytes/sec transferred the last 20 seconds.')).toBe('timeout');
+		expect(categorizeError('home_relay: curl: (28) Connection timed out after 20001 milliseconds')).toBe('timeout');
+	});
+
 	test('TimeoutError / AbortError / CancelError → timeout', () => {
 		expect(categorizeError('timeout', 'TimeoutError')).toBe('timeout');
 		expect(categorizeError('aborted', 'AbortError')).toBe('timeout');
