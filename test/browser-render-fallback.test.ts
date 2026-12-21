@@ -29,6 +29,8 @@ import {
 	recordBrowserRenderFetchError,
 	recordBrowserRenderNormalSuccess,
 	recordBrowserRenderRescue,
+	setBrowserRenderNegativeStore,
+	clearBrowserRenderNegativeStore,
 	shouldRenderDirect,
 	resetBrowserRenderState,
 	resolveBrowserRenderSecret,
@@ -39,6 +41,7 @@ import {
 	type BrowserRenderFailureLog,
 } from '@/utils/browser-render-fallback.js';
 import { HedgedRaceAllFailedError } from '@/utils/hedged-fetch.js';
+import { BrowserRenderNegativeStore } from '@/utils/browser-render-negative-store.js';
 import { StatusError } from '@/utils/status-error.js';
 
 vi.mock('@/general.js', { spy: true });
@@ -2125,7 +2128,7 @@ describe('fetchBrowserRenderHead & summaly integration', () => {
 			expect(getBrowserRenderDailyUsage().fetchErrorUsedMs).toBe(1500);
 		});
 
-		test('通常の経路が成功すると続けて救えた回数が 0 に戻り、thin のあとの描画では回数が増えない', () => {
+		test('通常の経路が成功すると続けて救えた回数が 0 に戻り、thin と直行の描画では回数が増えない', () => {
 			const t0 = Date.now();
 			recordBrowserRenderRescue(HOST, 'fetch_error', t0);
 			recordBrowserRenderNormalSuccess(HOST, t0 + 1);
@@ -2136,6 +2139,12 @@ describe('fetchBrowserRenderHead & summaly integration', () => {
 			expect(shouldRenderDirect(HOST, t0 + 6)).toBe('none');
 			recordBrowserRenderRescue(HOST, 'fetch_error', t0 + 7);
 			expect(shouldRenderDirect(HOST, t0 + 8)).toBe('direct');
+
+			// 直行をやめた直後に、並行していた直行の描画が救えて返っても直行へ戻らない
+			recordBrowserRenderNormalSuccess(HOST, t0 + 9);
+			recordBrowserRenderRescue(HOST, 'direct', t0 + 10);
+			recordBrowserRenderRescue(HOST, 'direct', t0 + 11);
+			expect(shouldRenderDirect(HOST, t0 + 12)).toBe('none');
 		});
 
 		test('直行の描画が予算切れ・429・Worker の 5xx のときは通常の経路に戻り、同じ要求で 2 回目の描画をしない', async () => {
@@ -2248,6 +2257,42 @@ describe('fetchBrowserRenderHead & summaly integration', () => {
 				probe: true,
 			});
 			expect(shouldRenderDirect(HOST)).toBe('direct');
+		});
+
+		test('無効時はストアを読み書きせず、有効時も記録のないホストの成功では 1 回しか読まない', async () => {
+			const { state, run } = await setup();
+			const dir = mkdtempSync(join(tmpdir(), 'summaly-br-direct-'));
+			const store = await BrowserRenderNegativeStore.open(join(dir, 'cache.sqlite'));
+			try {
+				setBrowserRenderNegativeStore(store);
+				enterDirect();
+				const getSpy = vi.spyOn(store, 'get');
+				const putSpy = vi.spyOn(store, 'put');
+				state.pluginMode = 'ok';
+
+				// 無効: 直行中のホストでも、成功・失敗とも読み書きしない
+				resetBrowserRenderState();
+				await run('/on/disabled-ok', undefined, { enabled: false });
+				state.pluginMode = 'error';
+				await expect(run('/on/disabled-err', undefined, { enabled: false })).rejects.toThrow('403');
+				await expect(run('/off/disabled', undefined, { enabled: false })).rejects.toThrow('403');
+				expect(getSpy).not.toHaveBeenCalled();
+				expect(putSpy).not.toHaveBeenCalled();
+				expect(state.workerHits).toBe(0);
+
+				// 有効: 記録のないホストの成功を 3 回続けても、ストアを読むのは 1 回だけで書かない
+				store.delete(HOST);
+				resetBrowserRenderState();
+				state.pluginMode = 'ok';
+				for (let i = 0; i < 3; i++) await run(`/on/ok-${i}`);
+				expect(getSpy).toHaveBeenCalledTimes(1);
+				expect(putSpy).not.toHaveBeenCalled();
+				expect(state.workerHits).toBe(0);
+			} finally {
+				clearBrowserRenderNegativeStore(store);
+				store.close();
+				rmSync(dir, { recursive: true, force: true });
+			}
 		});
 
 		test('browserRenderOnFetchError を宣言していないプラグインの URL は、ホストが直行中でも直行しない', async () => {

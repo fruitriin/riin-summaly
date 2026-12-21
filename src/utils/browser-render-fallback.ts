@@ -174,6 +174,11 @@ const NO_DIRECT_STATE = { rescueStreak: 0, directSince: null, normalProbeAt: nul
 
 const negativeHostCache = new Map<string, Readonly<CachedBrowserRenderNegativeRecord>>();
 let negativeStore: BrowserRenderNegativeStore | null = null;
+/**
+ * ストアに行がなかったホスト。成功した要求のたびに SQLite を読まないため、件数を抑えて覚える。
+ * 記録を書くときは `rememberNegativeRecord` が外すので、1 プロセスの中では古くならない
+ */
+const absentHostCache = new Set<string>();
 
 function logFailure(info: BrowserRenderFailureLog, hook?: (info: BrowserRenderFailureLog) => void): void {
 	const sanitized: BrowserRenderFailureLog = {
@@ -386,6 +391,7 @@ export function validateBrowserRenderTargetUrl(rawUrl: string): URL | null {
  */
 export function setBrowserRenderNegativeStore(store: BrowserRenderNegativeStore): void {
 	negativeStore = store;
+	absentHostCache.clear();
 }
 
 /** `store` がいま登録されているストアのときだけ外す。別の Fastify インスタンスのストアを外さないため。 */
@@ -401,14 +407,25 @@ function lookupNegativeRecord(key: string): Readonly<CachedBrowserRenderNegative
 		negativeHostCache.set(key, cached);
 		return cached;
 	}
+	if (absentHostCache.has(key)) return undefined;
 	const stored = negativeStore?.get(key) ?? null;
-	if (stored == null) return undefined;
+	if (stored == null) {
+		if (negativeStore != null) {
+			if (absentHostCache.size >= MAX_NEGATIVE_CACHE_ENTRIES) {
+				const oldest = absentHostCache.values().next().value;
+				if (oldest !== undefined) absentHostCache.delete(oldest);
+			}
+			absentHostCache.add(key);
+		}
+		return undefined;
+	}
 	const hydrated: Readonly<CachedBrowserRenderNegativeRecord> = { ...stored, tempExpiresAt: 0 };
 	rememberNegativeRecord(key, hydrated);
 	return hydrated;
 }
 
 function rememberNegativeRecord(key: string, record: Readonly<CachedBrowserRenderNegativeRecord>): void {
+	absentHostCache.delete(key);
 	if (negativeHostCache.has(key)) {
 		negativeHostCache.delete(key);
 	} else if (negativeHostCache.size >= MAX_NEGATIVE_CACHE_ENTRIES) {
@@ -499,8 +516,8 @@ export function markBrowserRenderHostUnrescuable(hostname: string, nowMs = Date.
  * 描画で救えたホストの「救えなかった回数」を 0 に戻し、救済済み時刻を記録する。
  * 期限は残す: 同じホストのほかの URL が並行して救えなかった場合に、その期限まで消して描画を再開しないため。
  *
- * 取得エラー側の描画 (`fetch_error`・`direct`) で救えたときは続けて救えた回数を増やし、
- * `BROWSER_RENDER_DIRECT_ENTER_STREAK` に届いたら直行を始める。thin のあとの描画は回数を変えない。
+ * 取得エラーのあとの描画 (`fetch_error`) で救えたときは続けて救えた回数を増やし、
+ * `BROWSER_RENDER_DIRECT_ENTER_STREAK` に届いたら直行を始める。thin と直行の描画は回数を変えない。
  */
 export function recordBrowserRenderRescue(hostname: string, trigger: BrowserRenderTrigger, nowMs = Date.now()): void {
 	const key = normalizeHost(hostname);
@@ -509,7 +526,8 @@ export function recordBrowserRenderRescue(hostname: string, trigger: BrowserRend
 	const expiresAt = existing !== undefined && nowMs < existing.expiresAt ? existing.expiresAt : 0;
 	const tempExpiresAt = existing !== undefined && nowMs < existing.tempExpiresAt ? existing.tempExpiresAt : 0;
 	const prevStreak = existing?.rescueStreak ?? 0;
-	const rescueStreak = isFetchErrorSideTrigger(trigger) ? prevStreak + 1 : prevStreak;
+	// 直行の描画は回数を変えない: probe の成功で直行をやめた直後に、並行していた直行の描画が返って直行へ戻らないため
+	const rescueStreak = trigger === 'fetch_error' ? prevStreak + 1 : prevStreak;
 	let directSince = existing?.directSince ?? null;
 	if (directSince === null && rescueStreak >= BROWSER_RENDER_DIRECT_ENTER_STREAK) {
 		directSince = nowMs;
@@ -626,6 +644,7 @@ export function resetBrowserRenderState(): void {
 	inFlightByUrl.clear();
 	hostLocks.clear();
 	negativeHostCache.clear();
+	absentHostCache.clear();
 }
 
 /**

@@ -918,14 +918,14 @@ export const summaly = async (url: string, options?: SummalyOptions): Promise<Su
 	if (isThinSummary(result)) {
 		recordCacheFailure(cacheRecording);
 		if (!match && browserRender !== undefined && !directAttempted) {
-			const rescued = await tryBrowserRenderFallback(actualUrl, _url, browserRender, scrapingOptions, 'thin', cacheRecording);
+			const rescued = await tryBrowserRenderFallback(actualUrl, _url, browserRender, scrapingOptions, 'thin', cacheRecording, { probe });
 			if (rescued != null) {
 				return rescued;
 			}
 		}
 	} else {
 		recordCacheSuccess(cacheRecording);
-		if (browserRender !== undefined) {
+		if (fetchErrorRenderable) {
 			recordBrowserRenderNormalSuccess(_url.hostname);
 			if (probe) {
 				recordBrowserRenderOutcome(cacheRecording, {
