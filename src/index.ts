@@ -23,6 +23,9 @@ import {
 	setBrowserRenderNegativeStore,
 	withBrowserRenderHostLock,
 	type BrowserRenderConfig,
+	type BrowserRenderFailureLog,
+	type BrowserRenderOutcomeRecord,
+	type BrowserRenderTrigger,
 } from '@/utils/browser-render-fallback.js';
 import { DEFAULT_BOT_UA, DEFAULT_OPERATION_TIMEOUT, DEFAULT_RESPONSE_TIMEOUT, assertPublicIpResponse, getEffectiveAgent, isFinalError, setAgent } from '@/utils/got.js';
 import { HedgedRaceAllFailedError } from '@/utils/hedged-fetch.js';
@@ -616,7 +619,23 @@ function hasRichContent(result: SummalyResult): boolean {
 	return result.player.url != null;
 }
 
-const inFlightBrowserRenderByKey = new Map<string, Promise<SummalyResult | null>>();
+interface BrowserRenderAttemptResult {
+	result: SummalyResult | null;
+	record: BrowserRenderOutcomeRecord;
+}
+
+const inFlightBrowserRenderByKey = new Map<string, Promise<BrowserRenderAttemptResult>>();
+
+/**
+ * 通常 1 回の summaly() で Browser Run 判定は最大 1 回だが、2 回目が生じた場合は後勝ちで上書きする。
+ */
+function recordBrowserRenderOutcome(
+	recState: CacheRecordingState | undefined,
+	record: BrowserRenderOutcomeRecord,
+): void {
+	if (recState === undefined) return;
+	recState.browserRender = record;
+}
 
 function cloneSummalyResult(result: SummalyResult): SummalyResult {
 	return {
@@ -635,43 +654,79 @@ async function tryBrowserRenderFallback(
 	cfg: BrowserRenderConfig,
 	scrapingOptions: GeneralScrapingOptions,
 	afterFetchError = false,
+	cacheRecording?: CacheRecordingState,
 ): Promise<SummalyResult | null> {
 	if (!cfg.enabled || cfg.secret === '' || cfg.url === '') return null;
 	if (afterFetchError && !isBrowserRenderFetchErrorEnabled(cfg)) return null;
 
-	const inFlightKey = `${afterFetchError ? 'fetch_error' : 'thin'}\n${actualUrl}`;
+	const trigger: BrowserRenderTrigger = afterFetchError ? 'fetch_error' : 'thin';
+	const inFlightKey = `${trigger}\n${actualUrl}`;
 	const existingInFlight = inFlightBrowserRenderByKey.get(inFlightKey);
 	if (existingInFlight !== undefined) {
-		const shared = await existingInFlight;
-		return shared == null ? null : cloneSummalyResult(shared);
+		const sharedAttempt = await existingInFlight;
+		recordBrowserRenderOutcome(cacheRecording, { ...sharedAttempt.record, shared: true });
+		return sharedAttempt.result == null ? null : cloneSummalyResult(sharedAttempt.result);
 	}
 
 	const startedAt = Date.now();
 	const lockWaitMs = Math.min(DEFAULT_BROWSER_RENDER_MAX_QUEUE_WAIT_MS, cfg.timeoutMs);
 
-	const task = (async (): Promise<SummalyResult | null> => {
-		return await withBrowserRenderHostLock(
+	const task = (async (): Promise<BrowserRenderAttemptResult> => {
+		const locked = await withBrowserRenderHostLock<BrowserRenderAttemptResult>(
 			parsedUrl.hostname,
 			lockWaitMs,
 			async () => {
 				const remainingTimeoutMs = cfg.timeoutMs - Math.max(0, Date.now() - startedAt);
-				if (remainingTimeoutMs <= 0) return null;
+				if (remainingTimeoutMs <= 0) {
+					logBrowserRenderFailure({ reason: 'job_timeout' });
+					return { result: null, record: { trigger, outcome: 'skipped', reason: 'job_timeout' } };
+				}
 
 				if (afterFetchError) {
-					if (!recordBrowserRenderFetchError(parsedUrl.hostname)) return null;
+					const decision = recordBrowserRenderFetchError(parsedUrl.hostname);
+					if (!decision.allow) {
+						logBrowserRenderFailure({ reason: decision.reason });
+						return { result: null, record: { trigger, outcome: 'skipped', reason: decision.reason } };
+					}
 				} else if (isBrowserRenderHostNegative(parsedUrl.hostname)) {
-					return null;
+					logBrowserRenderFailure({ reason: 'negative_host' });
+					return { result: null, record: { trigger, outcome: 'skipped', reason: 'negative_host' } };
 				}
 
 				const effectiveCfg = remainingTimeoutMs === cfg.timeoutMs ? cfg : { ...cfg, timeoutMs: remainingTimeoutMs };
+				let failureLog: BrowserRenderFailureLog | undefined;
 				const rendered = await fetchBrowserRenderHead(actualUrl, effectiveCfg, {
-					trigger: afterFetchError ? 'fetch_error' : 'thin',
+					trigger,
+					onFailureLog: (info) => {
+						failureLog = info;
+					},
 				});
-				if (rendered == null) return null;
+				if (rendered == null) {
+					return {
+						result: null,
+						record: {
+							trigger,
+							outcome: 'skipped',
+							reason: failureLog?.reason ?? 'unknown',
+							...(failureLog?.status !== undefined ? { status: failureLog.status } : {}),
+							...(failureLog?.error !== undefined ? { error: failureLog.error } : {}),
+						},
+					};
+				}
+
+				const unrescuableAttempt: BrowserRenderAttemptResult = {
+					result: null,
+					record: {
+						trigger,
+						outcome: 'unrescuable',
+						status: rendered.status,
+						browserMs: rendered.browserMs,
+					},
+				};
 
 				if (rendered.headHtml.trim() === '') {
 					markBrowserRenderHostUnrescuable(parsedUrl.hostname);
-					return null;
+					return unrescuableAttempt;
 				}
 
 				let renderedSummary: Awaited<ReturnType<typeof general>>;
@@ -688,12 +743,12 @@ async function tryBrowserRenderFallback(
 					renderedSummary = await parseGeneral(new URL(rendered.finalUrl), syntheticRes, scrapingOptions);
 				} catch {
 					markBrowserRenderHostUnrescuable(parsedUrl.hostname);
-					return null;
+					return unrescuableAttempt;
 				}
 
 				if (renderedSummary == null) {
 					markBrowserRenderHostUnrescuable(parsedUrl.hostname);
-					return null;
+					return unrescuableAttempt;
 				}
 
 				sanitizeSummaryUrls(renderedSummary);
@@ -702,19 +757,29 @@ async function tryBrowserRenderFallback(
 				});
 				if (isThinSummary(renderedResult) || (afterFetchError && !hasRichContent(renderedResult))) {
 					markBrowserRenderHostUnrescuable(parsedUrl.hostname);
-					return null;
+					return unrescuableAttempt;
 				}
 				clearBrowserRenderHostStrikes(parsedUrl.hostname);
-				return renderedResult;
+				return {
+					result: renderedResult,
+					record: {
+						trigger,
+						outcome: 'rescued',
+						status: rendered.status,
+						browserMs: rendered.browserMs,
+					},
+				};
 			},
 			() => logBrowserRenderFailure({ reason: 'host_lock_wait_timeout' }),
 		);
+		return locked ?? { result: null, record: { trigger, outcome: 'skipped', reason: 'host_lock_wait_timeout' } };
 	})();
 
 	inFlightBrowserRenderByKey.set(inFlightKey, task);
 	try {
-		const res = await task;
-		return res == null ? null : cloneSummalyResult(res);
+		const attempt = await task;
+		recordBrowserRenderOutcome(cacheRecording, { ...attempt.record });
+		return attempt.result == null ? null : cloneSummalyResult(attempt.result);
 	} finally {
 		if (inFlightBrowserRenderByKey.get(inFlightKey) === task) {
 			inFlightBrowserRenderByKey.delete(inFlightKey);
@@ -788,7 +853,7 @@ export const summaly = async (url: string, options?: SummalyOptions): Promise<Su
 		recordCacheFailure(cacheRecording);
 		// 全経路が失敗したときも、確定的な失敗でなければ Browser Run で描画し直す (fail mode J の SPA を救うため)
 		if (!match && opts.browserRender?.enabled === true && shouldRenderAfterFetchError(err)) {
-			const rescued = await tryBrowserRenderFallback(actualUrl, _url, opts.browserRender, scrapingOptions, true);
+			const rescued = await tryBrowserRenderFallback(actualUrl, _url, opts.browserRender, scrapingOptions, true, cacheRecording);
 			if (rescued != null) {
 				return rescued;
 			}
@@ -817,7 +882,7 @@ export const summaly = async (url: string, options?: SummalyOptions): Promise<Su
 	if (isThinSummary(result)) {
 		recordCacheFailure(cacheRecording);
 		if (!match && opts.browserRender?.enabled === true) {
-			const rescued = await tryBrowserRenderFallback(actualUrl, _url, opts.browserRender, scrapingOptions);
+			const rescued = await tryBrowserRenderFallback(actualUrl, _url, opts.browserRender, scrapingOptions, false, cacheRecording);
 			if (rescued != null) {
 				return rescued;
 			}
@@ -867,6 +932,34 @@ function logHedgeIfFired(
 			url: sanitizeUrlForLog(url),
 		},
 		'hedge race fired',
+	);
+}
+
+/**
+ * Browser Run の判定結果と見送り理由を pino に info 出力する。
+ * 対象 URL は `sanitizeUrlForLog` でクエリ・fragment・認証情報を除去し、secret・署名・head_html は出さない。
+ */
+function logBrowserRenderIfAttempted(
+	req: FastifyRequest,
+	url: string,
+	recState: CacheRecordingState,
+): void {
+	const br = recState.browserRender;
+	if (br === undefined) return;
+	req.log.info(
+		{
+			browser_render: {
+				trigger: br.trigger,
+				outcome: br.outcome,
+				...(br.reason !== undefined ? { reason: br.reason } : {}),
+				...(br.status !== undefined ? { status: br.status } : {}),
+				...(br.browserMs !== undefined ? { browser_ms: br.browserMs } : {}),
+				...(br.error !== undefined ? { error: br.error } : {}),
+				...(br.shared === true ? { shared: true } : {}),
+			},
+			url: sanitizeUrlForLog(url),
+		},
+		'browser render',
 	);
 }
 
@@ -1034,6 +1127,7 @@ export default function (fastify: FastifyInstance, options: SummalyOptions, done
 						_cacheRecording: recState,
 					});
 					logHedgeIfFired(req, url, recState);
+					logBrowserRenderIfAttempted(req, url, recState);
 					// 最初のリクエスト者のトラッキングパラメータが後続ユーザーへ漏れないよう、
 					// キャッシュ格納・返却する `url` からのみ除去する（origin へ渡す `url` は不変）。
 					const sanitizedSummary: SummalyResult = {
@@ -1043,6 +1137,7 @@ export default function (fastify: FastifyInstance, options: SummalyOptions, done
 					return { kind: 'success', value: sanitizedSummary };
 				} catch (e) {
 					logHedgeIfFired(req, url, recState);
+					logBrowserRenderIfAttempted(req, url, recState);
 					// pino へエラーを構造化ログ出力。
 					// MISS 経路でしか呼ばれないので LRU/dedup HIT 時は再ログされない（spam 抑制）。
 					// ログレベルは chooseLogLevel で category 由来 (4xx=info / 5xx・timeout=warn / 想定外=error)。

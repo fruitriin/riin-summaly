@@ -18,6 +18,7 @@ import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSy
 const RUNTIME_FILE_MODE = 0o600;
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import type { BrowserRenderOutcomeRecord } from '@/utils/browser-render-fallback.js';
 
 /** 学習対象の取得経路。`scpaping` の各取得経路に対応する。 */
 export type DomainStrategy = 'default' | 'fallback_ua' | 'proxy' | 'curl_cffi' | 'home_relay';
@@ -648,4 +649,6 @@ export type CacheRecordingState = {
 	hedgeSuppressRegistered?: boolean;
 	/** phase20.3: 抑制登録時、全経路の失敗が 429 だった (rate limit 観測用) */
 	hedgeSuppressAll429?: boolean;
+	/** Browser Run の判定結果と見送り理由 (pino info ログ用) */
+	browserRender?: BrowserRenderOutcomeRecord;
 };

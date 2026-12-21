@@ -18,6 +18,34 @@ export interface BrowserRenderConfig {
 
 export type BrowserRenderTrigger = 'thin' | 'fetch_error';
 
+export type BrowserRenderOutcome = 'rescued' | 'unrescuable' | 'skipped';
+
+export interface BrowserRenderOutcomeRecord {
+	trigger: BrowserRenderTrigger;
+	outcome: BrowserRenderOutcome;
+	reason?: string;
+	status?: number;
+	browserMs?: number;
+	error?: string;
+	shared?: boolean;
+}
+
+export type BrowserRenderFetchErrorSkipReason =
+	| 'invalid_host'
+	| 'negative_host'
+	| 'fetch_error_first'
+	| 'fetch_error_interval';
+
+export type BrowserRenderFetchErrorDecision =
+	| { allow: true }
+	| { allow: false; reason: BrowserRenderFetchErrorSkipReason };
+
+export type BrowserRenderAttemptSkipReason =
+	| 'negative_host'
+	| 'rate_limited'
+	| 'daily_budget'
+	| 'fetch_error_budget';
+
 export interface BrowserRenderResult {
 	status: number;
 	finalUrl: string;
@@ -438,12 +466,12 @@ export function clearBrowserRenderHostStrikes(hostname: string, nowMs = Date.now
  * 取得エラーが起きたホストを記録し、今回の失敗で Browser Run を試行してよいか返す。
  * 単発ホストで枠を消費しないよう、未救済ホストは初回失敗から一定間隔以上空いた 2 回目以降のみ許可する。
  */
-export function recordBrowserRenderFetchError(hostname: string, nowMs = Date.now()): boolean {
+export function recordBrowserRenderFetchError(hostname: string, nowMs = Date.now()): BrowserRenderFetchErrorDecision {
 	const key = normalizeHost(hostname);
-	if (key === '') return false;
+	if (key === '') return { allow: false, reason: 'invalid_host' };
 	const existing = lookupNegativeRecord(key);
-	if (isRecordNegative(existing, nowMs)) return false;
-	if (existing?.rescuedAt != null) return true;
+	if (isRecordNegative(existing, nowMs)) return { allow: false, reason: 'negative_host' };
+	if (existing?.rescuedAt != null) return { allow: true };
 
 	const firstErrorAt = existing?.firstErrorAt ?? null;
 	if (firstErrorAt === null || nowMs - firstErrorAt >= BROWSER_RENDER_FETCH_ERROR_WINDOW_MS) {
@@ -455,13 +483,13 @@ export function recordBrowserRenderFetchError(hostname: string, nowMs = Date.now
 		};
 		rememberNegativeRecord(key, { ...persisted, tempExpiresAt: existing?.tempExpiresAt ?? 0 });
 		negativeStore?.put(key, persisted, nowMs);
-		return false;
+		return { allow: false, reason: 'fetch_error_first' };
 	}
 	// 10 分未満の連続失敗で firstErrorAt を上書きすると、毎分失敗するホストが永遠に 2 回目へ到達しない
 	if (nowMs - firstErrorAt < BROWSER_RENDER_FETCH_ERROR_MIN_INTERVAL_MS) {
-		return false;
+		return { allow: false, reason: 'fetch_error_interval' };
 	}
-	return true;
+	return { allow: true };
 }
 
 export function getBrowserRenderDailyUsage(nowMs = Date.now()): DailyUsageState {
@@ -543,17 +571,17 @@ function canAttemptRender(
 	cfg: BrowserRenderConfig,
 	nowMs: number,
 	trigger: BrowserRenderTrigger,
-): boolean {
-	if (isBrowserRenderHostNegative(hostname, nowMs)) return false;
-	if (nowMs < rateLimitedUntil) return false;
+): BrowserRenderAttemptSkipReason | null {
+	if (isBrowserRenderHostNegative(hostname, nowMs)) return 'negative_host';
+	if (nowMs < rateLimitedUntil) return 'rate_limited';
 	const usage = ensureDailyUsageCurrent(nowMs);
 	const limitMs = cfg.dailyBrowserSeconds * 1000;
-	if (usage.dailyExhausted || usage.usedMs >= limitMs) return false;
+	if (usage.dailyExhausted || usage.usedMs >= limitMs) return 'daily_budget';
 	if (trigger === 'fetch_error') {
 		const errorLimitMs = resolveFetchErrorLimitMs(cfg);
-		if (errorLimitMs === 0 || usage.fetchErrorUsedMs >= errorLimitMs) return false;
+		if (errorLimitMs === 0 || usage.fetchErrorUsedMs >= errorLimitMs) return 'fetch_error_budget';
 	}
-	return true;
+	return null;
 }
 
 async function checkDnsPublicWithTimeout(
@@ -793,12 +821,19 @@ export async function fetchBrowserRenderHead(
 ): Promise<BrowserRenderResult | null> {
 	if (!cfg.enabled || cfg.secret === '' || cfg.url === '') return null;
 	const parsedTarget = validateBrowserRenderTargetUrl(targetUrl);
-	if (parsedTarget === null) return null;
+	if (parsedTarget === null) {
+		logFailure({ reason: 'invalid_target_url' }, options?.onFailureLog);
+		return null;
+	}
 
 	const nowFn = options?.now ?? Date.now;
 	const trigger: BrowserRenderTrigger = options?.trigger ?? 'thin';
 	const enqueuedAt = nowFn();
-	if (!canAttemptRender(parsedTarget.hostname, cfg, enqueuedAt, trigger)) return null;
+	const skipReason = canAttemptRender(parsedTarget.hostname, cfg, enqueuedAt, trigger);
+	if (skipReason !== null) {
+		logFailure({ reason: skipReason }, options?.onFailureLog);
+		return null;
+	}
 
 	const key = parsedTarget.href;
 	const existing = inFlightByUrl.get(key);
@@ -862,8 +897,9 @@ export async function fetchBrowserRenderHead(
 			clearTimeout(waitTimer);
 			waitTimer = undefined;
 		}
-		if (!canAttemptRender(parsedTarget.hostname, cfg, nowFn(), trigger)) {
-			logFailure({ reason: 'skipped_before_execute' }, options?.onFailureLog);
+		const beforeExecSkip = canAttemptRender(parsedTarget.hostname, cfg, nowFn(), trigger);
+		if (beforeExecSkip !== null) {
+			logFailure({ reason: 'skipped_before_execute', error: beforeExecSkip }, options?.onFailureLog);
 			finish(null);
 			return;
 		}
