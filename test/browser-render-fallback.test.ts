@@ -1324,7 +1324,7 @@ describe('fetchBrowserRenderHead & summaly integration', () => {
 			res.end('<html><head><title>127.0.0.1</title></head></html>');
 		});
 
-		let workerMode: 'rich' | 'thin' | '502' | 'hold' = 'rich';
+		let workerMode: 'rich' | 'thin' | '502' | '429' | 'hold' = 'rich';
 		let releaseHold!: () => void;
 		let holdP = Promise.resolve();
 		let workerHits = 0;
@@ -1335,6 +1335,11 @@ describe('fetchBrowserRenderHead & summaly integration', () => {
 					if (workerMode === '502') {
 						res.writeHead(502, { 'content-type': 'application/json' });
 						res.end(JSON.stringify({ error: 'browser_render_failed', browser_ms: 120 }));
+						return;
+					}
+					if (workerMode === '429') {
+						res.writeHead(429, { 'content-type': 'application/json' });
+						res.end(JSON.stringify({ error: 'rate_limited', retry_after_sec: 10 }));
 						return;
 					}
 					const target = readTargetUrlFromBody(rawBody);
@@ -1424,7 +1429,7 @@ describe('fetchBrowserRenderHead & summaly integration', () => {
 			reason: 'fetch_error_interval',
 		});
 
-		// 6) Worker 失敗 (502 browser_render_failed)
+		// 6) Worker 失敗 (502 browser_render_failed) は outcome: 'failed'
 		resetBrowserRenderState();
 		originMode = 'thin';
 		workerMode = '502';
@@ -1432,10 +1437,30 @@ describe('fetchBrowserRenderHead & summaly integration', () => {
 		await summaly(`${originUrl}/oc-502`, { followRedirects: false, browserRender: cfg, _cacheRecording: rec502 });
 		expect(rec502.browserRender).toEqual({
 			trigger: 'thin',
-			outcome: 'skipped',
+			outcome: 'failed',
 			reason: 'http_error',
 			status: 502,
 			error: 'browser_render_failed',
+		});
+
+		// 6b) Worker の 429 は failed、直後のクールダウン事前見送りは skipped で分かれる
+		resetBrowserRenderState();
+		workerMode = '429';
+		const rec429Worker: CacheRecordingState = {};
+		await summaly(`${originUrl}/oc-429-a`, { followRedirects: false, browserRender: cfg, _cacheRecording: rec429Worker });
+		expect(rec429Worker.browserRender).toEqual({
+			trigger: 'thin',
+			outcome: 'failed',
+			reason: 'rate_limited',
+			status: 429,
+			error: 'rate_limited',
+		});
+		const rec429Cooldown: CacheRecordingState = {};
+		await summaly(`${originUrl}/oc-429-b`, { followRedirects: false, browserRender: cfg, _cacheRecording: rec429Cooldown });
+		expect(rec429Cooldown.browserRender).toEqual({
+			trigger: 'thin',
+			outcome: 'skipped',
+			reason: 'rate_limited',
 		});
 
 		// 7) host_lock_wait_timeout
@@ -1463,6 +1488,39 @@ describe('fetchBrowserRenderHead & summaly integration', () => {
 		});
 		iconRequested = null;
 		releaseIconP = null;
+
+		// 7b) ロック取得後の残り時間切れ (job_timeout)
+		resetBrowserRenderState();
+		const baseNow = Date.now();
+		let releaseLock!: () => void;
+		const lockHoldP = new Promise<void>((r) => { releaseLock = r; });
+		let lockAcquired!: () => void;
+		const lockAcquiredP = new Promise<void>((r) => { lockAcquired = r; });
+		const pLockHolder = withBrowserRenderHostLock('127.0.0.1', 1000, async () => {
+			lockAcquired();
+			await lockHoldP;
+		});
+		await lockAcquiredP;
+		const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(baseNow);
+		const recJobTimeout: CacheRecordingState = {};
+		try {
+			const pWaiter = summaly(`${originUrl}/oc-job-timeout`, {
+				followRedirects: false,
+				browserRender: makeConfig(workerUrl, { timeoutMs: 200 }),
+				_cacheRecording: recJobTimeout,
+			});
+			await new Promise(resolve => setTimeout(resolve, 30));
+			nowSpy.mockReturnValue(baseNow + 500);
+			releaseLock();
+			await Promise.all([pLockHolder, pWaiter]);
+		} finally {
+			nowSpy.mockRestore();
+		}
+		expect(recJobTimeout.browserRender).toEqual({
+			trigger: 'thin',
+			outcome: 'skipped',
+			reason: 'job_timeout',
+		});
 
 		// 8) queue_full (別ホストでキュー上限を埋めてから summaly() を呼ぶ)
 		resetBrowserRenderState();
@@ -1561,6 +1619,7 @@ describe('fetchBrowserRenderHead & summaly integration', () => {
 		const capturedSigs: string[] = [];
 		let workerHits = 0;
 		let workerDelayMs = 0;
+		let workerMode: 'ok' | '502' = 'ok';
 		const headHtmlPayload = '<head><meta property="og:title" content="Fastify Rescued"><meta property="og:description" content="Desc"></head>';
 		const workerUrl = await listenHttp((req, res) => {
 			workerHits++;
@@ -1569,6 +1628,11 @@ describe('fetchBrowserRenderHead & summaly integration', () => {
 			void readRequestBody(req).then((rawBody) => {
 				const target = readTargetUrlFromBody(rawBody);
 				setTimeout(() => {
+					if (workerMode === '502') {
+						res.writeHead(502, { 'content-type': 'application/json' });
+						res.end(JSON.stringify({ error: 'browser_render_failed', browser_ms: 90 }));
+						return;
+					}
 					res.writeHead(200, { 'content-type': 'application/json' });
 					res.end(JSON.stringify({
 						status: 200,
@@ -1584,6 +1648,11 @@ describe('fetchBrowserRenderHead & summaly integration', () => {
 		const app = fastify({ loggerInstance: buildMockLogger() });
 		await app.register(summalyPlugin, {
 			inFlightDedup: false,
+			inMemoryCache: false,
+			browserRender: cfg,
+		});
+		const dedupApp = fastify({ loggerInstance: buildMockLogger() });
+		await dedupApp.register(summalyPlugin, {
 			inMemoryCache: false,
 			browserRender: cfg,
 		});
@@ -1675,8 +1744,52 @@ describe('fetchBrowserRenderHead & summaly integration', () => {
 			expect(brLogsShared).toHaveLength(2);
 			expect(brLogsShared.filter(l => (l.data.browser_render as Record<string, unknown>).shared === true)).toHaveLength(1);
 			expect(brLogsShared.filter(l => (l.data.browser_render as Record<string, unknown>).shared === undefined)).toHaveLength(1);
+
+			// 5) Worker 失敗 (502) で outcome: 'failed' と error 欄が info ログに出力される
+			resetBrowserRenderState();
+			logCalls.length = 0;
+			workerMode = '502';
+			workerDelayMs = 0;
+			const res502 = await app.inject({
+				method: 'GET',
+				url: '/',
+				query: { url: `${originUrl}/fastify-502` },
+			});
+			expect(res502.statusCode).toBe(200);
+			const brLogs502 = logCalls.filter(c => c.msg === 'browser render');
+			expect(brLogs502).toHaveLength(1);
+			expect(brLogs502[0].data.browser_render).toEqual({
+				trigger: 'thin',
+				outcome: 'failed',
+				reason: 'http_error',
+				status: 502,
+				error: 'browser_render_failed',
+			});
+
+			// 6) inFlightDedup: true (既定) では後続の同一 URL 要求はログを出さない (1 行だけ)
+			resetBrowserRenderState();
+			logCalls.length = 0;
+			workerMode = 'ok';
+			workerHits = 0;
+			workerDelayMs = 40;
+			const [d1, d2] = await Promise.all([
+				dedupApp.inject({ method: 'GET', url: '/', query: { url: `${originUrl}/fastify-dedup` } }),
+				dedupApp.inject({ method: 'GET', url: '/', query: { url: `${originUrl}/fastify-dedup` } }),
+			]);
+			expect(d1.statusCode).toBe(200);
+			expect(d2.statusCode).toBe(200);
+			expect(workerHits).toBe(1);
+			const brLogsDedup = logCalls.filter(c => c.msg === 'browser render');
+			expect(brLogsDedup).toHaveLength(1);
+			expect(brLogsDedup[0].data.browser_render).toEqual({
+				trigger: 'thin',
+				outcome: 'rescued',
+				status: 200,
+				browser_ms: 456,
+			});
 		} finally {
 			await app.close();
+			await dedupApp.close();
 			await disabledApp.close();
 		}
 	});

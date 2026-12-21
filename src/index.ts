@@ -706,7 +706,7 @@ async function tryBrowserRenderFallback(
 						result: null,
 						record: {
 							trigger,
-							outcome: 'skipped',
+							outcome: failureLog?.workerCalled === true ? 'failed' : 'skipped',
 							reason: failureLog?.reason ?? 'unknown',
 							...(failureLog?.status !== undefined ? { status: failureLog.status } : {}),
 							...(failureLog?.error !== undefined ? { error: failureLog.error } : {}),
