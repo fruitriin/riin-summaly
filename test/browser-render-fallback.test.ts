@@ -25,7 +25,11 @@ import {
 	isPublicIpAddress,
 	markBrowserRenderHostNegative,
 	markBrowserRenderHostUnrescuable,
+	BROWSER_RENDER_DIRECT_PROBE_INTERVAL_MS,
 	recordBrowserRenderFetchError,
+	recordBrowserRenderNormalSuccess,
+	recordBrowserRenderRescue,
+	shouldRenderDirect,
 	resetBrowserRenderState,
 	resolveBrowserRenderSecret,
 	resolveFetchErrorLimitMs,
@@ -2010,5 +2014,249 @@ describe('fetchBrowserRenderHead & summaly integration', () => {
 		} finally {
 			await app.close();
 		}
+	});
+
+	describe('直行 (Part B)', () => {
+		const HOST = '127.0.0.1';
+		const BASE = 'https://127.0.0.1:9';
+
+		async function setup() {
+			process.env.SUMMALY_ALLOW_PRIVATE_IP = 'true';
+			const state = {
+				workerHits: 0,
+				workerMode: 'rich' as 'rich' | 'title' | '429' | '502',
+				pluginCalls: 0,
+				pluginMode: 'error' as 'error' | 'ok',
+			};
+			const workerUrl = await listenHttp((req, res) => {
+				state.workerHits++;
+				void readRequestBody(req).then((rawBody) => {
+					if (state.workerMode === '429') {
+						res.writeHead(429, { 'content-type': 'application/json' });
+						res.end(JSON.stringify({ error: 'rate_limited' }));
+						return;
+					}
+					if (state.workerMode === '502') {
+						res.writeHead(502, { 'content-type': 'application/json' });
+						res.end(JSON.stringify({ error: 'browser_render_failed', browser_ms: 100 }));
+						return;
+					}
+					res.writeHead(200, { 'content-type': 'application/json' });
+					res.end(JSON.stringify({
+						status: 200,
+						final_url: readTargetUrlFromBody(rawBody),
+						head_html: state.workerMode === 'rich'
+							? '<head><meta property="og:title" content="Direct"><meta property="og:description" content="Direct desc"></head>'
+							: '<head><title>Access Denied</title></head>',
+						browser_ms: 500,
+					}));
+				});
+			});
+			const cfg = makeConfig(workerUrl);
+			const wafPlugin = {
+				name: 'waf-plugin',
+				browserRenderOnFetchError: true,
+				test: (u: URL) => u.pathname.startsWith('/on'),
+				summarize: async () => {
+					state.pluginCalls++;
+					if (state.pluginMode === 'ok') {
+						return {
+							title: 'Normal',
+							icon: null,
+							description: 'Normal desc',
+							thumbnail: null,
+							player: { url: null, width: null, height: null, allow: [] },
+							sitename: null,
+							activityPub: null,
+							fediverseCreator: null,
+						};
+					}
+					throw new StatusError('403 Forbidden', 403);
+				},
+			};
+			const plainPlugin = {
+				name: 'plain-plugin',
+				test: (u: URL) => u.pathname.startsWith('/off'),
+				summarize: async () => {
+					state.pluginCalls++;
+					throw new StatusError('403 Forbidden', 403);
+				},
+			};
+			const run = (path: string, rec?: CacheRecordingState, cfgOverride?: Partial<BrowserRenderConfig>) => summaly(`${BASE}${path}`, {
+				followRedirects: false,
+				browserRender: { ...cfg, ...cfgOverride },
+				plugins: [wafPlugin, plainPlugin],
+				...(rec !== undefined ? { _cacheRecording: rec } : {}),
+			});
+			return { state, run };
+		}
+
+		/** 取得エラーのあとの描画で 2 回続けて救えた状態にする */
+		function enterDirect(nowMs = Date.now()): void {
+			recordBrowserRenderRescue(HOST, 'fetch_error', nowMs);
+			recordBrowserRenderRescue(HOST, 'fetch_error', nowMs);
+		}
+
+		test('取得エラーのあとの描画で 2 回続けて救えたら直行に入り、3 回目はプラグインを呼ばずに Worker だけ呼ぶ', async () => {
+			const { state, run } = await setup();
+			recordBrowserRenderFetchError(HOST, Date.now() - BROWSER_RENDER_FETCH_ERROR_MIN_INTERVAL_MS - 1000);
+
+			expect((await run('/on/1')).title).toBe('Direct');
+			expect(shouldRenderDirect(HOST)).toBe('none');
+			expect((await run('/on/2')).title).toBe('Direct');
+			expect(state.pluginCalls).toBe(2);
+			expect(state.workerHits).toBe(2);
+
+			const rec: CacheRecordingState = {};
+			const direct = await run('/on/3', rec);
+			expect(direct.title).toBe('Direct');
+			expect(state.pluginCalls).toBe(2);
+			expect(state.workerHits).toBe(3);
+			expect(rec.browserRender).toEqual({
+				trigger: 'direct',
+				outcome: 'rescued',
+				status: 200,
+				browserMs: 500,
+				plugin: 'waf-plugin',
+			});
+			// 経路学習キャッシュには記録しない
+			expect(rec.strategy).toBeUndefined();
+			// 直行も取得エラー側の予算から使う
+			expect(getBrowserRenderDailyUsage().fetchErrorUsedMs).toBe(1500);
+		});
+
+		test('通常の経路が成功すると続けて救えた回数が 0 に戻り、thin のあとの描画では回数が増えない', () => {
+			const t0 = Date.now();
+			recordBrowserRenderRescue(HOST, 'fetch_error', t0);
+			recordBrowserRenderNormalSuccess(HOST, t0 + 1);
+			recordBrowserRenderRescue(HOST, 'fetch_error', t0 + 2);
+			expect(shouldRenderDirect(HOST, t0 + 3)).toBe('none');
+			recordBrowserRenderRescue(HOST, 'thin', t0 + 4);
+			recordBrowserRenderRescue(HOST, 'thin', t0 + 5);
+			expect(shouldRenderDirect(HOST, t0 + 6)).toBe('none');
+			recordBrowserRenderRescue(HOST, 'fetch_error', t0 + 7);
+			expect(shouldRenderDirect(HOST, t0 + 8)).toBe('direct');
+		});
+
+		test('直行の描画が予算切れ・429・Worker の 5xx のときは通常の経路に戻り、同じ要求で 2 回目の描画をしない', async () => {
+			const { state, run } = await setup();
+
+			// 取得エラー側の予算切れ: Worker を呼ばずにプラグインへ戻り、プラグインの失敗でも描画しない
+			enterDirect();
+			// 直行の描画 1 回 (500 ms) で、取得エラー側の予算 400 ms を使い切る
+			await run('/on/use-budget');
+			expect(state.workerHits).toBe(1);
+			const exhaustedRec: CacheRecordingState = {};
+			await expect(run('/on/exhausted', exhaustedRec, { fetchErrorDailyBrowserSeconds: 0.4 })).rejects.toThrow('403');
+			expect(state.workerHits).toBe(1);
+			expect(state.pluginCalls).toBe(1);
+			expect(exhaustedRec.browserRender).toEqual({
+				trigger: 'direct',
+				outcome: 'skipped',
+				reason: 'fetch_error_budget',
+				plugin: 'waf-plugin',
+			});
+			expect(shouldRenderDirect(HOST)).toBe('direct');
+
+			// 429: Worker を 1 回だけ呼び、プラグインへ戻る。直行は続ける
+			resetBrowserRenderState();
+			enterDirect();
+			state.workerHits = 0;
+			state.pluginCalls = 0;
+			state.workerMode = '429';
+			const rlRec: CacheRecordingState = {};
+			await expect(run('/on/429', rlRec)).rejects.toThrow('403');
+			expect(state.workerHits).toBe(1);
+			expect(state.pluginCalls).toBe(1);
+			expect(rlRec.browserRender?.trigger).toBe('direct');
+			expect(rlRec.browserRender?.reason).toBe('rate_limited');
+			expect(shouldRenderDirect(HOST)).toBe('direct');
+
+			// 5xx: Worker を 1 回だけ呼び、プラグインへ戻る。取得エラー側と同じく段階的 TTL で外し、直行をやめる
+			resetBrowserRenderState();
+			enterDirect();
+			state.workerHits = 0;
+			state.pluginCalls = 0;
+			state.workerMode = '502';
+			const failRec: CacheRecordingState = {};
+			await expect(run('/on/502', failRec)).rejects.toThrow('403');
+			expect(state.workerHits).toBe(1);
+			expect(state.pluginCalls).toBe(1);
+			expect(failRec.browserRender).toMatchObject({ trigger: 'direct', outcome: 'failed' });
+			expect(isBrowserRenderHostNegative(HOST)).toBe(true);
+			expect(shouldRenderDirect(HOST)).toBe('none');
+		});
+
+		test('直行の描画で救えなかったらネガティブキャッシュに入れて直行をやめ、その要求は通常の経路に戻る', async () => {
+			const { state, run } = await setup();
+			enterDirect();
+			state.workerMode = 'title';
+			const rec: CacheRecordingState = {};
+			await expect(run('/on/denied', rec)).rejects.toThrow('403');
+			expect(state.workerHits).toBe(1);
+			expect(state.pluginCalls).toBe(1);
+			expect(rec.browserRender).toMatchObject({ trigger: 'direct', outcome: 'unrescuable' });
+			expect(isBrowserRenderHostNegative(HOST)).toBe(true);
+
+			// ネガティブキャッシュが切れても直行には戻らない
+			expect(shouldRenderDirect(HOST, Date.now() + 2 * 24 * 60 * 60 * 1000)).toBe('none');
+		});
+
+		test('24 時間たつと 1 件だけ通常の経路を先に試し、成功すれば直行をやめる', async () => {
+			const { state, run } = await setup();
+			enterDirect(Date.now() - BROWSER_RENDER_DIRECT_PROBE_INTERVAL_MS - 1000);
+			state.pluginMode = 'ok';
+
+			const recA: CacheRecordingState = {};
+			const recB: CacheRecordingState = {};
+			const [a, b] = await Promise.all([run('/on/probe-a', recA), run('/on/probe-b', recB)]);
+			expect(a.title).toBe('Normal');
+			expect(recA.browserRender).toEqual({
+				trigger: 'direct',
+				outcome: 'skipped',
+				reason: 'normal_path_recovered',
+				probe: true,
+				plugin: 'waf-plugin',
+			});
+			// 並行する 2 件目は直行のまま
+			expect(b.title).toBe('Direct');
+			expect(recB.browserRender?.trigger).toBe('direct');
+			expect(state.pluginCalls).toBe(1);
+			expect(state.workerHits).toBe(1);
+
+			expect(shouldRenderDirect(HOST)).toBe('none');
+			await run('/on/after');
+			expect(state.pluginCalls).toBe(2);
+			expect(state.workerHits).toBe(1);
+		});
+
+		test('24 時間後の確認で通常の経路が取得エラーなら、取得エラーのあとの描画で救って直行を続ける', async () => {
+			const { state, run } = await setup();
+			enterDirect(Date.now() - BROWSER_RENDER_DIRECT_PROBE_INTERVAL_MS - 1000);
+
+			const rec: CacheRecordingState = {};
+			const rescued = await run('/on/probe-fail', rec);
+			expect(rescued.title).toBe('Direct');
+			expect(state.pluginCalls).toBe(1);
+			expect(state.workerHits).toBe(1);
+			expect(rec.browserRender).toEqual({
+				trigger: 'fetch_error',
+				outcome: 'rescued',
+				status: 200,
+				browserMs: 500,
+				plugin: 'waf-plugin',
+				probe: true,
+			});
+			expect(shouldRenderDirect(HOST)).toBe('direct');
+		});
+
+		test('browserRenderOnFetchError を宣言していないプラグインの URL は、ホストが直行中でも直行しない', async () => {
+			const { state, run } = await setup();
+			enterDirect();
+			await expect(run('/off/x')).rejects.toThrow('403');
+			expect(state.pluginCalls).toBe(1);
+			expect(state.workerHits).toBe(0);
+			expect(shouldRenderDirect(HOST)).toBe('direct');
+		});
 	});
 });

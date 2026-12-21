@@ -17,7 +17,9 @@ import {
 	markBrowserRenderHostNegative,
 	markBrowserRenderHostUnrescuable,
 	recordBrowserRenderFetchError,
+	recordBrowserRenderRescue,
 	resetBrowserRenderState,
+	shouldRenderDirect,
 	setBrowserRenderNegativeStore,
 } from '@/utils/browser-render-fallback.js';
 
@@ -263,5 +265,66 @@ describe('Browser Run のネガティブキャッシュ', () => {
 		expect(reopened.get('all-old.example.com')).toBeNull();
 		expect(reopened.get('recent-first.example.com')).not.toBeNull();
 		expect(reopened.get('recent-rescued.example.com')).not.toBeNull();
+	});
+
+	test('v2 テーブルを v3 へ移行して行を保ち、v2 を削除する', async () => {
+		const path = tempDbPath();
+		const now = Date.now();
+		const rawDb = new DatabaseSync(path);
+		rawDb.exec(`CREATE TABLE browser_render_negative_v2 (
+			host TEXT PRIMARY KEY,
+			expires_at INTEGER NOT NULL,
+			strikes INTEGER NOT NULL,
+			updated_at INTEGER NOT NULL,
+			first_error_at INTEGER,
+			rescued_at INTEGER
+		);`);
+		const insert = rawDb.prepare(
+			'INSERT INTO browser_render_negative_v2 (host, expires_at, strikes, updated_at, first_error_at, rescued_at) VALUES (?, ?, ?, ?, ?, ?)',
+		);
+		insert.run('neg.example.com', now + DAY, 1, now, null, null);
+		insert.run('rescued.example.com', 0, 0, now, null, now - DAY);
+		insert.run('first.example.com', 0, 0, now, now - 1000, null);
+		rawDb.close();
+
+		const store = await openStore(path, now);
+		expect(store.get('neg.example.com')).toEqual({
+			expiresAt: now + DAY, strikes: 1, firstErrorAt: null, rescuedAt: null, rescueStreak: 0, directSince: null, normalProbeAt: null,
+		});
+		expect(store.get('rescued.example.com')).toEqual({
+			expiresAt: 0, strikes: 0, firstErrorAt: null, rescuedAt: now - DAY, rescueStreak: 0, directSince: null, normalProbeAt: null,
+		});
+		expect(store.get('first.example.com')?.firstErrorAt).toBe(now - 1000);
+		store.close();
+
+		const checkDb = new DatabaseSync(path);
+		const tables = checkDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'browser_render_negative_%'").all()
+			.map(r => (r as { name: string }).name);
+		checkDb.close();
+		expect(tables).toEqual(['browser_render_negative_v3']);
+	});
+
+	test('直行の状態はストアを開き直しても残る (再起動を想定)', async () => {
+		const path = tempDbPath();
+		const t0 = Date.now();
+		const first = await openStore(path, t0);
+		setBrowserRenderNegativeStore(first);
+		recordBrowserRenderRescue('direct.example.com', 'fetch_error', t0);
+		recordBrowserRenderRescue('direct.example.com', 'fetch_error', t0 + 1000);
+		expect(shouldRenderDirect('direct.example.com', t0 + 2000)).toBe('direct');
+		expect(first.get('direct.example.com')).toMatchObject({ rescueStreak: 2, directSince: t0 + 1000, normalProbeAt: null });
+		clearBrowserRenderNegativeStore(first);
+		first.close();
+
+		resetBrowserRenderState();
+		const reopened = await openStore(path, t0 + 3000);
+		setBrowserRenderNegativeStore(reopened);
+		expect(shouldRenderDirect('direct.example.com', t0 + 3000)).toBe('direct');
+		// 通常の経路を先に試した時刻も書き、次に開き直したときに続けて試さない
+		const probeAt = t0 + 1000 + DAY;
+		expect(shouldRenderDirect('direct.example.com', probeAt)).toBe('probe');
+		expect(reopened.get('direct.example.com')?.normalProbeAt).toBe(probeAt);
+		resetBrowserRenderState();
+		expect(shouldRenderDirect('direct.example.com', probeAt + 1)).toBe('direct');
 	});
 });
