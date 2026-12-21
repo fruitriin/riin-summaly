@@ -75,7 +75,7 @@ interface SummalyPlugin {
 
 ### 取得エラー時の Browser Run（`browserRenderOnFetchError`）
 
-`browserRenderOnFetchError: true` を宣言したプラグインは、`summarize` が例外で終わり、その種別が Browser Run の許可リスト（`bot_blocked`・`timeout`・`connection_dropped`。`404`・`410` などの確定的な失敗と `429` は除く）に当たるとき、プラグインに一致しない URL と同じ条件で、ユーザーが貼った URL（`actualUrl`）を Browser Run で描画し直します（`browserRender` が有効なときだけ。条件は [SETUP.md](SETUP.md#cloudflare-browser-run-フォールバック-browser_renderオプトイン) を参照）。`summarize` が `null` を返したとき（`failed summarize`）は描画しません。
+`browserRenderOnFetchError: true` を宣言したプラグインは、`summarize` が例外で終わり、その種別が Browser Run の許可リスト（`bot_blocked`・`timeout`・`connection_dropped`。`404`・`410` などの確定的な失敗と `429` は除く）に当たるとき、ユーザーが貼った URL（`actualUrl`）を Browser Run で描画し直します。救えることを確かめたプラグインなので、プラグインに一致しない URL と違って 2 回目の取得エラーまで待たず、1 回目から描画します。予算・ネガティブキャッシュはプラグインに一致しない URL と同じです（`browserRender` が有効なときだけ。条件は [SETUP.md](SETUP.md#cloudflare-browser-run-フォールバック-browser_renderオプトイン) を参照）。`summarize` が `null` を返したとき（`failed summarize`）は描画しません。
 
 - 救えた結果は、プラグインの結果ではなく汎用パス（`parseGeneral`）の結果になります。player などプラグイン固有の欄は付かず、プラグイン内部の URL の正規化も通りません
 - 救えなかったホストは Browser Run のネガティブキャッシュ（ホスト単位）に入り、以後はしばらく描画しません。取得エラーのあとの描画で続けて救えたホストは、通常の経路を試さずに Browser Run に直行します
