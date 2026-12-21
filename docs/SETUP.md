@@ -517,21 +517,25 @@ fetchErrorDailyBrowserSeconds = 180
 
 ### 発火条件・保護機構
 
-- **発火するとき**: プラグインに一致しない URL で、次のどちらかのときだけ発火します。
-  - 汎用パスの結果を `isThinSummary()` が薄口と判定したとき（1 回目から発火）
-  - 全経路が取得エラーで終わり、確定的な失敗（`404`・`410`・SSRF 拒否・非対応の型など）が含まれず、最頻値の種別（同数はすべて）が許可リスト（`bot_blocked`・`timeout`・`connection_dropped`、`429` は除外）に一致したとき。未救済ホストは 1 回目の失敗時刻（`first_error_at`、7 日失効）から 10 分以上空いた 2 回目以降のみ描画し、一度救済できたホストは次から 1 回目でも描画します。description・サムネイル・player のどれかが取れた場合だけ救援結果とし、title だけの結果（bot block のページなど）は採用しません
-- **予算の分離**: 取得エラー起因の描画は `fetchErrorDailyBrowserSeconds` に達したら止まり、`thin` 起因は全体上限 `dailyBrowserSeconds` まで引き続き使えます。
+- **発火するとき**: 次のどちらかのときだけ発火します。
+  - プラグインに一致しない URL で、汎用パスの結果を `isThinSummary()` が薄口と判定したとき（1 回目から発火）
+  - プラグインに一致しない URL、または `browserRenderOnFetchError: true` を宣言したプラグインの URL で、全経路（プラグインの取得）が取得エラーで終わり、確定的な失敗（`404`・`410`・SSRF 拒否・非対応の型など）が含まれず、最頻値の種別（同数はすべて）が許可リスト（`bot_blocked`・`timeout`・`connection_dropped`、`429` は除外）に一致したとき。未救済ホストは 1 回目の失敗時刻（`first_error_at`、7 日失効）から 10 分以上空いた 2 回目以降のみ描画し、一度救済できたホストは次から 1 回目でも描画します。description・サムネイル・player のどれかが取れた場合だけ救援結果とし、title だけの結果（bot block のページなど）は採用しません
+- **直行**: 取得エラーのあとの描画で `2` 回続けて救えたホストは、通常の経路（プラグインまたは汎用パス）のタイムアウトを待たずに Browser Run に直行します（`trigger: "direct"`、取得エラー側の予算を使い、経路学習キャッシュには記録しません）。
+  - 直行の描画が見送り・失敗（予算切れ・Worker の 429・障害・待ち時間切れなど）のときは、その要求だけ通常の経路に戻り、同じ要求で 2 回目の描画はしません。描画しても救えなかったときはネガティブキャッシュに入れて直行をやめます（Worker の `502` などの失敗も、取得エラー側と同じく段階的 TTL で外して直行をやめます）
+  - 通常の経路が薄口でない結果を返したら、続けて救えた回数を 0 に戻して直行をやめます。thin のあとの描画で救えた回数は数えません
+  - 直行中でも、`24` 時間ごとに 1 件だけ通常の経路を先に試します（`probe: true`）。成功すれば直行をやめ（`reason: "normal_path_recovered"` の行が出ます）、取得エラーならそのまま取得エラーのあとの描画に進み、救えれば直行を続けます
+- **予算の分離**: 取得エラー起因の描画（直行を含む）は `fetchErrorDailyBrowserSeconds` に達したら止まり、`thin` 起因は全体上限 `dailyBrowserSeconds` まで引き続き使えます。
 - **直列化 + 同一ホスト排他 + 待ち上限 + in-flight 共有**: Free プランのレート制限（1 req/10s）に合わせ、全呼び出しを直列化（最大待機 `3` 件・キュー待ち上限 `3` 秒）し、同一ホストの別 URL は先行描画の解析・判定完了まで待機させます（救えなかったホストへの連続描画を防止）。同一 URL の並列リクエストは排他より前で 1 本化します。ジョブ全体（DNS タイムアウト `2` 秒を含む）は `timeoutMs` を超えません。
 - **ネガティブキャッシュ**: 描画しても救えなかった host は、救えなかった回数に応じて `1` 日 → `4` 日 → `16` 日 → `30` 日（上限）スキップします。救えたら回数を消して救済済み時刻（`rescued_at`）を残します。Worker 側の失敗（`502`・`403`・タイムアウト・不正 `final_url` 等）が発生した host は `10` 分間スキップします（`429 rate_limited` は除外）。
-- **ネガティブキャッシュの永続化**: `[summaly.cache].sqlitePath` を設定していると、救えなかった host と回数・`first_error_at`・`rescued_at` を同じ SQLite ファイル（テーブル `browser_render_negative_v2`）に保存し、再起動後も引き継ぎます（旧 `v1` テーブルは起動時に自動移行して削除します）。未設定ならメモリ上だけで、再起動で消えます。Worker の失敗による `10` 分のスキップは保存しません。
+- **ネガティブキャッシュの永続化**: `[summaly.cache].sqlitePath` を設定していると、救えなかった host と回数・`first_error_at`・`rescued_at`・直行の状態（`rescue_streak`・`direct_since`・`normal_probe_at`）を同じ SQLite ファイル（テーブル `browser_render_negative_v3`）に保存し、再起動後も引き継ぎます（旧 `v1`・`v2` テーブルは起動時に自動移行して削除します。古い summaly に戻すと、空のテーブルから始まります）。未設定ならメモリ上だけで、再起動で消えます。Worker の失敗による `10` 分のスキップは保存しません。
 - **コストの目安**: Free プランは 10 分/日（UTC 0 時リセット）、Paid プランは月 10 時間込み・超過 `$0.09`/時間です（2026-12 時点）。Paid プランで使うときは再起動後も除外が効くよう SQLite 設定を推奨します。
 - **429 の静かなスキップ**: Worker は `daily_limit_exceeded`（当日 UTC 終了まで停止）と `rate_limited`（短時間クールダウン。分類に迷う上流 `429` は安全にこちらへ倒す）を応答本文で区別して返し、summaly 側は元の結果を維持します。
 - **デバッグログ**: `NODE_DEBUG=summaly:browser-render` を設定すると、失敗理由・HTTP ステータス・`error` 種別（secret や署名は含まない）が出力されます。
-- **本番の info ログ（Fastify モード）**: Browser Run の判定に入った要求（`thin`、または取得エラーで描画対象になった要求）ごとに、`msg: "browser render"` の info ログが 1 行出ます（判定に入らなかった要求や無効時は出ません）。
-  - フィールド: `url`（`sanitizeUrlForLog` でクエリ・fragment・認証情報を除去）、`browser_render`（`trigger`: `thin` / `fetch_error`、`outcome`: 下表、`reason`: `failed` / `skipped` 時、`status`・`browser_ms`: 描画時、`error`: 下記参照、`shared: true`: 同一 URL の重複排除で結果を共有した要求のみ）。secret・署名・`head_html` は含みません。
+- **本番の info ログ（Fastify モード）**: Browser Run の判定に入った要求（`thin`、取得エラーで描画対象になった要求、直行した要求、直行中に通常の経路を試して成功した要求）ごとに、`msg: "browser render"` の info ログが 1 行出ます（判定に入らなかった要求や無効時は出ません）。
+  - フィールド: `url`（`sanitizeUrlForLog` でクエリ・fragment・認証情報を除去）、`browser_render`（`trigger`: `thin` / `fetch_error` / `direct`、`outcome`: 下表、`reason`: `failed` / `skipped` 時、`status`・`browser_ms`: 描画時、`error`: 下記参照、`shared: true`: 同一 URL の重複排除で結果を共有した要求のみ、`plugin`: 一致したプラグイン名（一致なし・名前のない外部プラグインでは出ない）、`probe: true`: 直行中に通常の経路を先に試した要求のみ）。secret・署名・`head_html` は含みません。
   - `outcome` の意味: `rescued`（描画して救えた）/ `unrescuable`（描画したが救えなかった）/ `failed`（Worker へ要求を送ったが失敗した。Worker の 429 も含む）/ `skipped`（Worker を呼ぶ前に見送った）
   - `error` 欄の意味: `reason` によって異なります。Worker の失敗（`http_error` / `daily_limit_exceeded` / `rate_limited`）では Worker が返したコード、`skipped_before_execute` では実行直前再判定で見送った理由（`negative_host` / `rate_limited` / `daily_budget` / `fetch_error_budget`）が入ります。
-  - 主な理由（`reason`）: `negative_host` / `rate_limited` / `daily_budget` / `fetch_error_budget` / `fetch_error_first` / `fetch_error_interval` / `host_lock_wait_timeout` / `queue_full` / `queue_wait_timeout` / `skipped_before_execute` / `job_timeout` / `dns_timeout` / `dns_rejected` / `http_error` / `request_error` / `daily_limit_exceeded` / `final_url_rejected` / `missing_head_html` / `invalid_json` / `response_too_large` / `invalid_target_url` / `invalid_host` / `unexpected_error` / `unknown`
+  - 主な理由（`reason`）: `negative_host` / `rate_limited` / `daily_budget` / `fetch_error_budget` / `fetch_error_first` / `fetch_error_interval` / `host_lock_wait_timeout` / `queue_full` / `queue_wait_timeout` / `skipped_before_execute` / `job_timeout` / `dns_timeout` / `dns_rejected` / `http_error` / `request_error` / `daily_limit_exceeded` / `final_url_rejected` / `missing_head_html` / `invalid_json` / `response_too_large` / `invalid_target_url` / `invalid_host` / `unexpected_error` / `normal_path_recovered` / `unknown`
 
 ```bash
 # 結果別件数
@@ -542,6 +546,9 @@ sudo journalctl -u summaly -o cat | jq -c 'select(.browser_render and .browser_r
 
 # 見送り・失敗理由別件数
 sudo journalctl -u summaly -o cat | jq -r 'select(.browser_render) | .browser_render.reason // empty' | sort | uniq -c | sort -rn
+
+# trigger・プラグイン別の結果
+sudo journalctl -u summaly -o cat | jq -r 'select(.browser_render) | [.browser_render.trigger, (.browser_render.plugin // "-"), .browser_render.outcome] | @tsv' | sort | uniq -c | sort -rn
 ```
 - **Worker のデプロイ手順**: [tools/cf-browser-worker/README.md](../tools/cf-browser-worker/README.md) を参照してください。
 

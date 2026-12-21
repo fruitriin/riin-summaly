@@ -61,12 +61,30 @@ interface SummalyPlugin {
    *  短縮 URL を扱うプラグイン (`amazon` の `amzn.asia` / `branchio-deeplinks` 等) では絶対に true にしないこと。 */
   skipRedirectResolution?: boolean;
 
+  /** `summarize` が WAF 系の取得エラー (bot block・タイムアウト・接続断) で終わったとき、
+   *  Browser Run (`browserRender`) で元のページを描画し直すかどうか。省略時は `false`。
+   *  詳細は下記「取得エラー時の Browser Run（`browserRenderOnFetchError`）」を参照。 */
+  browserRenderOnFetchError?: boolean;
+
   /** `/embed?url=<URL>` 用 HTML を返すオプションハンドラ (Fastify モード)。 */
   renderEmbed?: (url: URL, opts?: GeneralScrapingOptions) => Promise<EmbedRenderResult>;
 }
 ```
 
 `Summary` 型は [Library.md](Library.md#summalyresult) の `Omit<SummalyResult, "url">` を参照。
+
+### 取得エラー時の Browser Run（`browserRenderOnFetchError`）
+
+`browserRenderOnFetchError: true` を宣言したプラグインは、`summarize` が例外で終わり、その種別が Browser Run の許可リスト（`bot_blocked`・`timeout`・`connection_dropped`。`404`・`410` などの確定的な失敗と `429` は除く）に当たるとき、プラグインに一致しない URL と同じ条件で、ユーザーが貼った URL（`actualUrl`）を Browser Run で描画し直します（`browserRender` が有効なときだけ。条件は [SETUP.md](SETUP.md#cloudflare-browser-run-フォールバック-browser_renderオプトイン) を参照）。`summarize` が `null` を返したとき（`failed summarize`）は描画しません。
+
+- 救えた結果は、プラグインの結果ではなく汎用パス（`parseGeneral`）の結果になります。player などプラグイン固有の欄は付かず、プラグイン内部の URL の正規化も通りません
+- 救えなかったホストは Browser Run のネガティブキャッシュ（ホスト単位）に入り、以後はしばらく描画しません。取得エラーのあとの描画で続けて救えたホストは、通常の経路を試さずに Browser Run に直行します
+- 次の基準をすべて満たすプラグインだけ `true` にしてください
+  1. ページそのものに OGP があり、プラグインの取得が WAF で弾かれうる
+  2. プラグインが NSFW の制御（`sensitive: true`・カード抑制）を持たない。汎用の結果に抜けるとマスクなしで出るため
+  3. プラグイン固有の約束事（player を付けない、特定の通信を避けるなど）を、汎用の結果で壊さない
+  4. ホスト単位で、救えるかどうかがそろう（鍵アカウント・削除済み・ログイン壁などで URL ごとに結果が変わるホストでは、1 件の失敗でホスト全体が止まる）
+  5. 描画する URL がプラグインの正規化とずれない
 
 マッチング・ディスパッチの流れ
 ----------------------------------------------------------------

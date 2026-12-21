@@ -52,3 +52,4 @@
 - `recordBrowserRenderFetchError`（`firstErrorAt` と 2 回目から描画の判定）はモデルに入れていない
 - `markBrowserRenderHostUnrescuable` の早期 return 時に残存 `firstErrorAt` を `null` に戻す防御はモデルに入れていない（ユニットテストで補っている）
 - 同じホストへの並行描画の重複（phase24.6 のホスト単位排他 `withBrowserRenderHostLock`）はモデルに入れていない
+- Browser Run への直行（phase24.8 の `rescueStreak`・`directSince`・`normalProbeAt`）はモデルに入れていない（ユニットテストで補っている）
