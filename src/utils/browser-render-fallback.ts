@@ -63,7 +63,23 @@ export type BrowserRenderFailureReason =
 	| 'final_url_rejected'
 	| 'unexpected_error';
 
-export type BrowserRenderOutcomeReason = BrowserRenderFailureReason | 'normal_path_recovered' | 'unknown';
+/** 描画できたのに救えなかった理由 */
+export type BrowserRenderUnrescuableReason = 'empty_head' | 'parse_failed' | 'no_summary' | 'thin_result' | 'no_rich_content';
+
+export type BrowserRenderOutcomeReason =
+	| BrowserRenderFailureReason
+	| BrowserRenderUnrescuableReason
+	| 'normal_path_recovered'
+	| 'unknown';
+
+/** 救えなかったときに、Worker が返した head の手がかり (head 本体と URL は出さない) */
+export interface BrowserRenderHeadSummary {
+	bytes: number;
+	/** `<title>` の先頭 80 文字 */
+	title: string;
+	/** head にあった og タグ (title・description・image のうち) */
+	og: string[];
+}
 
 export interface BrowserRenderOutcomeRecord {
 	trigger: BrowserRenderTrigger;
@@ -77,6 +93,8 @@ export interface BrowserRenderOutcomeRecord {
 	plugin?: string;
 	/** 直行中のホストで、通常の経路が戻ったかを先に確かめた要求 */
 	probe?: boolean;
+	/** 救えなかったときの head の手がかり */
+	head?: BrowserRenderHeadSummary;
 }
 
 export interface BrowserRenderResult {
@@ -468,13 +486,33 @@ export function markBrowserRenderHostNegative(
 }
 
 /**
+ * 取得エラー側 (`fetch_error`・`direct`) で初めて救えなかったときの見送り期間。
+ * WAF が一時的に別のページ (チャレンジ画面など) を返すことがあるため、1 回目だけ短くする
+ */
+export const BROWSER_RENDER_FETCH_ERROR_FIRST_UNRESCUABLE_TTL_MS = 60 * 60 * 1000;
+
+/** 救えなかった回数ごとの見送り期間。取得エラー側は 1 時間 → 1 日 → 4 日 → 16 日 → 30 日、thin は 1 日から */
+function unrescuableTtlMs(strikes: number, trigger: BrowserRenderTrigger): number {
+	const step = isFetchErrorSideTrigger(trigger) ? strikes - 1 : strikes;
+	if (step <= 0) return BROWSER_RENDER_FETCH_ERROR_FIRST_UNRESCUABLE_TTL_MS;
+	return Math.min(
+		DEFAULT_BROWSER_RENDER_NEGATIVE_TTL_MS * BROWSER_RENDER_UNRESCUABLE_TTL_FACTOR ** (step - 1),
+		MAX_BROWSER_RENDER_UNRESCUABLE_TTL_MS,
+	);
+}
+
+/**
  * 描画しても中身が取れなかったホストを外す。救えなかった回数に応じて TTL を伸ばし、ストアにも書く。
  * 戻り値は設定した TTL (ミリ秒)。
  *
  * 回数を増やすのは、前の段階的 TTL の期限が切れているときだけにする。同じホストの URL がキューに並んで
  * 続けて描画されたとき、1 回の事象で TTL の段階が 2 段進まないようにするため。
  */
-export function markBrowserRenderHostUnrescuable(hostname: string, nowMs = Date.now()): number {
+export function markBrowserRenderHostUnrescuable(
+	hostname: string,
+	nowMs = Date.now(),
+	trigger: BrowserRenderTrigger = 'thin',
+): number {
 	const key = normalizeHost(hostname);
 	if (key === '') return 0;
 	const existing = lookupNegativeRecord(key);
@@ -495,10 +533,7 @@ export function markBrowserRenderHostUnrescuable(hostname: string, nowMs = Date.
 		return existing.expiresAt - nowMs;
 	}
 	const strikes = (existing?.strikes ?? 0) + 1;
-	const ttlMs = Math.min(
-		DEFAULT_BROWSER_RENDER_NEGATIVE_TTL_MS * BROWSER_RENDER_UNRESCUABLE_TTL_FACTOR ** (strikes - 1),
-		MAX_BROWSER_RENDER_UNRESCUABLE_TTL_MS,
-	);
+	const ttlMs = unrescuableTtlMs(strikes, trigger);
 	const persisted: BrowserRenderNegativeRecord = {
 		expiresAt: Math.max(existing?.expiresAt ?? 0, nowMs + ttlMs),
 		strikes,

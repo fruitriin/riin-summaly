@@ -14,6 +14,7 @@ import summalyPlugin, { shouldRenderAfterFetchError, summaly } from '@/index.js'
 import type { CacheRecordingState } from '@/utils/domain-strategy-cache.js';
 import {
 	BROWSER_RENDER_FETCH_ERROR_MIN_INTERVAL_MS,
+	BROWSER_RENDER_FETCH_ERROR_FIRST_UNRESCUABLE_TTL_MS,
 	BROWSER_RENDER_FETCH_ERROR_WINDOW_MS,
 	DEFAULT_BROWSER_RENDER_FAILURE_NEGATIVE_TTL_MS,
 	DEFAULT_BROWSER_RENDER_MAX_RESPONSE_BYTES,
@@ -764,6 +765,86 @@ describe('fetchBrowserRenderHead & summaly integration', () => {
 		expect(hits).toBe(5);
 	});
 
+	test('summaly() 統合: 取得エラー側の救済では元のホストに favicon の HEAD・oEmbed を送らず、thin では送る', async () => {
+		process.env.SUMMALY_ALLOW_PRIVATE_IP = 'true';
+
+		const workerUrl = await listenHttp((req, res) => {
+			void readRequestBody(req).then((rawBody) => {
+				res.writeHead(200, { 'content-type': 'application/json' });
+				res.end(JSON.stringify({
+					status: 200,
+					final_url: readTargetUrlFromBody(rawBody),
+					head_html: '<head><meta property="og:title" content="Rendered"><meta property="og:description" content="Desc">'
+						+ '<link rel="icon" href="/icon.png"><link rel="alternate" type="application/json+oembed" href="/oembed.json"></head>',
+					browser_ms: 1000,
+				}));
+			});
+		});
+		const auxPaths: string[] = [];
+		const originUrl = await listenHttps((req, res) => {
+			if (req.url === '/icon.png' || req.url?.startsWith('/oembed')) {
+				auxPaths.push(req.url);
+				res.writeHead(404).end();
+				return;
+			}
+			if (req.url === '/blocked') {
+				res.writeHead(403, { 'content-type': 'text/html' }).end('forbidden');
+				return;
+			}
+			res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+			res.end('<html><head><title>127.0.0.1</title></head><body></body></html>');
+		});
+		const cfg = makeConfig(workerUrl);
+
+		recordBrowserRenderFetchError('127.0.0.1', Date.now() - BROWSER_RENDER_FETCH_ERROR_MIN_INTERVAL_MS - 1000);
+		const rescued = await summaly(`${originUrl}/blocked`, { followRedirects: false, browserRender: cfg });
+		expect(rescued.title).toBe('Rendered');
+		// 宣言された favicon は検証せずに使う
+		expect(rescued.icon).toBe(`${originUrl}/icon.png`);
+		expect(auxPaths).toEqual([]);
+
+		resetBrowserRenderState();
+		await summaly(`${originUrl}/thin`, { followRedirects: false, browserRender: cfg });
+		expect(auxPaths).toContain('/icon.png');
+		expect(auxPaths.some(p => p.startsWith('/oembed'))).toBe(true);
+	});
+
+	test('summaly() 統合: 取得エラー側で救えなかったら、理由と head の手がかりを記録し、最初の見送りは 1 時間', async () => {
+		process.env.SUMMALY_ALLOW_PRIVATE_IP = 'true';
+
+		const workerUrl = await listenHttp((req, res) => {
+			void readRequestBody(req).then((rawBody) => {
+				res.writeHead(200, { 'content-type': 'application/json' });
+				res.end(JSON.stringify({
+					status: 200,
+					final_url: readTargetUrlFromBody(rawBody),
+					head_html: '<head><title>  Just a\n moment...  </title><meta property="og:title" content="Challenge"></head>',
+					browser_ms: 343,
+				}));
+			});
+		});
+		const originUrl = await listenHttps((_req, res) => {
+			res.writeHead(403, { 'content-type': 'text/html' }).end('forbidden');
+		});
+		const cfg = makeConfig(workerUrl);
+
+		const t0 = Date.now();
+		recordBrowserRenderFetchError('127.0.0.1', t0 - BROWSER_RENDER_FETCH_ERROR_MIN_INTERVAL_MS - 1000);
+		const rec: CacheRecordingState = {};
+		await expect(summaly(`${originUrl}/blocked`, { followRedirects: false, browserRender: cfg, _cacheRecording: rec })).rejects.toThrow();
+		expect(rec.browserRender).toMatchObject({
+			trigger: 'fetch_error',
+			outcome: 'unrescuable',
+			reason: 'no_rich_content',
+			browserMs: 343,
+			head: { title: 'Just a moment...', og: ['title'] },
+		});
+		expect(rec.browserRender?.head?.bytes).toBeGreaterThan(0);
+
+		expect(isBrowserRenderHostNegative('127.0.0.1', t0 + BROWSER_RENDER_FETCH_ERROR_FIRST_UNRESCUABLE_TTL_MS - 5_000)).toBe(true);
+		expect(isBrowserRenderHostNegative('127.0.0.1', Date.now() + BROWSER_RENDER_FETCH_ERROR_FIRST_UNRESCUABLE_TTL_MS + 1)).toBe(false);
+	});
+
 	test('summaly() 統合: 取得エラーは 2 回目から描画・救済後は 1 回目から描画・確定エラーや title のみは非救援', async () => {
 		process.env.SUMMALY_ALLOW_PRIVATE_IP = 'true';
 
@@ -1064,9 +1145,12 @@ describe('fetchBrowserRenderHead & summaly integration', () => {
 		let workerHits = 0;
 		let workerMode: 'thin' | 'rich' = 'thin';
 		let activeIconPath = '/slow-icon-thin.png';
+		// 取得エラー側は favicon の HEAD を送らないので、Worker の応答を止めて判定を保留させる
+		let gateWorker = false;
 		const workerUrl = await listenHttp((req, res) => {
 			workerHits++;
-			void readRequestBody(req).then((rawBody) => {
+			const gate = gateWorker ? (iconRequested(), releaseIconP) : Promise.resolve();
+			void Promise.all([readRequestBody(req), gate]).then(([rawBody]) => {
 				const target = readTargetUrlFromBody(rawBody);
 				res.writeHead(200, { 'content-type': 'application/json' });
 				res.end(JSON.stringify({
@@ -1119,6 +1203,7 @@ describe('fetchBrowserRenderHead & summaly integration', () => {
 		iconRequestedP = new Promise<void>((r) => { iconRequested = r; });
 		releaseIconP = new Promise<void>((r) => { releaseIcon = r; });
 		recordBrowserRenderFetchError('127.0.0.1', Date.now() - BROWSER_RENDER_FETCH_ERROR_MIN_INTERVAL_MS - 1000);
+		gateWorker = true;
 		const pErr1 = summaly(`${originUrl}/err-a`, opts).catch(() => null);
 		await iconRequestedP;
 		expect(workerHits).toBe(1);
@@ -1128,6 +1213,7 @@ describe('fetchBrowserRenderHead & summaly integration', () => {
 		releaseIcon();
 		await Promise.all([pErr1, pErr2]);
 		expect(workerHits).toBe(1);
+		gateWorker = false;
 
 		// 3) 救えた場合: 2 件目も描画して救済される
 		resetBrowserRenderState();
@@ -1393,8 +1479,10 @@ describe('fetchBrowserRenderHead & summaly integration', () => {
 		expect(recUnrescuable.browserRender).toEqual({
 			trigger: 'thin',
 			outcome: 'unrescuable',
+			reason: 'thin_result',
 			status: 200,
 			browserMs: 111,
+			head: { bytes: 37, title: '127.0.0.1', og: [] },
 		});
 
 		// 3) negative_host (直前の unrescuable で外れている)
@@ -1630,8 +1718,9 @@ describe('fetchBrowserRenderHead & summaly integration', () => {
 		const capturedSigs: string[] = [];
 		let workerHits = 0;
 		let workerDelayMs = 0;
-		let workerMode: 'ok' | '502' = 'ok';
+		let workerMode: 'ok' | '502' | 'challenge' = 'ok';
 		const headHtmlPayload = '<head><meta property="og:title" content="Fastify Rescued"><meta property="og:description" content="Desc"></head>';
+		const challengeHeadHtml = '<head><title>127.0.0.1</title></head>';
 		const workerUrl = await listenHttp((req, res) => {
 			workerHits++;
 			const sigHeader = req.headers['x-summaly-sig'];
@@ -1648,7 +1737,7 @@ describe('fetchBrowserRenderHead & summaly integration', () => {
 					res.end(JSON.stringify({
 						status: 200,
 						final_url: target,
-						head_html: headHtmlPayload,
+						head_html: workerMode === 'challenge' ? challengeHeadHtml : headHtmlPayload,
 						browser_ms: 456,
 					}));
 				}, workerDelayMs);
@@ -1776,6 +1865,23 @@ describe('fetchBrowserRenderHead & summaly integration', () => {
 				status: 502,
 				error: 'browser_render_failed',
 			});
+
+			// 5b) 救えなかったときは理由と head の手がかりを出す (head 本体は出さない)
+			resetBrowserRenderState();
+			logCalls.length = 0;
+			workerMode = 'challenge';
+			await app.inject({ method: 'GET', url: '/', query: { url: `${originUrl}/fastify-challenge` } });
+			const brLogsChallenge = logCalls.filter(c => c.msg === 'browser render');
+			expect(brLogsChallenge).toHaveLength(1);
+			expect(brLogsChallenge[0].data.browser_render).toEqual({
+				trigger: 'thin',
+				outcome: 'unrescuable',
+				reason: 'thin_result',
+				status: 200,
+				browser_ms: 456,
+				head: { bytes: challengeHeadHtml.length, title: '127.0.0.1', og: [] },
+			});
+			expect(JSON.stringify(brLogsChallenge[0].data)).not.toContain('<head>');
 
 			// 6) inFlightDedup: true (既定) では後続の同一 URL 要求はログを出さない (1 行だけ)
 			resetBrowserRenderState();

@@ -171,6 +171,13 @@ export function isThumbnailableIcon(icon: { href: string; contentType: string | 
 
 export type GeneralScrapingOptions = {
 	lang?: string | null;
+
+	/**
+	 * 元のホストへの補助の要求 (favicon の HEAD・oEmbed の取得) を送らない。
+	 * Browser Run が返した head を、元のホストが弾いている前提で解析するときに使う。favicon は宣言されたものだけを未検証で使う
+	 * @internal
+	 */
+	skipOriginAuxRequests?: boolean;
 	userAgent?: string;
 
 	/**
@@ -496,10 +503,15 @@ export async function parseGeneral(
 		}
 		: undefined;
 
+	const skipAux = opts?.skipOriginAuxRequests === true;
 	const getIcon = async (): Promise<{ href: string; contentType: string | undefined } | null> => {
 		const target = tryResolveUrl(favicon, url.href);
 		if (target == null) {
 			return null;
+		}
+		if (skipAux) {
+			const declared = linkByRel.get('shortcut icon') || linkByRel.get('icon');
+			return declared ? { href: target, contentType: undefined } : null;
 		}
 		const fetchIcon = async (): Promise<IconFetchResult> => {
 			try {
@@ -524,7 +536,7 @@ export async function parseGeneral(
 
 	const [icon, oEmbed] = await Promise.all([
 		getIcon(),
-		getOEmbedPlayer(oEmbedHref, url.href, auxReqOpts),
+		skipAux ? Promise.resolve(null) : getOEmbedPlayer(oEmbedHref, url.href, auxReqOpts),
 	]);
 
 	// Clean up the title

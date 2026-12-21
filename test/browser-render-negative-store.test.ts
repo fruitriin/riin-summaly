@@ -65,6 +65,25 @@ describe('Browser Run のネガティブキャッシュ', () => {
 		expect(markBrowserRenderHostUnrescuable('example.com', t3 + 30 * DAY)).toBe(MAX_BROWSER_RENDER_UNRESCUABLE_TTL_MS);
 	});
 
+	test('取得エラー側 (fetch_error・direct) で救えなかったときは 1 時間 → 1 日 → 4 日 → 16 日 → 30 日と伸びる', () => {
+		const HOUR = 60 * 60 * 1000;
+		for (const trigger of ['fetch_error', 'direct'] as const) {
+			const host = `${trigger}.example.com`;
+			let t = 1_000_000;
+			const ttls: number[] = [];
+			for (let i = 0; i < 6; i++) {
+				const ttl = markBrowserRenderHostUnrescuable(host, t, trigger);
+				ttls.push(ttl);
+				t += ttl;
+			}
+			expect(ttls).toEqual([HOUR, DAY, 4 * DAY, 16 * DAY, MAX_BROWSER_RENDER_UNRESCUABLE_TTL_MS, MAX_BROWSER_RENDER_UNRESCUABLE_TTL_MS]);
+		}
+		// thin で 1 回救えなかったホストが取得エラー側で救えなかったら、1 日 (2 段目) になる
+		const t0 = 1_000_000;
+		expect(markBrowserRenderHostUnrescuable('mixed.example.com', t0, 'thin')).toBe(DAY);
+		expect(markBrowserRenderHostUnrescuable('mixed.example.com', t0 + DAY, 'fetch_error')).toBe(DAY);
+	});
+
 	test('期限内に続けて救えなかった (キューに並んだ同じホストの URL) ときは、回数も期限も進めない', () => {
 		const t0 = 1_000_000;
 		expect(markBrowserRenderHostUnrescuable('example.com', t0)).toBe(DAY);

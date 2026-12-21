@@ -14,6 +14,8 @@ import {
 	DEFAULT_BROWSER_RENDER_MAX_QUEUE_WAIT_MS,
 	fetchBrowserRenderHead,
 	markBrowserRenderHostUnrescuable,
+	type BrowserRenderHeadSummary,
+	type BrowserRenderUnrescuableReason,
 	clearBrowserRenderNegativeStore,
 	isBrowserRenderFetchErrorEnabled,
 	isBrowserRenderHostNegative,
@@ -622,6 +624,22 @@ function hasRichContent(result: SummalyResult): boolean {
 	return result.player.url != null;
 }
 
+/** 救えなかった head の手がかり。WAF のチャレンジ画面などが返ったかを本番のログで見分けるため */
+function summarizeRenderedHead(headHtml: string): BrowserRenderHeadSummary {
+	let title = '';
+	const og: string[] = [];
+	try {
+		const $ = cheerio.load(headHtml);
+		title = $('title').first().text().replace(/\s+/g, ' ').trim().slice(0, 80);
+		for (const name of ['title', 'description', 'image']) {
+			if ($(`meta[property="og:${name}"]`).attr('content')) og.push(name);
+		}
+	} catch {
+		// 手がかりが取れなくても判定には影響しない
+	}
+	return { bytes: Buffer.byteLength(headHtml, 'utf8'), title, og };
+}
+
 interface BrowserRenderAttemptResult {
 	result: SummalyResult | null;
 	record: BrowserRenderOutcomeRecord;
@@ -727,19 +745,23 @@ async function tryBrowserRenderFallback(
 					};
 				}
 
-				const unrescuableAttempt: BrowserRenderAttemptResult = {
-					result: null,
-					record: {
-						trigger,
-						outcome: 'unrescuable',
-						status: rendered.status,
-						browserMs: rendered.browserMs,
-					},
+				const unrescuable = (reason: BrowserRenderUnrescuableReason): BrowserRenderAttemptResult => {
+					markBrowserRenderHostUnrescuable(parsedUrl.hostname, Date.now(), trigger);
+					return {
+						result: null,
+						record: {
+							trigger,
+							outcome: 'unrescuable',
+							reason,
+							status: rendered.status,
+							browserMs: rendered.browserMs,
+							head: summarizeRenderedHead(rendered.headHtml),
+						},
+					};
 				};
 
 				if (rendered.headHtml.trim() === '') {
-					markBrowserRenderHostUnrescuable(parsedUrl.hostname);
-					return unrescuableAttempt;
+					return unrescuable('empty_head');
 				}
 
 				let renderedSummary: Awaited<ReturnType<typeof general>>;
@@ -753,24 +775,28 @@ async function tryBrowserRenderFallback(
 							url: rendered.finalUrl,
 						},
 					} as unknown as Parameters<typeof parseGeneral>[1];
-					renderedSummary = await parseGeneral(new URL(rendered.finalUrl), syntheticRes, scrapingOptions);
+					// 取得エラー側では元のホストが弾いている前提なので、favicon の HEAD と oEmbed の取得を送らない
+					renderedSummary = await parseGeneral(new URL(rendered.finalUrl), syntheticRes, {
+						...scrapingOptions,
+						skipOriginAuxRequests: fetchErrorSide,
+					});
 				} catch {
-					markBrowserRenderHostUnrescuable(parsedUrl.hostname);
-					return unrescuableAttempt;
+					return unrescuable('parse_failed');
 				}
 
 				if (renderedSummary == null) {
-					markBrowserRenderHostUnrescuable(parsedUrl.hostname);
-					return unrescuableAttempt;
+					return unrescuable('no_summary');
 				}
 
 				sanitizeSummaryUrls(renderedSummary);
 				const renderedResult = Object.assign(renderedSummary, {
 					url: actualUrl,
 				});
-				if (isThinSummary(renderedResult) || (fetchErrorSide && !hasRichContent(renderedResult))) {
-					markBrowserRenderHostUnrescuable(parsedUrl.hostname);
-					return unrescuableAttempt;
+				if (isThinSummary(renderedResult)) {
+					return unrescuable('thin_result');
+				}
+				if (fetchErrorSide && !hasRichContent(renderedResult)) {
+					return unrescuable('no_rich_content');
 				}
 				recordBrowserRenderRescue(parsedUrl.hostname, trigger);
 				return {
@@ -1006,6 +1032,7 @@ function logBrowserRenderIfAttempted(
 				...(br.shared === true ? { shared: true } : {}),
 				...(br.plugin !== undefined ? { plugin: br.plugin } : {}),
 				...(br.probe === true ? { probe: true } : {}),
+				...(br.head !== undefined ? { head: br.head } : {}),
 			},
 			url: sanitizeUrlForLog(url),
 		},
