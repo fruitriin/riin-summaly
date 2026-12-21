@@ -46,3 +46,13 @@
 ## 運用者の作業
 
 summaly 本体の更新と再起動だけ。Worker・設定・SQLite の変更はない。反映後、Browser Run の見送りの理由の件数を info ログから数える。
+
+## 完了状況（2026-12-21）
+
+- 実装: Antigravity（2ffd0d5・6b41a0f・47acdb5・f3889d3）、レビューとマージ: Claude
+- Fastify モードで、Browser Run の判定に入った要求ごとに info ログ 'browser render' を 1 行出す。browser_render に trigger・outcome・reason・status・browser_ms・error・shared、url は sanitizeUrlForLog を通す
+- outcome は rescued / unrescuable / failed / skipped の 4 種類。r1 では Worker を呼んで失敗した場合も skipped だったため、r2 で BrowserRenderFailureLog.workerCalled を足して failed に分けた（Worker を呼んだ回数を outcome から数えられる。Worker の 429 と事前判定の rate_limited も分かれる）
+- recordBrowserRenderFetchError は { allow, reason }、canAttemptRender は理由または null を返す形に変えた。reason は文字列リテラルの union 型
+- 公開 export は不変（_cacheRecording は @internal のまま）
+- 対応しなかったこと: ログの量（ネガティブキャッシュ中のホストでも thin の MISS ごとに negative_host が出る。多すぎれば運用で debug に下げる）、重複排除のテストのタイミング依存
+- レビュー記録: .claude/logs/review-phase24.7-r1.md（REQUEST_CHANGES、Low のみ）、r2.md（APPROVE）
