@@ -1793,4 +1793,222 @@ describe('fetchBrowserRenderHead & summaly integration', () => {
 			await disabledApp.close();
 		}
 	});
+
+	test('summaly(): browserRenderOnFetchError を宣言したプラグインだけ、WAF 系の取得エラーで描画し plugin 名を記録する', async () => {
+		process.env.SUMMALY_ALLOW_PRIVATE_IP = 'true';
+
+		let workerHits = 0;
+		let workerHeadHtml = '<head><meta property="og:title" content="Plugin Rescued"><meta property="og:description" content="Plugin desc"></head>';
+		const workerUrl = await listenHttp((req, res) => {
+			workerHits++;
+			void readRequestBody(req).then((rawBody) => {
+				setTimeout(() => {
+					res.writeHead(200, { 'content-type': 'application/json' });
+					res.end(JSON.stringify({
+						status: 200,
+						final_url: readTargetUrlFromBody(rawBody),
+						head_html: workerHeadHtml,
+						browser_ms: 700,
+					}));
+				}, 30);
+			});
+		});
+		const cfg = makeConfig(workerUrl);
+
+		let pluginError: () => Error = () => new StatusError('403 Forbidden', 403);
+		let returnNull = false;
+		const onPlugin = {
+			name: 'waf-plugin',
+			browserRenderOnFetchError: true,
+			test: (u: URL) => u.pathname.startsWith('/on'),
+			summarize: async () => {
+				if (returnNull) return null;
+				throw pluginError();
+			},
+		};
+		const offPlugin = {
+			name: 'plain-plugin',
+			test: (u: URL) => u.pathname.startsWith('/off'),
+			summarize: async () => {
+				throw new StatusError('403 Forbidden', 403);
+			},
+		};
+		const nonamePlugin = {
+			browserRenderOnFetchError: true,
+			test: (u: URL) => u.pathname.startsWith('/noname'),
+			summarize: async () => {
+				throw new StatusError('403 Forbidden', 403);
+			},
+		};
+		const plugins = [onPlugin, offPlugin, nonamePlugin];
+		const base = 'https://127.0.0.1:9';
+		const run = (path: string, rec?: CacheRecordingState) => summaly(`${base}${path}`, {
+			followRedirects: false,
+			browserRender: cfg,
+			plugins,
+			...(rec !== undefined ? { _cacheRecording: rec } : {}),
+		});
+
+		// 宣言なしのプラグインは、ホストが救済済みでも描画しない
+		clearBrowserRenderHostStrikes('127.0.0.1');
+		recordBrowserRenderFetchError('127.0.0.1', Date.now() - BROWSER_RENDER_FETCH_ERROR_MIN_INTERVAL_MS - 1000);
+		const offRec: CacheRecordingState = {};
+		await expect(run('/off', offRec)).rejects.toThrow('403');
+		expect(workerHits).toBe(0);
+		expect(offRec.browserRender).toBeUndefined();
+
+		// 宣言ありのプラグインは 1 回目では描画せず、2 回目 (10 分後) に描画して救う
+		resetBrowserRenderState();
+		const firstRec: CacheRecordingState = {};
+		await expect(run('/on/1', firstRec)).rejects.toThrow('403');
+		expect(workerHits).toBe(0);
+		expect(firstRec.browserRender).toEqual({
+			trigger: 'fetch_error',
+			outcome: 'skipped',
+			reason: 'fetch_error_first',
+			plugin: 'waf-plugin',
+		});
+
+		resetBrowserRenderState();
+		recordBrowserRenderFetchError('127.0.0.1', Date.now() - BROWSER_RENDER_FETCH_ERROR_MIN_INTERVAL_MS - 1000);
+		const rescuedRec: CacheRecordingState = {};
+		const rescued = await run('/on/2', rescuedRec);
+		expect(workerHits).toBe(1);
+		expect(rescued.title).toBe('Plugin Rescued');
+		expect(rescued.description).toBe('Plugin desc');
+		expect(rescued.url).toBe(`${base}/on/2`);
+		expect(rescuedRec.browserRender).toEqual({
+			trigger: 'fetch_error',
+			outcome: 'rescued',
+			status: 200,
+			browserMs: 700,
+			plugin: 'waf-plugin',
+		});
+
+		// 確定的な失敗 (404・410)・許可リスト外 (429)・null (failed summarize) では描画しない
+		for (const make of [
+			() => new StatusError('404 Not Found', 404),
+			() => new StatusError('410 Gone', 410),
+			() => new StatusError('429 Too Many Requests', 429),
+		]) {
+			pluginError = make;
+			await expect(run('/on/final')).rejects.toThrow();
+		}
+		pluginError = () => new StatusError('403 Forbidden', 403);
+		returnNull = true;
+		await expect(run('/on/null')).rejects.toThrow('failed summarize');
+		returnNull = false;
+		expect(workerHits).toBe(1);
+
+		// 名前のない外部プラグインは宣言どおり描画し、plugin 欄は付けない
+		const nonameRec: CacheRecordingState = {};
+		const nonameRescued = await run('/noname', nonameRec);
+		expect(nonameRescued.title).toBe('Plugin Rescued');
+		expect(workerHits).toBe(2);
+		expect(nonameRec.browserRender).toEqual({
+			trigger: 'fetch_error',
+			outcome: 'rescued',
+			status: 200,
+			browserMs: 700,
+		});
+
+		// 同じ URL の重複排除で共有した側にも、自分が一致したプラグイン名を付ける
+		const sharedUrl = `${base}/on/shared`;
+		const otherPlugin = { ...onPlugin, name: 'other-plugin' };
+		const recA: CacheRecordingState = {};
+		const recB: CacheRecordingState = {};
+		const [ra, rb] = await Promise.all([
+			summaly(sharedUrl, { followRedirects: false, browserRender: cfg, plugins: [onPlugin], _cacheRecording: recA }),
+			summaly(sharedUrl, { followRedirects: false, browserRender: cfg, plugins: [otherPlugin], _cacheRecording: recB }),
+		]);
+		expect(ra.title).toBe('Plugin Rescued');
+		expect(rb.title).toBe('Plugin Rescued');
+		expect(workerHits).toBe(3);
+		const records = [recA.browserRender, recB.browserRender];
+		expect(records.map(r => r?.plugin).sort()).toEqual(['other-plugin', 'waf-plugin']);
+		expect(records.filter(r => r?.shared === true)).toHaveLength(1);
+		expect(recA.browserRender?.plugin).toBe('waf-plugin');
+		expect(recB.browserRender?.plugin).toBe('other-plugin');
+
+		// 救えなかったらホストがネガティブキャッシュに入り、以後は Worker を呼ばない
+		workerHeadHtml = '<head><title>Access Denied</title></head>';
+		await expect(run('/on/denied')).rejects.toThrow('403');
+		expect(workerHits).toBe(4);
+		expect(isBrowserRenderHostNegative('127.0.0.1')).toBe(true);
+		const negRec: CacheRecordingState = {};
+		await expect(run('/on/after', negRec)).rejects.toThrow('403');
+		expect(workerHits).toBe(4);
+		expect(negRec.browserRender).toEqual({
+			trigger: 'fetch_error',
+			outcome: 'skipped',
+			reason: 'negative_host',
+			plugin: 'waf-plugin',
+		});
+	});
+
+	test('Fastify モード: プラグインの取得エラーを救えたとき summaly error を出さず、browser render に plugin を出す', async () => {
+		process.env.SUMMALY_ALLOW_PRIVATE_IP = 'true';
+		const logCalls: Array<{ level: string; data: Record<string, unknown>; msg?: string }> = [];
+		const recorder = (level: string) => (dataOrMsg: unknown, msg?: string) => {
+			const data = typeof dataOrMsg === 'object' && dataOrMsg !== null ? dataOrMsg as Record<string, unknown> : {};
+			logCalls.push({ level, data, msg });
+		};
+		const inst = {
+			level: 'info',
+			fatal: recorder('fatal'),
+			error: recorder('error'),
+			warn: recorder('warn'),
+			info: recorder('info'),
+			debug: recorder('debug'),
+			trace: recorder('trace'),
+			silent: () => {},
+			child: () => inst,
+		};
+
+		const workerUrl = await listenHttp((req, res) => {
+			void readRequestBody(req).then((rawBody) => {
+				res.writeHead(200, { 'content-type': 'application/json' });
+				res.end(JSON.stringify({
+					status: 200,
+					final_url: readTargetUrlFromBody(rawBody),
+					head_html: '<head><meta property="og:title" content="Logged"><meta property="og:description" content="Desc"></head>',
+					browser_ms: 321,
+				}));
+			});
+		});
+		const app = fastify({ loggerInstance: inst as unknown as FastifyBaseLogger });
+		await app.register(summalyPlugin, {
+			inFlightDedup: false,
+			inMemoryCache: false,
+			browserRender: makeConfig(workerUrl),
+			plugins: [{
+				name: 'waf-plugin',
+				browserRenderOnFetchError: true,
+				test: (u: URL) => u.pathname.startsWith('/plugin-log'),
+				summarize: async () => {
+					throw new StatusError('403 Forbidden', 403);
+				},
+			}],
+		});
+		try {
+			recordBrowserRenderFetchError('127.0.0.1', Date.now() - BROWSER_RENDER_FETCH_ERROR_MIN_INTERVAL_MS - 1000);
+			const res = await app.inject({ method: 'GET', url: '/', query: { url: 'https://127.0.0.1:9/plugin-log?q=secret' } });
+			expect(res.statusCode).toBe(200);
+			expect(logCalls.filter(c => c.msg === 'summaly error')).toHaveLength(0);
+			const brLogs = logCalls.filter(c => c.msg === 'browser render');
+			expect(brLogs).toHaveLength(1);
+			expect(brLogs[0].data).toEqual({
+				browser_render: {
+					trigger: 'fetch_error',
+					outcome: 'rescued',
+					status: 200,
+					browser_ms: 321,
+					plugin: 'waf-plugin',
+				},
+				url: 'https://127.0.0.1:9/plugin-log',
+			});
+		} finally {
+			await app.close();
+		}
+	});
 });

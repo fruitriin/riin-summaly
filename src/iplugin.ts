@@ -27,6 +27,18 @@ export interface SummalyPlugin {
 	skipRedirectResolution?: boolean;
 
 	/**
+	 * `summarize` が WAF 系の取得エラー (bot block・タイムアウト・接続断) で終わったとき、
+	 * Browser Run (`browserRender` 設定) で元のページを描画し直すかどうか。省略時は `false`。
+	 *
+	 * 救えた結果はプラグインの結果ではなく、汎用パス (`parseGeneral`) の結果になる
+	 * (player などプラグイン固有の欄は付かない)。救えなかったホストは Browser Run のネガティブキャッシュに入る。
+	 *
+	 * NSFW の制御 (`sensitive`・カード抑制) を持つプラグインや、URL ごとに救える・救えないが混ざるホストでは
+	 * 有効にしないこと。採用の基準は docs/Plugins.md を参照。
+	 */
+	browserRenderOnFetchError?: boolean;
+
+	/**
 	 * **`/embed` エンドポイント用 HTML 生成**。
 	 *
 	 * 実装すると summaly Fastify モードが `GET /embed?url=<URL>` にマッチした URL に対して、

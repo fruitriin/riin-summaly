@@ -66,6 +66,8 @@ export interface BrowserRenderOutcomeRecord {
 	browserMs?: number;
 	error?: string;
 	shared?: boolean;
+	/** 一致したプラグインの名前。一致なし、または名前のない外部プラグインなら付けない */
+	plugin?: string;
 }
 
 export interface BrowserRenderResult {

@@ -637,6 +637,11 @@ function recordBrowserRenderOutcome(
 	recState.browserRender = record;
 }
 
+/** 重複排除で共有した結果にも、共有元ではなく自分が一致したプラグイン名を付ける */
+function withPluginName(record: BrowserRenderOutcomeRecord, pluginName: string | undefined): BrowserRenderOutcomeRecord {
+	return pluginName !== undefined && pluginName !== '' ? { ...record, plugin: pluginName } : record;
+}
+
 function cloneSummalyResult(result: SummalyResult): SummalyResult {
 	return {
 		...result,
@@ -655,6 +660,7 @@ async function tryBrowserRenderFallback(
 	scrapingOptions: GeneralScrapingOptions,
 	afterFetchError = false,
 	cacheRecording?: CacheRecordingState,
+	pluginName?: string,
 ): Promise<SummalyResult | null> {
 	if (!cfg.enabled || cfg.secret === '' || cfg.url === '') return null;
 	if (afterFetchError && !isBrowserRenderFetchErrorEnabled(cfg)) return null;
@@ -664,7 +670,7 @@ async function tryBrowserRenderFallback(
 	const existingInFlight = inFlightBrowserRenderByKey.get(inFlightKey);
 	if (existingInFlight !== undefined) {
 		const sharedAttempt = await existingInFlight;
-		recordBrowserRenderOutcome(cacheRecording, { ...sharedAttempt.record, shared: true });
+		recordBrowserRenderOutcome(cacheRecording, withPluginName({ ...sharedAttempt.record, shared: true }, pluginName));
 		return sharedAttempt.result == null ? null : cloneSummalyResult(sharedAttempt.result);
 	}
 
@@ -778,7 +784,7 @@ async function tryBrowserRenderFallback(
 	inFlightBrowserRenderByKey.set(inFlightKey, task);
 	try {
 		const attempt = await task;
-		recordBrowserRenderOutcome(cacheRecording, { ...attempt.record });
+		recordBrowserRenderOutcome(cacheRecording, withPluginName({ ...attempt.record }, pluginName));
 		return attempt.result == null ? null : cloneSummalyResult(attempt.result);
 	} finally {
 		if (inFlightBrowserRenderByKey.get(inFlightKey) === task) {
@@ -851,9 +857,16 @@ export const summaly = async (url: string, options?: SummalyOptions): Promise<Su
 		// cache.recordFailure を呼び出してから再 throw する。HTTP 完全失敗 (cache hit fail + cascade fail) は
 		// ここに到達するため、N 連続失敗で entry が破棄される動線が成立する。
 		recordCacheFailure(cacheRecording);
-		// 全経路が失敗したときも、確定的な失敗でなければ Browser Run で描画し直す (fail mode J の SPA を救うため)
-		if (!match && opts.browserRender?.enabled === true && shouldRenderAfterFetchError(err)) {
-			const rescued = await tryBrowserRenderFallback(actualUrl, _url, opts.browserRender, scrapingOptions, true, cacheRecording);
+		// 全経路が失敗したときも、確定的な失敗でなければ Browser Run で描画し直す (fail mode J の SPA を救うため)。
+		// プラグインの URL は、プラグインが `browserRenderOnFetchError` を宣言したときだけ対象にする
+		if (
+			(!match || match.browserRenderOnFetchError === true)
+			&& opts.browserRender?.enabled === true
+			&& shouldRenderAfterFetchError(err)
+		) {
+			const rescued = await tryBrowserRenderFallback(
+				actualUrl, _url, opts.browserRender, scrapingOptions, true, cacheRecording, match?.name,
+			);
 			if (rescued != null) {
 				return rescued;
 			}
@@ -956,6 +969,7 @@ function logBrowserRenderIfAttempted(
 				...(br.browserMs !== undefined ? { browser_ms: br.browserMs } : {}),
 				...(br.error !== undefined ? { error: br.error } : {}),
 				...(br.shared === true ? { shared: true } : {}),
+				...(br.plugin !== undefined ? { plugin: br.plugin } : {}),
 			},
 			url: sanitizeUrlForLog(url),
 		},
