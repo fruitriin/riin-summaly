@@ -83,6 +83,9 @@ describe('Browser Run のネガティブキャッシュ', () => {
 			strikes: 0,
 			firstErrorAt: null,
 			rescuedAt: t0 + 1000,
+			rescueStreak: 0,
+			directSince: null,
+			normalProbeAt: null,
 		});
 		expect(markBrowserRenderHostUnrescuable('example.com', t0 + DAY)).toBe(DAY);
 	});
@@ -117,6 +120,9 @@ describe('Browser Run のネガティブキャッシュ', () => {
 			strikes: 0,
 			firstErrorAt: null,
 			rescuedAt: t0 + 10 * DAY,
+			rescueStreak: 0,
+			directSince: null,
+			normalProbeAt: null,
 		});
 		expect(markBrowserRenderHostUnrescuable('example.com', t0 + 10 * DAY)).toBe(DAY);
 	});
@@ -144,7 +150,7 @@ describe('Browser Run のネガティブキャッシュ', () => {
 		const path = tempDbPath();
 		const l2 = await SqliteSummaryCache.open({ path });
 		const store = await openStore(path);
-		store.put('example.com', { expiresAt: Date.now() + DAY, strikes: 1, firstErrorAt: null, rescuedAt: null });
+		store.put('example.com', { expiresAt: Date.now() + DAY, strikes: 1, firstErrorAt: null, rescuedAt: null, rescueStreak: 0, directSince: null, normalProbeAt: null });
 		l2.close();
 		store.close();
 
@@ -157,7 +163,7 @@ describe('Browser Run のネガティブキャッシュ', () => {
 
 	test('開けないパスでは何もしないストアになり、例外を投げない', async () => {
 		const store = await openStore('/nonexistent-dir-for-summaly-test/cache.sqlite');
-		store.put('example.com', { expiresAt: 1, strikes: 1, firstErrorAt: null, rescuedAt: null });
+		store.put('example.com', { expiresAt: 1, strikes: 1, firstErrorAt: null, rescuedAt: null, rescueStreak: 0, directSince: null, normalProbeAt: null });
 		expect(store.get('example.com')).toBeNull();
 	});
 
@@ -182,7 +188,7 @@ describe('Browser Run のネガティブキャッシュ', () => {
 		expect(store.get('example.com')?.strikes).toBe(1);
 	});
 
-	test('v1 テーブルを v2 へ移行して v1 を削除し、PRAGMA user_version を変更しない', async () => {
+	test('v1 テーブルを v3 へ移行して v1 を削除し、PRAGMA user_version を変更しない', async () => {
 		const path = tempDbPath();
 		const l2 = await SqliteSummaryCache.open({ path });
 		l2.close();
@@ -207,6 +213,9 @@ describe('Browser Run のネガティブキャッシュ', () => {
 			strikes: 2,
 			firstErrorAt: null,
 			rescuedAt: null,
+			rescueStreak: 0,
+			directSince: null,
+			normalProbeAt: null,
 		});
 		store.close();
 
@@ -245,9 +254,9 @@ describe('Browser Run のネガティブキャッシュ', () => {
 		const now = 200 * DAY;
 		const old = now - 100 * DAY;
 		const initial = await openStore(path, now);
-		initial.put('all-old.example.com', { expiresAt: old, strikes: 1, firstErrorAt: old, rescuedAt: old }, old);
-		initial.put('recent-first.example.com', { expiresAt: old, strikes: 0, firstErrorAt: now - 3 * DAY, rescuedAt: null }, old);
-		initial.put('recent-rescued.example.com', { expiresAt: old, strikes: 0, firstErrorAt: null, rescuedAt: now - 30 * DAY }, old);
+		initial.put('all-old.example.com', { expiresAt: old, strikes: 1, firstErrorAt: old, rescuedAt: old, rescueStreak: 0, directSince: null, normalProbeAt: null }, old);
+		initial.put('recent-first.example.com', { expiresAt: old, strikes: 0, firstErrorAt: now - 3 * DAY, rescuedAt: null, rescueStreak: 0, directSince: null, normalProbeAt: null }, old);
+		initial.put('recent-rescued.example.com', { expiresAt: old, strikes: 0, firstErrorAt: null, rescuedAt: now - 30 * DAY, rescueStreak: 0, directSince: null, normalProbeAt: null }, old);
 		initial.close();
 
 		const reopened = await openStore(path, now);

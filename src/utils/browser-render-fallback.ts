@@ -16,7 +16,14 @@ export interface BrowserRenderConfig {
 	fetchErrorDailyBrowserSeconds?: number;
 }
 
-export type BrowserRenderTrigger = 'thin' | 'fetch_error';
+/**
+ * `thin`: 通常の経路の結果が薄かった / `fetch_error`: 通常の経路が取得エラーで終わった /
+ * `direct`: 安定して救えるホストで、通常の経路を試さずに描画した (予算は取得エラー側から使う)
+ */
+export type BrowserRenderTrigger = 'thin' | 'fetch_error' | 'direct';
+
+/** 直行するか、直行中に通常の経路を先に試すか (`probe`)、どちらでもないか */
+export type BrowserRenderDirectMode = 'direct' | 'probe' | 'none';
 
 export type BrowserRenderOutcome = 'rescued' | 'unrescuable' | 'failed' | 'skipped';
 
@@ -56,7 +63,7 @@ export type BrowserRenderFailureReason =
 	| 'final_url_rejected'
 	| 'unexpected_error';
 
-export type BrowserRenderOutcomeReason = BrowserRenderFailureReason | 'unknown';
+export type BrowserRenderOutcomeReason = BrowserRenderFailureReason | 'normal_path_recovered' | 'unknown';
 
 export interface BrowserRenderOutcomeRecord {
 	trigger: BrowserRenderTrigger;
@@ -68,6 +75,8 @@ export interface BrowserRenderOutcomeRecord {
 	shared?: boolean;
 	/** 一致したプラグインの名前。一致なし、または名前のない外部プラグインなら付けない */
 	plugin?: string;
+	/** 直行中のホストで、通常の経路が戻ったかを先に確かめた要求 */
+	probe?: boolean;
 }
 
 export interface BrowserRenderResult {
@@ -107,6 +116,10 @@ export const MAX_BROWSER_RENDER_UNRESCUABLE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 export const DEFAULT_BROWSER_RENDER_FAILURE_NEGATIVE_TTL_MS = 10 * 60 * 1000;
 export const DEFAULT_BROWSER_RENDER_MAX_RESPONSE_BYTES = 512 * 1024;
 export const DEFAULT_BROWSER_RENDER_MAX_QUEUE_WAIT_MS = 3_000;
+/** 取得エラーのあとの描画でこの回数続けて救えたら、Browser Run に直行する */
+export const BROWSER_RENDER_DIRECT_ENTER_STREAK = 2;
+/** 直行中でも、この間隔ごとに 1 件だけ通常の経路を先に試す */
+export const BROWSER_RENDER_DIRECT_PROBE_INTERVAL_MS = 24 * 60 * 60 * 1000;
 export const DEFAULT_BROWSER_RENDER_DNS_TIMEOUT_MS = 2_000;
 export const MAX_BROWSER_RENDER_QUEUE_DEPTH = 3;
 
@@ -157,6 +170,8 @@ interface CachedBrowserRenderNegativeRecord extends BrowserRenderNegativeRecord 
  * 次に救えなかったときの TTL の段階に使う。一時的な失敗の期限 (`tempExpiresAt`) はメモリ上だけ持ち、
  * 段階的 TTL (`expiresAt`) と分ける。件数は `MAX_NEGATIVE_CACHE_ENTRIES` で抑える。
  */
+const NO_DIRECT_STATE = { rescueStreak: 0, directSince: null, normalProbeAt: null } as const;
+
 const negativeHostCache = new Map<string, Readonly<CachedBrowserRenderNegativeRecord>>();
 let negativeStore: BrowserRenderNegativeStore | null = null;
 
@@ -214,12 +229,17 @@ export function resolveFetchErrorLimitMs(cfg: BrowserRenderConfig): number {
 	return seconds * 1000;
 }
 
+/** 取得エラー側の予算と段階的 TTL を使う trigger か (直行は取得エラーの代わりに描画するので同じ扱いにする) */
+function isFetchErrorSideTrigger(trigger: BrowserRenderTrigger): boolean {
+	return trigger !== 'thin';
+}
+
 function addDailyUsageMs(nowMs: number, trigger: BrowserRenderTrigger, ms: number): void {
 	if (!Number.isFinite(ms) || ms <= 0) return;
 	const rounded = Math.round(ms);
 	const usage = ensureDailyUsageCurrent(nowMs);
 	usage.usedMs += rounded;
-	if (trigger === 'fetch_error') {
+	if (isFetchErrorSideTrigger(trigger)) {
 		usage.fetchErrorUsedMs += rounded;
 	}
 }
@@ -250,7 +270,7 @@ function recordWorkerFailureNegative(
 	trigger: BrowserRenderTrigger,
 	isQuotaUnavailable = false,
 ): void {
-	if (!isQuotaUnavailable && trigger === 'fetch_error') {
+	if (!isQuotaUnavailable && isFetchErrorSideTrigger(trigger)) {
 		markBrowserRenderHostUnrescuable(hostname, nowMs);
 		return;
 	}
@@ -423,6 +443,9 @@ export function markBrowserRenderHostNegative(
 		strikes: existing?.strikes ?? 0,
 		firstErrorAt: existing?.firstErrorAt ?? null,
 		rescuedAt: existing?.rescuedAt ?? null,
+		rescueStreak: existing?.rescueStreak ?? 0,
+		directSince: existing?.directSince ?? null,
+		normalProbeAt: existing?.normalProbeAt ?? null,
 	});
 }
 
@@ -440,12 +463,13 @@ export function markBrowserRenderHostUnrescuable(hostname: string, nowMs = Date.
 	const stillActive = existing !== undefined && existing.strikes > 0 && nowMs < existing.expiresAt;
 	if (stillActive) {
 		// 1 プロセス内の通常の順序では通らず、SQLite の既存行に残った firstErrorAt を消すための防御
-		if (existing.firstErrorAt !== null) {
+		if (existing.firstErrorAt !== null || existing.rescueStreak !== 0 || existing.directSince !== null) {
 			const persisted: BrowserRenderNegativeRecord = {
 				expiresAt: existing.expiresAt,
 				strikes: existing.strikes,
 				firstErrorAt: null,
 				rescuedAt: existing.rescuedAt,
+				...NO_DIRECT_STATE,
 			};
 			rememberNegativeRecord(key, { ...persisted, tempExpiresAt: existing.tempExpiresAt });
 			negativeStore?.put(key, persisted, nowMs);
@@ -462,9 +486,11 @@ export function markBrowserRenderHostUnrescuable(hostname: string, nowMs = Date.
 		strikes,
 		firstErrorAt: null,
 		rescuedAt: existing?.rescuedAt ?? null,
+		...NO_DIRECT_STATE,
 	};
 	rememberNegativeRecord(key, { ...persisted, tempExpiresAt: existing?.tempExpiresAt ?? 0 });
 	negativeStore?.put(key, persisted, nowMs);
+	if (existing?.directSince != null) debugLog('direct render stopped: unrescuable');
 	debugLog('unrescuable host strikes=%d ttl_ms=%d', strikes, ttlMs);
 	return ttlMs;
 }
@@ -472,21 +498,87 @@ export function markBrowserRenderHostUnrescuable(hostname: string, nowMs = Date.
 /**
  * 描画で救えたホストの「救えなかった回数」を 0 に戻し、救済済み時刻を記録する。
  * 期限は残す: 同じホストのほかの URL が並行して救えなかった場合に、その期限まで消して描画を再開しないため。
+ *
+ * 取得エラー側の描画 (`fetch_error`・`direct`) で救えたときは続けて救えた回数を増やし、
+ * `BROWSER_RENDER_DIRECT_ENTER_STREAK` に届いたら直行を始める。thin のあとの描画は回数を変えない。
  */
-export function clearBrowserRenderHostStrikes(hostname: string, nowMs = Date.now()): void {
+export function recordBrowserRenderRescue(hostname: string, trigger: BrowserRenderTrigger, nowMs = Date.now()): void {
 	const key = normalizeHost(hostname);
 	if (key === '') return;
 	const existing = lookupNegativeRecord(key);
 	const expiresAt = existing !== undefined && nowMs < existing.expiresAt ? existing.expiresAt : 0;
 	const tempExpiresAt = existing !== undefined && nowMs < existing.tempExpiresAt ? existing.tempExpiresAt : 0;
+	const prevStreak = existing?.rescueStreak ?? 0;
+	const rescueStreak = isFetchErrorSideTrigger(trigger) ? prevStreak + 1 : prevStreak;
+	let directSince = existing?.directSince ?? null;
+	if (directSince === null && rescueStreak >= BROWSER_RENDER_DIRECT_ENTER_STREAK) {
+		directSince = nowMs;
+		debugLog('direct render started streak=%d', rescueStreak);
+	}
 	const persisted: BrowserRenderNegativeRecord = {
 		expiresAt,
 		strikes: 0,
 		firstErrorAt: null,
 		rescuedAt: nowMs,
+		rescueStreak,
+		directSince,
+		normalProbeAt: directSince === null ? null : existing?.normalProbeAt ?? null,
 	};
 	rememberNegativeRecord(key, { ...persisted, tempExpiresAt });
 	negativeStore?.put(key, persisted, nowMs);
+}
+
+/** thin のあとの描画で救えたときと同じ更新をする (続けて救えた回数は変えない) */
+export function clearBrowserRenderHostStrikes(hostname: string, nowMs = Date.now()): void {
+	recordBrowserRenderRescue(hostname, 'thin', nowMs);
+}
+
+/**
+ * 通常の経路 (プラグインまたは汎用) が薄くない結果を返したとき、続けて救えた回数と直行の状態を消す。
+ * 記録のないホストでは何も書かない。
+ */
+export function recordBrowserRenderNormalSuccess(hostname: string, nowMs = Date.now()): void {
+	const key = normalizeHost(hostname);
+	if (key === '') return;
+	const existing = lookupNegativeRecord(key);
+	if (existing === undefined || (existing.rescueStreak === 0 && existing.directSince === null)) return;
+	if (existing.directSince !== null) debugLog('direct render stopped: normal path recovered');
+	const persisted: BrowserRenderNegativeRecord = {
+		expiresAt: existing.expiresAt,
+		strikes: existing.strikes,
+		firstErrorAt: existing.firstErrorAt,
+		rescuedAt: existing.rescuedAt,
+		...NO_DIRECT_STATE,
+	};
+	rememberNegativeRecord(key, { ...persisted, tempExpiresAt: existing.tempExpiresAt });
+	negativeStore?.put(key, persisted, nowMs);
+}
+
+/**
+ * このホストの要求を Browser Run に直行させるか。直行中で、前回通常の経路を試してから
+ * `BROWSER_RENDER_DIRECT_PROBE_INTERVAL_MS` たっていれば、`probe` を返して試した時刻を先に記録する
+ * (並行する要求は `direct` になり、通常の経路を試すのは 1 件だけになる)。ネガティブキャッシュ中は `none`。
+ */
+export function shouldRenderDirect(hostname: string, nowMs = Date.now()): BrowserRenderDirectMode {
+	const key = normalizeHost(hostname);
+	if (key === '') return 'none';
+	const existing = lookupNegativeRecord(key);
+	if (existing === undefined || existing.directSince === null) return 'none';
+	if (isRecordNegative(existing, nowMs)) return 'none';
+	const lastNormalAt = existing.normalProbeAt ?? existing.directSince;
+	if (nowMs - lastNormalAt < BROWSER_RENDER_DIRECT_PROBE_INTERVAL_MS) return 'direct';
+	const persisted: BrowserRenderNegativeRecord = {
+		expiresAt: existing.expiresAt,
+		strikes: existing.strikes,
+		firstErrorAt: existing.firstErrorAt,
+		rescuedAt: existing.rescuedAt,
+		rescueStreak: existing.rescueStreak,
+		directSince: existing.directSince,
+		normalProbeAt: nowMs,
+	};
+	rememberNegativeRecord(key, { ...persisted, tempExpiresAt: existing.tempExpiresAt });
+	negativeStore?.put(key, persisted, nowMs);
+	return 'probe';
 }
 
 /**
@@ -507,6 +599,9 @@ export function recordBrowserRenderFetchError(hostname: string, nowMs = Date.now
 			strikes: existing?.strikes ?? 0,
 			firstErrorAt: nowMs,
 			rescuedAt: null,
+			rescueStreak: existing?.rescueStreak ?? 0,
+			directSince: existing?.directSince ?? null,
+			normalProbeAt: existing?.normalProbeAt ?? null,
 		};
 		rememberNegativeRecord(key, { ...persisted, tempExpiresAt: existing?.tempExpiresAt ?? 0 });
 		negativeStore?.put(key, persisted, nowMs);
@@ -604,7 +699,7 @@ function canAttemptRender(
 	const usage = ensureDailyUsageCurrent(nowMs);
 	const limitMs = cfg.dailyBrowserSeconds * 1000;
 	if (usage.dailyExhausted || usage.usedMs >= limitMs) return 'daily_budget';
-	if (trigger === 'fetch_error') {
+	if (isFetchErrorSideTrigger(trigger)) {
 		const errorLimitMs = resolveFetchErrorLimitMs(cfg);
 		if (errorLimitMs === 0 || usage.fetchErrorUsedMs >= errorLimitMs) return 'fetch_error_budget';
 	}

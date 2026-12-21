@@ -13,16 +13,19 @@ import { general, parseGeneral, type GeneralScrapingOptions } from '@/general.js
 import {
 	DEFAULT_BROWSER_RENDER_MAX_QUEUE_WAIT_MS,
 	fetchBrowserRenderHead,
-	clearBrowserRenderHostStrikes,
 	markBrowserRenderHostUnrescuable,
 	clearBrowserRenderNegativeStore,
 	isBrowserRenderFetchErrorEnabled,
 	isBrowserRenderHostNegative,
 	logBrowserRenderFailure,
 	recordBrowserRenderFetchError,
+	recordBrowserRenderNormalSuccess,
+	recordBrowserRenderRescue,
+	shouldRenderDirect,
 	setBrowserRenderNegativeStore,
 	withBrowserRenderHostLock,
 	type BrowserRenderConfig,
+	type BrowserRenderDirectMode,
 	type BrowserRenderFailureLog,
 	type BrowserRenderOutcomeRecord,
 	type BrowserRenderTrigger,
@@ -658,19 +661,23 @@ async function tryBrowserRenderFallback(
 	parsedUrl: URL,
 	cfg: BrowserRenderConfig,
 	scrapingOptions: GeneralScrapingOptions,
-	afterFetchError = false,
+	trigger: BrowserRenderTrigger,
 	cacheRecording?: CacheRecordingState,
-	pluginName?: string,
+	extras?: { pluginName?: string; probe?: boolean },
 ): Promise<SummalyResult | null> {
 	if (!cfg.enabled || cfg.secret === '' || cfg.url === '') return null;
-	if (afterFetchError && !isBrowserRenderFetchErrorEnabled(cfg)) return null;
-
-	const trigger: BrowserRenderTrigger = afterFetchError ? 'fetch_error' : 'thin';
+	// 直行も取得エラーの代わりに描画するので、取得エラー側の予算と救援の条件を使う
+	const fetchErrorSide = trigger !== 'thin';
+	if (fetchErrorSide && !isBrowserRenderFetchErrorEnabled(cfg)) return null;
+	const decorate = (record: BrowserRenderOutcomeRecord): BrowserRenderOutcomeRecord => {
+		const named = withPluginName(record, extras?.pluginName);
+		return extras?.probe === true ? { ...named, probe: true } : named;
+	};
 	const inFlightKey = `${trigger}\n${actualUrl}`;
 	const existingInFlight = inFlightBrowserRenderByKey.get(inFlightKey);
 	if (existingInFlight !== undefined) {
 		const sharedAttempt = await existingInFlight;
-		recordBrowserRenderOutcome(cacheRecording, withPluginName({ ...sharedAttempt.record, shared: true }, pluginName));
+		recordBrowserRenderOutcome(cacheRecording, decorate({ ...sharedAttempt.record, shared: true }));
 		return sharedAttempt.result == null ? null : cloneSummalyResult(sharedAttempt.result);
 	}
 
@@ -688,7 +695,7 @@ async function tryBrowserRenderFallback(
 					return { result: null, record: { trigger, outcome: 'skipped', reason: 'job_timeout' } };
 				}
 
-				if (afterFetchError) {
+				if (trigger === 'fetch_error') {
 					const decision = recordBrowserRenderFetchError(parsedUrl.hostname);
 					if (!decision.allow) {
 						logBrowserRenderFailure({ reason: decision.reason });
@@ -761,11 +768,11 @@ async function tryBrowserRenderFallback(
 				const renderedResult = Object.assign(renderedSummary, {
 					url: actualUrl,
 				});
-				if (isThinSummary(renderedResult) || (afterFetchError && !hasRichContent(renderedResult))) {
+				if (isThinSummary(renderedResult) || (fetchErrorSide && !hasRichContent(renderedResult))) {
 					markBrowserRenderHostUnrescuable(parsedUrl.hostname);
 					return unrescuableAttempt;
 				}
-				clearBrowserRenderHostStrikes(parsedUrl.hostname);
+				recordBrowserRenderRescue(parsedUrl.hostname, trigger);
 				return {
 					result: renderedResult,
 					record: {
@@ -784,7 +791,7 @@ async function tryBrowserRenderFallback(
 	inFlightBrowserRenderByKey.set(inFlightKey, task);
 	try {
 		const attempt = await task;
-		recordBrowserRenderOutcome(cacheRecording, withPluginName({ ...attempt.record }, pluginName));
+		recordBrowserRenderOutcome(cacheRecording, decorate({ ...attempt.record }));
 		return attempt.result == null ? null : cloneSummalyResult(attempt.result);
 	} finally {
 		if (inFlightBrowserRenderByKey.get(inFlightKey) === task) {
@@ -849,6 +856,27 @@ export const summaly = async (url: string, options?: SummalyOptions): Promise<Su
 		_embedBaseUrl: opts.embedBaseUrl,
 	});
 
+	const browserRender = opts.browserRender?.enabled === true ? opts.browserRender : undefined;
+	// プラグインの URL は、プラグインが `browserRenderOnFetchError` を宣言したときだけ取得エラー側の描画の対象にする
+	const fetchErrorRenderable = browserRender !== undefined && (!match || match.browserRenderOnFetchError === true);
+	const pluginName = match?.name;
+
+	// 取得エラーのあとの描画で続けて救えたホストは、通常の経路のタイムアウトを待たずに描画する。
+	// 見送り・失敗・救えなかったときはこの要求だけ通常の経路に戻り、同じ要求で 2 回目の描画はしない
+	let directMode: BrowserRenderDirectMode = 'none';
+	let directAttempted = false;
+	if (fetchErrorRenderable && isBrowserRenderFetchErrorEnabled(browserRender)) {
+		directMode = shouldRenderDirect(_url.hostname);
+	}
+	if (directMode === 'direct' && browserRender !== undefined) {
+		directAttempted = true;
+		const rescued = await tryBrowserRenderFallback(actualUrl, _url, browserRender, scrapingOptions, 'direct', cacheRecording, { pluginName });
+		if (rescued != null) {
+			return rescued;
+		}
+	}
+	const probe = directMode === 'probe';
+
 	let summary: Awaited<ReturnType<typeof general>>;
 	try {
 		summary = await (match ? match.summarize : general)(_url, scrapingOptions);
@@ -857,15 +885,10 @@ export const summaly = async (url: string, options?: SummalyOptions): Promise<Su
 		// cache.recordFailure を呼び出してから再 throw する。HTTP 完全失敗 (cache hit fail + cascade fail) は
 		// ここに到達するため、N 連続失敗で entry が破棄される動線が成立する。
 		recordCacheFailure(cacheRecording);
-		// 全経路が失敗したときも、確定的な失敗でなければ Browser Run で描画し直す (fail mode J の SPA を救うため)。
-		// プラグインの URL は、プラグインが `browserRenderOnFetchError` を宣言したときだけ対象にする
-		if (
-			(!match || match.browserRenderOnFetchError === true)
-			&& opts.browserRender?.enabled === true
-			&& shouldRenderAfterFetchError(err)
-		) {
+		// 全経路が失敗したときも、確定的な失敗でなければ Browser Run で描画し直す (fail mode J の SPA を救うため)
+		if (fetchErrorRenderable && !directAttempted && shouldRenderAfterFetchError(err)) {
 			const rescued = await tryBrowserRenderFallback(
-				actualUrl, _url, opts.browserRender, scrapingOptions, true, cacheRecording, match?.name,
+				actualUrl, _url, browserRender, scrapingOptions, 'fetch_error', cacheRecording, { pluginName, probe },
 			);
 			if (rescued != null) {
 				return rescued;
@@ -894,14 +917,26 @@ export const summaly = async (url: string, options?: SummalyOptions): Promise<Su
 	// 順序を入れ替えて `summary` を直接渡すと `summary.url` が undefined で thin 判定が壊れる。
 	if (isThinSummary(result)) {
 		recordCacheFailure(cacheRecording);
-		if (!match && opts.browserRender?.enabled === true) {
-			const rescued = await tryBrowserRenderFallback(actualUrl, _url, opts.browserRender, scrapingOptions, false, cacheRecording);
+		if (!match && browserRender !== undefined && !directAttempted) {
+			const rescued = await tryBrowserRenderFallback(actualUrl, _url, browserRender, scrapingOptions, 'thin', cacheRecording);
 			if (rescued != null) {
 				return rescued;
 			}
 		}
 	} else {
 		recordCacheSuccess(cacheRecording);
+		if (browserRender !== undefined) {
+			recordBrowserRenderNormalSuccess(_url.hostname);
+			if (probe) {
+				recordBrowserRenderOutcome(cacheRecording, {
+					trigger: 'direct',
+					outcome: 'skipped',
+					reason: 'normal_path_recovered',
+					probe: true,
+					...(pluginName !== undefined && pluginName !== '' ? { plugin: pluginName } : {}),
+				});
+			}
+		}
 	}
 
 	return result;
@@ -970,6 +1005,7 @@ function logBrowserRenderIfAttempted(
 				...(br.error !== undefined ? { error: br.error } : {}),
 				...(br.shared === true ? { shared: true } : {}),
 				...(br.plugin !== undefined ? { plugin: br.plugin } : {}),
+				...(br.probe === true ? { probe: true } : {}),
 			},
 			url: sanitizeUrlForLog(url),
 		},

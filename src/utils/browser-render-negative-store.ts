@@ -8,8 +8,9 @@ import type { DatabaseSync, StatementSync } from 'node:sqlite';
  * スキーマ版の管理に使うので触らない。スキーマを変えるときはテーブル名の版番号を上げる。
  * 書き込みは描画の結果や初回エラーが出たときだけなので、バッチにせず同期で書く。
  */
-const TABLE = 'browser_render_negative_v2';
-const LEGACY_TABLE = 'browser_render_negative_v1';
+const TABLE = 'browser_render_negative_v3';
+const LEGACY_TABLE_V2 = 'browser_render_negative_v2';
+const LEGACY_TABLE_V1 = 'browser_render_negative_v1';
 const RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
 const FIRST_ERROR_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const SQLITE_BUSY_TIMEOUT_MS = 500;
@@ -19,6 +20,12 @@ export interface BrowserRenderNegativeRecord {
 	strikes: number;
 	firstErrorAt: number | null;
 	rescuedAt: number | null;
+	/** 取得エラーのあとの描画 (と直行の描画) で続けて救えた回数。通常の経路の成功か、救えなかったときに 0 に戻す */
+	rescueStreak: number;
+	/** Browser Run に直行し始めた時刻。直行中でなければ null */
+	directSince: number | null;
+	/** 直行中に、通常の経路を最後に試した時刻 */
+	normalProbeAt: number | null;
 }
 
 type Statements = {
@@ -32,19 +39,34 @@ function asNullableNumber(v: unknown): number | null {
 	return typeof v === 'number' && Number.isFinite(v) ? v : null;
 }
 
-function migrateLegacyTable(db: DatabaseSync): void {
-	const found = db.prepare(
-		'SELECT name FROM sqlite_master WHERE type = \'table\' AND name = ?',
-	).get(LEGACY_TABLE);
-	if (found === undefined) return;
+function tableExists(db: DatabaseSync, name: string): boolean {
+	return db.prepare('SELECT name FROM sqlite_master WHERE type = \'table\' AND name = ?').get(name) !== undefined;
+}
+
+/** 古い版のテーブルがあれば、行を現行のテーブルへ写して消す。直行の状態は持たないので初期値にする */
+function migrateLegacyTables(db: DatabaseSync): void {
+	const hasV2 = tableExists(db, LEGACY_TABLE_V2);
+	const hasV1 = tableExists(db, LEGACY_TABLE_V1);
+	if (!hasV2 && !hasV1) return;
 
 	db.exec('BEGIN IMMEDIATE;');
 	try {
-		db.exec(
-			`INSERT OR IGNORE INTO ${TABLE} (host, expires_at, strikes, updated_at, first_error_at, rescued_at) `
-			+ `SELECT host, expires_at, strikes, updated_at, NULL, NULL FROM ${LEGACY_TABLE};`,
-		);
-		db.exec(`DROP TABLE ${LEGACY_TABLE};`);
+		if (hasV2) {
+			db.exec(
+				`INSERT OR IGNORE INTO ${TABLE} (host, expires_at, strikes, updated_at, first_error_at, rescued_at, `
+				+ 'rescue_streak, direct_since, normal_probe_at) '
+				+ `SELECT host, expires_at, strikes, updated_at, first_error_at, rescued_at, 0, NULL, NULL FROM ${LEGACY_TABLE_V2};`,
+			);
+			db.exec(`DROP TABLE ${LEGACY_TABLE_V2};`);
+		}
+		if (hasV1) {
+			db.exec(
+				`INSERT OR IGNORE INTO ${TABLE} (host, expires_at, strikes, updated_at, first_error_at, rescued_at, `
+				+ 'rescue_streak, direct_since, normal_probe_at) '
+				+ `SELECT host, expires_at, strikes, updated_at, NULL, NULL, 0, NULL, NULL FROM ${LEGACY_TABLE_V1};`,
+			);
+			db.exec(`DROP TABLE ${LEGACY_TABLE_V1};`);
+		}
 		db.exec('COMMIT;');
 	} catch (e) {
 		try {
@@ -79,17 +101,26 @@ export class BrowserRenderNegativeStore {
 				strikes INTEGER NOT NULL,
 				updated_at INTEGER NOT NULL,
 				first_error_at INTEGER,
-				rescued_at INTEGER
+				rescued_at INTEGER,
+				rescue_streak INTEGER NOT NULL DEFAULT 0,
+				direct_since INTEGER,
+				normal_probe_at INTEGER
 			);`);
-			migrateLegacyTable(db);
+			migrateLegacyTables(db);
 			const stmts: Statements = {
-				get: db.prepare(`SELECT expires_at, strikes, first_error_at, rescued_at FROM ${TABLE} WHERE host = ?`),
+				get: db.prepare(
+					'SELECT expires_at, strikes, first_error_at, rescued_at, rescue_streak, direct_since, normal_probe_at '
+					+ `FROM ${TABLE} WHERE host = ?`,
+				),
 				upsert: db.prepare(
-					`INSERT INTO ${TABLE} (host, expires_at, strikes, updated_at, first_error_at, rescued_at) `
-					+ 'VALUES (?, ?, ?, ?, ?, ?) '
+					`INSERT INTO ${TABLE} (host, expires_at, strikes, updated_at, first_error_at, rescued_at, `
+					+ 'rescue_streak, direct_since, normal_probe_at) '
+					+ 'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) '
 					+ 'ON CONFLICT(host) DO UPDATE SET expires_at = excluded.expires_at, '
 					+ 'strikes = excluded.strikes, updated_at = excluded.updated_at, '
-					+ 'first_error_at = excluded.first_error_at, rescued_at = excluded.rescued_at',
+					+ 'first_error_at = excluded.first_error_at, rescued_at = excluded.rescued_at, '
+					+ 'rescue_streak = excluded.rescue_streak, direct_since = excluded.direct_since, '
+					+ 'normal_probe_at = excluded.normal_probe_at',
 				),
 				del: db.prepare(`DELETE FROM ${TABLE} WHERE host = ?`),
 				prune: db.prepare(
@@ -124,6 +155,9 @@ export class BrowserRenderNegativeStore {
 				strikes: row.strikes,
 				firstErrorAt: asNullableNumber(row.first_error_at),
 				rescuedAt: asNullableNumber(row.rescued_at),
+				rescueStreak: typeof row.rescue_streak === 'number' && Number.isFinite(row.rescue_streak) ? row.rescue_streak : 0,
+				directSince: asNullableNumber(row.direct_since),
+				normalProbeAt: asNullableNumber(row.normal_probe_at),
 			};
 		} catch (e) {
 			this.warnOnce('read failed', e);
@@ -141,6 +175,9 @@ export class BrowserRenderNegativeStore {
 				nowMs,
 				record.firstErrorAt,
 				record.rescuedAt,
+				record.rescueStreak,
+				record.directSince,
+				record.normalProbeAt,
 			);
 		} catch (e) {
 			this.warnOnce('write failed', e);

@@ -336,6 +336,9 @@ describe('一時的な期限と段階的 TTL の分離（SQLite 永続化・fetc
 			strikes: 1,
 			firstErrorAt: t0 + 1000,
 			rescuedAt: null,
+			rescueStreak: 0,
+			directSince: null,
+			normalProbeAt: null,
 		}, t0 + 1000);
 		resetBrowserRenderState();
 
