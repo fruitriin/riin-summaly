@@ -18,6 +18,56 @@ export interface BrowserRenderConfig {
 
 export type BrowserRenderTrigger = 'thin' | 'fetch_error';
 
+export type BrowserRenderOutcome = 'rescued' | 'unrescuable' | 'failed' | 'skipped';
+
+export type BrowserRenderFetchErrorSkipReason =
+	| 'invalid_host'
+	| 'negative_host'
+	| 'fetch_error_first'
+	| 'fetch_error_interval';
+
+export type BrowserRenderFetchErrorDecision =
+	| { allow: true }
+	| { allow: false; reason: BrowserRenderFetchErrorSkipReason };
+
+export type BrowserRenderAttemptSkipReason =
+	| 'negative_host'
+	| 'rate_limited'
+	| 'daily_budget'
+	| 'fetch_error_budget';
+
+export type BrowserRenderFailureReason =
+	| BrowserRenderFetchErrorSkipReason
+	| BrowserRenderAttemptSkipReason
+	| 'host_lock_wait_timeout'
+	| 'invalid_target_url'
+	| 'queue_full'
+	| 'queue_wait_timeout'
+	| 'skipped_before_execute'
+	| 'job_timeout'
+	| 'dns_timeout'
+	| 'dns_rejected'
+	| 'request_error'
+	| 'response_too_large'
+	| 'daily_limit_exceeded'
+	| 'http_error'
+	| 'invalid_json'
+	| 'missing_head_html'
+	| 'final_url_rejected'
+	| 'unexpected_error';
+
+export type BrowserRenderOutcomeReason = BrowserRenderFailureReason | 'unknown';
+
+export interface BrowserRenderOutcomeRecord {
+	trigger: BrowserRenderTrigger;
+	outcome: BrowserRenderOutcome;
+	reason?: BrowserRenderOutcomeReason;
+	status?: number;
+	browserMs?: number;
+	error?: string;
+	shared?: boolean;
+}
+
 export interface BrowserRenderResult {
 	status: number;
 	finalUrl: string;
@@ -26,9 +76,11 @@ export interface BrowserRenderResult {
 }
 
 export interface BrowserRenderFailureLog {
-	reason: string;
+	reason: BrowserRenderFailureReason;
 	status?: number;
 	error?: string;
+	/** Worker への HTTP 要求を送出したあとの失敗かどうか */
+	workerCalled?: boolean;
 }
 
 export interface BrowserRenderFetchOptions {
@@ -111,6 +163,7 @@ function logFailure(info: BrowserRenderFailureLog, hook?: (info: BrowserRenderFa
 		reason: info.reason,
 		...(info.status !== undefined ? { status: info.status } : {}),
 		...(info.error !== undefined ? { error: info.error } : {}),
+		...(info.workerCalled === true ? { workerCalled: true } : {}),
 	};
 	debugLog('skip reason=%s status=%s error=%s', sanitized.reason, sanitized.status ?? '-', sanitized.error ?? '-');
 	hook?.(sanitized);
@@ -438,12 +491,12 @@ export function clearBrowserRenderHostStrikes(hostname: string, nowMs = Date.now
  * 取得エラーが起きたホストを記録し、今回の失敗で Browser Run を試行してよいか返す。
  * 単発ホストで枠を消費しないよう、未救済ホストは初回失敗から一定間隔以上空いた 2 回目以降のみ許可する。
  */
-export function recordBrowserRenderFetchError(hostname: string, nowMs = Date.now()): boolean {
+export function recordBrowserRenderFetchError(hostname: string, nowMs = Date.now()): BrowserRenderFetchErrorDecision {
 	const key = normalizeHost(hostname);
-	if (key === '') return false;
+	if (key === '') return { allow: false, reason: 'invalid_host' };
 	const existing = lookupNegativeRecord(key);
-	if (isRecordNegative(existing, nowMs)) return false;
-	if (existing?.rescuedAt != null) return true;
+	if (isRecordNegative(existing, nowMs)) return { allow: false, reason: 'negative_host' };
+	if (existing?.rescuedAt != null) return { allow: true };
 
 	const firstErrorAt = existing?.firstErrorAt ?? null;
 	if (firstErrorAt === null || nowMs - firstErrorAt >= BROWSER_RENDER_FETCH_ERROR_WINDOW_MS) {
@@ -455,13 +508,13 @@ export function recordBrowserRenderFetchError(hostname: string, nowMs = Date.now
 		};
 		rememberNegativeRecord(key, { ...persisted, tempExpiresAt: existing?.tempExpiresAt ?? 0 });
 		negativeStore?.put(key, persisted, nowMs);
-		return false;
+		return { allow: false, reason: 'fetch_error_first' };
 	}
 	// 10 分未満の連続失敗で firstErrorAt を上書きすると、毎分失敗するホストが永遠に 2 回目へ到達しない
 	if (nowMs - firstErrorAt < BROWSER_RENDER_FETCH_ERROR_MIN_INTERVAL_MS) {
-		return false;
+		return { allow: false, reason: 'fetch_error_interval' };
 	}
-	return true;
+	return { allow: true };
 }
 
 export function getBrowserRenderDailyUsage(nowMs = Date.now()): DailyUsageState {
@@ -543,17 +596,17 @@ function canAttemptRender(
 	cfg: BrowserRenderConfig,
 	nowMs: number,
 	trigger: BrowserRenderTrigger,
-): boolean {
-	if (isBrowserRenderHostNegative(hostname, nowMs)) return false;
-	if (nowMs < rateLimitedUntil) return false;
+): BrowserRenderAttemptSkipReason | null {
+	if (isBrowserRenderHostNegative(hostname, nowMs)) return 'negative_host';
+	if (nowMs < rateLimitedUntil) return 'rate_limited';
 	const usage = ensureDailyUsageCurrent(nowMs);
 	const limitMs = cfg.dailyBrowserSeconds * 1000;
-	if (usage.dailyExhausted || usage.usedMs >= limitMs) return false;
+	if (usage.dailyExhausted || usage.usedMs >= limitMs) return 'daily_budget';
 	if (trigger === 'fetch_error') {
 		const errorLimitMs = resolveFetchErrorLimitMs(cfg);
-		if (errorLimitMs === 0 || usage.fetchErrorUsedMs >= errorLimitMs) return false;
+		if (errorLimitMs === 0 || usage.fetchErrorUsedMs >= errorLimitMs) return 'fetch_error_budget';
 	}
-	return true;
+	return null;
 }
 
 async function checkDnsPublicWithTimeout(
@@ -677,7 +730,7 @@ async function executeRenderRequest(
 		const elapsedMs = Math.max(0, Date.now() - reqStartedAt);
 		addDailyUsageMs(failNow, trigger, elapsedMs);
 		recordWorkerFailureNegative(parsedTarget.hostname, failNow, trigger);
-		logFailure({ reason: 'request_error' }, logHook);
+		logFailure({ reason: 'request_error', workerCalled: true }, logHook);
 		return null;
 	} finally {
 		clearTimeout(deadlineTimer);
@@ -688,7 +741,7 @@ async function executeRenderRequest(
 	if (response.rawBody.byteLength > DEFAULT_BROWSER_RENDER_MAX_RESPONSE_BYTES) {
 		addDailyUsageMs(afterNow, trigger, elapsedMs);
 		recordWorkerFailureNegative(parsedTarget.hostname, afterNow, trigger);
-		logFailure({ reason: 'response_too_large', status: response.statusCode }, logHook);
+		logFailure({ reason: 'response_too_large', status: response.statusCode, workerCalled: true }, logHook);
 		return null;
 	}
 
@@ -714,12 +767,12 @@ async function executeRenderRequest(
 		}
 		if (errorKind === 'daily_limit_exceeded') {
 			usage.dailyExhausted = true;
-			logFailure({ reason: 'daily_limit_exceeded', status: 429, error: errorKind }, logHook);
+			logFailure({ reason: 'daily_limit_exceeded', status: 429, error: errorKind, workerCalled: true }, logHook);
 		} else {
 			const rawCooldown = retryAfterSec !== undefined ? retryAfterSec * 1000 : DEFAULT_RATE_LIMIT_COOLDOWN_MS;
 			const clamped = Math.min(MAX_RATE_LIMIT_COOLDOWN_MS, Math.max(MIN_RATE_LIMIT_COOLDOWN_MS, rawCooldown));
 			rateLimitedUntil = afterNow + clamped;
-			logFailure({ reason: 'rate_limited', status: 429, error: errorKind || undefined }, logHook);
+			logFailure({ reason: 'rate_limited', status: 429, error: errorKind || undefined, workerCalled: true }, logHook);
 		}
 		return null;
 	}
@@ -731,7 +784,7 @@ async function executeRenderRequest(
 			addDailyUsageMs(afterNow, trigger, resolveChargedBrowserMs(rawText, elapsedMs));
 		}
 		recordWorkerFailureNegative(parsedTarget.hostname, afterNow, trigger, isQuotaUnavailable);
-		logFailure({ reason: 'http_error', status: response.statusCode, error: errorKind }, logHook);
+		logFailure({ reason: 'http_error', status: response.statusCode, error: errorKind, workerCalled: true }, logHook);
 		return null;
 	}
 
@@ -746,7 +799,7 @@ async function executeRenderRequest(
 	} catch {
 		addDailyUsageMs(afterNow, trigger, elapsedMs);
 		recordWorkerFailureNegative(parsedTarget.hostname, afterNow, trigger);
-		logFailure({ reason: 'invalid_json', status: response.statusCode }, logHook);
+		logFailure({ reason: 'invalid_json', status: response.statusCode, workerCalled: true }, logHook);
 		return null;
 	}
 
@@ -755,7 +808,7 @@ async function executeRenderRequest(
 
 	if (typeof payload.head_html !== 'string') {
 		recordWorkerFailureNegative(parsedTarget.hostname, afterNow, trigger);
-		logFailure({ reason: 'missing_head_html', status: response.statusCode }, logHook);
+		logFailure({ reason: 'missing_head_html', status: response.statusCode, workerCalled: true }, logHook);
 		return null;
 	}
 
@@ -765,7 +818,7 @@ async function executeRenderRequest(
 		const validatedFinal = validateBrowserRenderTargetUrl(payload.final_url);
 		if (validatedFinal === null) {
 			recordWorkerFailureNegative(parsedTarget.hostname, afterNow, trigger);
-			logFailure({ reason: 'final_url_rejected', status: response.statusCode }, logHook);
+			logFailure({ reason: 'final_url_rejected', status: response.statusCode, workerCalled: true }, logHook);
 			return null;
 		}
 		finalUrl = validatedFinal.href;
@@ -793,12 +846,19 @@ export async function fetchBrowserRenderHead(
 ): Promise<BrowserRenderResult | null> {
 	if (!cfg.enabled || cfg.secret === '' || cfg.url === '') return null;
 	const parsedTarget = validateBrowserRenderTargetUrl(targetUrl);
-	if (parsedTarget === null) return null;
+	if (parsedTarget === null) {
+		logFailure({ reason: 'invalid_target_url' }, options?.onFailureLog);
+		return null;
+	}
 
 	const nowFn = options?.now ?? Date.now;
 	const trigger: BrowserRenderTrigger = options?.trigger ?? 'thin';
 	const enqueuedAt = nowFn();
-	if (!canAttemptRender(parsedTarget.hostname, cfg, enqueuedAt, trigger)) return null;
+	const skipReason = canAttemptRender(parsedTarget.hostname, cfg, enqueuedAt, trigger);
+	if (skipReason !== null) {
+		logFailure({ reason: skipReason }, options?.onFailureLog);
+		return null;
+	}
 
 	const key = parsedTarget.href;
 	const existing = inFlightByUrl.get(key);
@@ -862,8 +922,9 @@ export async function fetchBrowserRenderHead(
 			clearTimeout(waitTimer);
 			waitTimer = undefined;
 		}
-		if (!canAttemptRender(parsedTarget.hostname, cfg, nowFn(), trigger)) {
-			logFailure({ reason: 'skipped_before_execute' }, options?.onFailureLog);
+		const beforeExecSkip = canAttemptRender(parsedTarget.hostname, cfg, nowFn(), trigger);
+		if (beforeExecSkip !== null) {
+			logFailure({ reason: 'skipped_before_execute', error: beforeExecSkip }, options?.onFailureLog);
 			finish(null);
 			return;
 		}
