@@ -2485,6 +2485,15 @@ describe('local tests', () => {
 				expect(decoded).toContain('テスト');
 			});
 
+			test('<meta> より前にあるほかのタグの charset 属性 (<script charset="UTF-8">) を拾わない', () => {
+				const html = '<html><head><script src="a.js" charset="UTF-8"></script>'
+					+ '<meta http-equiv="Content-Type" content="text/html; charset=Shift_JIS"><title>アサヒ</title></head></html>';
+				const buf: Buffer = iconv.encode(html, 'cp932');
+				const decoded = toUtf8(buf, detectEncoding(buf, 'text/html'));
+				expect(decoded).toContain('アサヒ');
+				expect(decoded).not.toContain('\uFFFD');
+			});
+
 			test('ISO-2022-JP は標準 TextDecoder 経由で decode できる', () => {
 				// JIS X 0208 で "テスト": ESC $ B 0x25 0x46 0x25 0x39 0x25 0x48 ESC ( B
 				const buf = Buffer.concat([

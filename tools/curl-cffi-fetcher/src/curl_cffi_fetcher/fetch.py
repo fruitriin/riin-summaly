@@ -9,9 +9,11 @@ HTTP/2 固有エラー時は残りタイムアウトの範囲で 1 回だけ HTT
 from __future__ import annotations
 
 import argparse
+import codecs
 import ipaddress
 import json
 import os
+import re
 import socket
 import sys
 import time
@@ -193,13 +195,62 @@ def _extract_charset(content_type: str) -> str | None:
     return None
 
 
+# <meta> タグの中だけを見る。<script charset="UTF-8"> などほかのタグの charset 属性を拾わない
+_META_CHARSET_RE = re.compile(rb"""<meta\b[^>]*?charset\s*=\s*["']?([A-Za-z0-9._:-]+)""", re.IGNORECASE)
+_META_FAST_SCAN_BYTES = 4096
+_META_EXTENDED_SCAN_BYTES = 65536
+# ブラウザ (WHATWG Encoding) と同じく、Shift_JIS 系は上位集合の cp932 で読む (①・髙 など)
+_CHARSET_ALIASES = {
+    "shift_jis": "cp932",
+    "shift-jis": "cp932",
+    "sjis": "cp932",
+    "x-sjis": "cp932",
+    "ms_kanji": "cp932",
+    "windows-31j": "cp932",
+}
+
+
+def _normalize_charset(charset: str) -> str | None:
+    """Python のコーデック名に直す。知らない名前と、<meta> では無効な UTF-16 は None を返す。"""
+    name = _CHARSET_ALIASES.get(charset.lower(), charset)
+    try:
+        codec = codecs.lookup(name).name
+    except LookupError:
+        return None
+    if codec.startswith("utf-16"):
+        return None
+    return name
+
+
+def _sniff_meta_charset(body_bytes: bytes) -> str | None:
+    """<meta charset> / <meta http-equiv="Content-Type"> の charset を先頭 4 KiB、無ければ 64 KiB から探す。
+
+    Node 側の detectEncoding (src/utils/encoding.ts) と同じ範囲を見る。
+    """
+    for limit in (_META_FAST_SCAN_BYTES, _META_EXTENDED_SCAN_BYTES):
+        m = _META_CHARSET_RE.search(body_bytes[:limit])
+        if m:
+            return _normalize_charset(m.group(1).decode("ascii"))
+        if len(body_bytes) <= limit:
+            break
+    return None
+
+
 def _decode_body(body_bytes: bytes, content_type: str, fallback_encoding: str | None) -> str:
+    """本文を文字列にする。優先順位: ヘッダーの charset → <meta> の charset → UTF-8 (厳密) → fallback → latin-1。
+
+    fallback_encoding (curl_cffi の response.encoding) はヘッダーに charset がないと "utf-8" を返すので、
+    <meta> を見ずにこれで読むと Shift_JIS などが U+FFFD だらけになる。
+    """
     charset = _extract_charset(content_type)
     if charset:
         try:
-            return body_bytes.decode(charset, errors="replace")
+            return body_bytes.decode(_CHARSET_ALIASES.get(charset.lower(), charset), errors="replace")
         except LookupError:
             pass
+    meta_charset = _sniff_meta_charset(body_bytes)
+    if meta_charset:
+        return body_bytes.decode(meta_charset, errors="replace")
     try:
         return body_bytes.decode("utf-8")
     except UnicodeDecodeError:

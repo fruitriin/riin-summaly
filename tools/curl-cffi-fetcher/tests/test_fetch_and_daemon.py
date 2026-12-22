@@ -1019,3 +1019,45 @@ class TestHomeRelayGuards(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DecodeBodyTest(unittest.TestCase):
+    """ヘッダーに charset がないとき、<meta> の charset で読む (Shift_JIS のページが U+FFFD だらけになっていた)。"""
+
+    SJIS_HTML = (
+        '<html><head><meta http-equiv="Content-Type" content="text/html; charset=Shift_JIS">'
+        "<title>生ハムユッケ①</title></head></html>"
+    ).encode("cp932")
+
+    def test_meta_http_equiv_charset_used_when_header_has_none(self) -> None:
+        body = fetch_mod._decode_body(self.SJIS_HTML, "text/html", "utf-8")
+        self.assertIn("生ハムユッケ①", body)
+        self.assertNotIn("\ufffd", body)
+
+    def test_meta_charset_attribute_and_extended_scan(self) -> None:
+        html = ("<!-- " + "x" * 5000 + ' --><meta charset="euc-jp"><title>日本語</title>').encode("euc-jp")
+        self.assertIn("日本語", fetch_mod._decode_body(html, "", "utf-8"))
+
+    def test_ignores_charset_attribute_of_non_meta_tags(self) -> None:
+        html = (
+            '<script src="a.js" charset="UTF-8"></script>'
+            '<meta http-equiv="Content-Type" content="text/html; charset=Shift_JIS"><title>アサヒ</title>'
+        ).encode("cp932")
+        body = fetch_mod._decode_body(html, "text/html", "utf-8")
+        self.assertIn("アサヒ", body)
+        self.assertNotIn("\ufffd", body)
+
+    def test_header_charset_wins_over_meta(self) -> None:
+        html = '<meta charset="Shift_JIS"><title>日本語</title>'.encode("utf-8")
+        self.assertIn("日本語", fetch_mod._decode_body(html, "text/html; charset=utf-8", "utf-8"))
+
+    def test_header_shift_jis_uses_cp932(self) -> None:
+        self.assertIn("①", fetch_mod._decode_body("①髙".encode("cp932"), "text/html; charset=Shift_JIS", None))
+
+    def test_unknown_or_utf16_meta_falls_back_to_utf8(self) -> None:
+        for meta in ("x-unknown", "utf-16"):
+            html = f'<meta charset="{meta}"><title>日本語</title>'.encode("utf-8")
+            self.assertIn("日本語", fetch_mod._decode_body(html, "text/html", "utf-8"))
+
+    def test_no_charset_anywhere_keeps_utf8(self) -> None:
+        self.assertEqual(fetch_mod._decode_body("日本語".encode("utf-8"), "text/html", "utf-8"), "日本語")

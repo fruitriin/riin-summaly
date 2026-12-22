@@ -107,12 +107,20 @@ proc.on('exit', code => settle(() => resolve({ stdout, exitCode: code })));
 
 `got` 経路では `rawBody` (バイト列) を `detectEncoding` → `toUtf8` で再変換するが、
 **curl_cffi 経路では Python 側で既にデコード済みのため二重変換しない**。CLI の
-`fetch.py` は `curl_cffi.requests.Response.text` (Content-Type charset または chardet で
-デコード済み) を JSON 文字列に乗せて返す。Node 側は `Buffer.from(body, 'utf8')` で
-固定的に UTF-8 として扱う。
+`fetch.py` は `_decode_body` でデコードした文字列を JSON に乗せて返し、Node 側は
+`Buffer.from(body, 'utf8')` で固定的に UTF-8 として扱う。
 
-non-UTF-8 (古い ISO-8859-1 等) サイトで万が一文字化けが起きた場合は、CLI 側を
-`body_base64` で生バイト列を返すスキーマに拡張するのが正攻法 (現状未実装)。
+`_decode_body` の優先順位は「ヘッダーの charset → `<meta>` の charset（先頭 4 KiB、無ければ 64 KiB）
+→ UTF-8 (厳密) → curl_cffi の `response.encoding` → latin-1」で、Node 側の `detectEncoding` に合わせている。
+
+**落とし穴 (2026-12-22、アサヒビールのレシピのページで文字化け)**:
+
+- curl_cffi の `response.encoding` は、ヘッダーに charset がないと既定の `"utf-8"` を返す。
+  `<meta>` を見ずにこれで `errors="replace"` デコードすると、Shift_JIS のページが U+FFFD だらけになる。
+  U+FFFD に置き換わった文字は Node 側では元に戻せない
+- charset の探索は `<meta>` タグの中に限る。本文全体から `charset=` を探すと、`<meta>` より前にある
+  `<script src="..." charset="UTF-8">` を拾って UTF-8 と誤判定する（Python 側・Node 側の両方にあった）
+- Shift_JIS 系は、ブラウザ (WHATWG Encoding) と同じく上位集合の cp932 で読む（①・髙 などの機種依存文字）
 
 ### TOML config の設計
 

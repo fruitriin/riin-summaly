@@ -2,6 +2,8 @@ import * as iconv from 'iconv-lite';
 import jschardet from 'jschardet';
 
 const REG_CHARSET = /charset\s*=\s*["']?([\w-]+)/i;
+// <meta> タグの中だけを見る。<script charset="UTF-8"> などほかのタグの charset 属性を拾わない
+const REG_META_CHARSET = /<meta\b[^>]*?charset\s*=\s*["']?([\w-]+)/i;
 // HTML の <meta charset> は通常先頭 4 KiB にあるが、インライン CSS/JS が大きい head にも対応するため
 // 見つからない場合のみ 64 KiB まで拡張して再走査する
 const META_FAST_SCAN_BYTES = 4096;
@@ -49,14 +51,14 @@ export function detectEncoding(body: Uint8Array, contentType?: string): string {
 
 	// <meta charset="..."> パース（先頭 4 KiB で高速検出し、無ければ 64 KiB まで拡張）
 	const fastSlice = buf.byteLength > META_FAST_SCAN_BYTES ? buf.subarray(0, META_FAST_SCAN_BYTES) : buf;
-	const fastMatch = REG_CHARSET.exec(fastSlice.toString('latin1'));
+	const fastMatch = REG_META_CHARSET.exec(fastSlice.toString('latin1'));
 	if (fastMatch) {
 		const encoding = toEncoding(fastMatch[1]);
 		if (encoding != null) return encoding;
 	}
 	if (buf.byteLength > META_FAST_SCAN_BYTES) {
 		const extSlice = buf.byteLength > META_EXTENDED_SCAN_BYTES ? buf.subarray(0, META_EXTENDED_SCAN_BYTES) : buf;
-		const extMatch = REG_CHARSET.exec(extSlice.toString('latin1'));
+		const extMatch = REG_META_CHARSET.exec(extSlice.toString('latin1'));
 		if (extMatch) {
 			const encoding = toEncoding(extMatch[1]);
 			if (encoding != null) return encoding;
